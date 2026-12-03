@@ -5,20 +5,44 @@ use forma_core::math::Vec3;
 use forma_core::selector::{EdgeSelector, FaceSelector};
 use forma_core::{PolyMesh, Scene};
 
+fn parse_finite_atom(s: &str, full: &str, line: usize) -> Result<f64, String> {
+    let v = s
+        .parse::<f64>()
+        .map_err(|_| format!("line {line}: expected number, got '{full}'"))?;
+    if !v.is_finite() {
+        return Err(format!("line {line}: non-finite numeric literal '{s}'"));
+    }
+    Ok(v)
+}
+
 fn parse_f(s: &str, line: usize) -> Result<f64, String> {
-    // Support simple +/-/*// expressions like `2.0/3` or `1.4-0.2`
+    // Support simple +/-/*// expressions like `2.0/3` or `1.4*0.2`
     if let Ok(v) = s.parse::<f64>() {
+        if !v.is_finite() {
+            return Err(format!("line {line}: non-finite numeric literal '{s}'"));
+        }
         return Ok(v);
     }
     if let Some((a, b)) = s.split_once('/') {
-        if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-            return Ok(x / y);
+        let x = parse_finite_atom(a, s, line)?;
+        let y = parse_finite_atom(b, s, line)?;
+        if y == 0.0 {
+            return Err(format!("line {line}: division by zero in '{s}'"));
         }
+        let r = x / y;
+        if !r.is_finite() {
+            return Err(format!("line {line}: non-finite numeric result in '{s}'"));
+        }
+        return Ok(r);
     }
     if let Some((a, b)) = s.split_once('*') {
-        if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-            return Ok(x * y);
+        let x = parse_finite_atom(a, s, line)?;
+        let y = parse_finite_atom(b, s, line)?;
+        let r = x * y;
+        if !r.is_finite() {
+            return Err(format!("line {line}: non-finite numeric result in '{s}'"));
         }
+        return Ok(r);
     }
     Err(format!("line {line}: expected number, got '{s}'"))
 }
@@ -90,7 +114,8 @@ fn parse_prim(
             }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) && !is_axis_tok(tokens[idx]) {
-                segs = parse_f(tokens[idx], line)? as usize;
+                let ctx = format!("line {line}: cyl");
+                segs = crate::parse_count(parse_f(tokens[idx], line)?, "segs", 3, &ctx)?;
                 idx += 1;
             }
             if idx < tokens.len() && is_axis_tok(tokens[idx]) {
@@ -112,7 +137,8 @@ fn parse_prim(
             }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) && !is_axis_tok(tokens[idx]) {
-                segs = parse_f(tokens[idx], line)? as usize;
+                let ctx = format!("line {line}: cone");
+                segs = crate::parse_count(parse_f(tokens[idx], line)?, "segs", 3, &ctx)?;
                 idx += 1;
             }
             if idx < tokens.len() && is_axis_tok(tokens[idx]) {
@@ -132,7 +158,8 @@ fn parse_prim(
             }
             let mut segs = 32usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) {
-                segs = parse_f(tokens[idx], line)? as usize;
+                let ctx = format!("line {line}: sph");
+                segs = crate::parse_count(parse_f(tokens[idx], line)?, "segs", 4, &ctx)?;
                 idx += 1;
             }
             forma_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
@@ -153,7 +180,8 @@ fn parse_prim(
             if idx + 3 > tokens.len() {
                 return Err(format!("line {line}: rev requires segs r0,z0 r1,z1 ..."));
             }
-            let segs = parse_f(tokens[idx], line)? as usize;
+            let ctx = format!("line {line}: rev");
+            let segs = crate::parse_count(parse_f(tokens[idx], line)?, "segs", 3, &ctx)?;
             idx += 1;
             let mut prof = Vec::new();
             while idx < tokens.len() && !is_opt_kw(tokens[idx]) {
@@ -180,7 +208,8 @@ fn parse_prim(
             idx += 8;
             let mut segs = 16usize;
             if idx < tokens.len() && !is_opt_kw(tokens[idx]) {
-                segs = parse_f(tokens[idx], line)? as usize;
+                let ctx = format!("line {line}: arc");
+                segs = crate::parse_count(parse_f(tokens[idx], line)?, "segs", 1, &ctx)?;
                 idx += 1;
             }
             forma_core::primitives::make_arc_tube(c, rx, rz, a0, a1, r, segs, 12, op_id)
@@ -365,7 +394,12 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 }
                 let sel = EdgeSelector::parse_simple(tokens[2]).map_err(|e| format!("line {line}: {e}"))?;
                 let w = parse_f(tokens[3], line)?;
-                let segs = if tokens.len() > 4 { parse_f(tokens[4], line)? as usize } else { 1 };
+                let segs = if tokens.len() > 4 {
+                    let ctx = format!("line {line}: bev");
+                    crate::parse_count(parse_f(tokens[4], line)?, "segs", 1, &ctx)?
+                } else {
+                    1
+                };
                 scene.bevel(tokens[1], &sel, w, segs).map_err(|e| format!("line {line}: {e}"))?;
             }
             "shl" => {
@@ -397,7 +431,8 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 if tokens.len() < 3 {
                     return Err(format!("line {line}: subdiv requires ID levels"));
                 }
-                let lv = parse_f(tokens[2], line)? as usize;
+                let ctx = format!("line {line}: subdiv");
+                let lv = crate::parse_count(parse_f(tokens[2], line)?, "levels", 0, &ctx)?;
                 scene.subsurf(tokens[1], lv).map_err(|e| format!("line {line}: {e}"))?;
             }
             "mov" => {

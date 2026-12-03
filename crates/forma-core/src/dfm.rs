@@ -8,9 +8,10 @@
 //! 5. Multi-shell overlap & floating-part detection above the build plane
 
 use crate::export::LengthUnit;
-use crate::invariants::{dsu_find, dsu_union, MeshInvariants};
+use crate::invariants::{face_components, MeshInvariants};
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
+use crate::spatial::AabbBvh;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
@@ -184,98 +185,6 @@ struct DfmTri {
     face_idx: usize,
 }
 
-struct DfmBvhNode {
-    aabb: Aabb,
-    left: u32,
-    right: u32,
-    count: u32,
-}
-
-struct DfmBvh {
-    nodes: Vec<DfmBvhNode>,
-    indices: Vec<u32>,
-}
-
-impl DfmBvh {
-    fn build(tris: &[DfmTri]) -> Self {
-        if tris.is_empty() {
-            return Self {
-                nodes: Vec::new(),
-                indices: Vec::new(),
-            };
-        }
-        let mut indices: Vec<u32> = (0..tris.len() as u32).collect();
-        let mut nodes = Vec::with_capacity(tris.len() * 2);
-        Self::build_rec(tris, &mut indices, &mut nodes, 0, tris.len());
-        Self { nodes, indices }
-    }
-
-    fn build_rec(
-        tris: &[DfmTri],
-        indices: &mut [u32],
-        nodes: &mut Vec<DfmBvhNode>,
-        start: usize,
-        end: usize,
-    ) -> u32 {
-        let mut aabb = Aabb::empty();
-        let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for &idx in &indices[start..end] {
-            let t = &tris[idx as usize];
-            aabb.min = aabb.min.min(t.aabb.min);
-            aabb.max = aabb.max.max(t.aabb.max);
-            cmin = cmin.min(t.centroid);
-            cmax = cmax.max(t.centroid);
-        }
-        let count = end - start;
-        let node_idx = nodes.len() as u32;
-        nodes.push(DfmBvhNode {
-            aabb,
-            left: start as u32,
-            right: 0,
-            count: count as u32,
-        });
-        if count <= 4 {
-            return node_idx;
-        }
-        let ext = cmax - cmin;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z {
-            0
-        } else if ext.y >= ext.z {
-            1
-        } else {
-            2
-        };
-        let split = match axis {
-            0 => 0.5 * (cmin.x + cmax.x),
-            1 => 0.5 * (cmin.y + cmax.y),
-            _ => 0.5 * (cmin.z + cmax.z),
-        };
-        let mut mid = start;
-        for i in start..end {
-            let c = tris[indices[i] as usize].centroid;
-            let cv = match axis {
-                0 => c.x,
-                1 => c.y,
-                _ => c.z,
-            };
-            if cv < split {
-                indices.swap(i, mid);
-                mid += 1;
-            }
-        }
-        if mid == start || mid == end {
-            mid = start + count / 2;
-        }
-        let left = Self::build_rec(tris, indices, nodes, start, mid);
-        let right = Self::build_rec(tris, indices, nodes, mid, end);
-        nodes[node_idx as usize].left = left;
-        nodes[node_idx as usize].right = right;
-        nodes[node_idx as usize].count = 0;
-        node_idx
-    }
-}
-
 #[inline]
 fn ray_aabb_tmin(orig: Vec3, dir: Vec3, bb: &Aabb, pad: f64, min_t: f64, max_t: f64) -> Option<f64> {
     let mut tmin = min_t;
@@ -371,8 +280,8 @@ struct ShellSummary {
 }
 
 fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> ShellSummary {
-    let n_faces = mesh.faces.len();
-    if n_faces == 0 {
+    let (nc, face_comp) = face_components(mesh);
+    if nc == 0 {
         return ShellSummary {
             solid_shells: 0,
             floating_shells: 0,
@@ -380,48 +289,10 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
         };
     }
 
-    let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n_faces * 4);
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = f.verts.len();
-        let fi32 = fi as u32;
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u != v {
-                let (a, b) = if u < v { (u as u32, v as u32) } else { (v as u32, u as u32) };
-                edges.push((a, b, fi32));
-            }
-        }
-    }
-    edges.sort_unstable_by_key(|&(a, b, _)| ((a as u64) << 32) | (b as u64));
-
-    let mut parent: Vec<u32> = (0..n_faces as u32).collect();
-    let mut i = 0;
-    let m = edges.len();
-    while i < m {
-        let (u, v, f0) = edges[i];
-        let mut j = i + 1;
-        while j < m && edges[j].0 == u && edges[j].1 == v {
-            dsu_union(&mut parent, f0, edges[j].2);
-            j += 1;
-        }
-        i = j;
-    }
-
-    let mut root_to_cid = vec![u32::MAX; n_faces];
-    let mut comp_min_z: Vec<f64> = Vec::new();
-    let mut comp_vol6: Vec<f64> = Vec::new();
-    for fi in 0..n_faces {
-        let r = dsu_find(&mut parent, fi as u32) as usize;
-        let cid = if root_to_cid[r] == u32::MAX {
-            let id = comp_min_z.len();
-            root_to_cid[r] = id as u32;
-            comp_min_z.push(f64::INFINITY);
-            comp_vol6.push(0.0);
-            id
-        } else {
-            root_to_cid[r] as usize
-        };
+    let mut comp_min_z = vec![f64::INFINITY; nc];
+    let mut comp_vol6 = vec![0.0; nc];
+    for fi in 0..mesh.faces.len() {
+        let cid = face_comp[fi] as usize;
         for &vi in &mesh.faces[fi].verts {
             comp_min_z[cid] = comp_min_z[cid].min(mesh.verts[vi].z);
         }
@@ -637,7 +508,8 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
     }
 
     // Check 3: Minimum wall / feature thickness estimate along inward face normals.
-    let bvh = DfmBvh::build(&tris);
+    let tri_aabbs: Vec<Aabb> = tris.iter().map(|t| t.aabb).collect();
+    let bvh = AabbBvh::build(&tri_aabbs);
     let min_wall_model = (config.min_wall_mm / to_mm).max(1e-9);
     let eps = (1e-5 * mesh_scale).min(1e-4 * min_wall_model).max(1e-12);
     let stride = if tris.len() > 20_000 {
@@ -795,7 +667,8 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
     let floating_shells = shells.floating_shells;
     let max_floating_gap_mm = shells.max_floating_gap_mm;
 
-    let overlapping_shells = inv.components > 1 && crate::boolean::has_overlapping_components(mesh);
+    let (raw_overlap, raw_self_isect) = crate::boolean::check_overlap_and_self(mesh, inv.components);
+    let overlapping_shells = inv.components > 1 && raw_overlap;
     if overlapping_shells {
         errors.push(DfmIssue {
             severity: "error".into(),
@@ -804,6 +677,12 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
                 "mesh contains overlapping/self-intersecting shells ({} components)",
                 inv.components
             ),
+        });
+    } else if finite_verts && !mesh.faces.is_empty() && raw_self_isect {
+        errors.push(DfmIssue {
+            severity: "error".into(),
+            code: "self_intersection".into(),
+            message: "mesh contains self-intersecting faces".into(),
         });
     }
     if floating_shells > 0 {

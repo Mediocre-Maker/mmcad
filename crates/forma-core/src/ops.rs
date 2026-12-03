@@ -3,6 +3,12 @@
 //! Catmull-Clark subdivision, shell/hollow, mirror, linear/radial/grid arrays, and relational placement.
 
 use crate::boolean::{boolean_op, BoolOp};
+use crate::curves::{
+    extract_face_set_boundary_loops, make_extrude_2d_with_holes, point_in_poly_2d, poly_area_2d,
+    poly_has_self_intersection_2d, segs_intersect_2d, triangulate_planar_loops_with_holes,
+    validate_outer_and_holes_2d,
+};
+use crate::invariants::{dsu_find, dsu_union, MeshInvariants};
 use crate::math::Vec3;
 use crate::mesh::{edge_key, Face, PolyMesh};
 use crate::primitives::make_extrude_2d;
@@ -86,8 +92,8 @@ pub fn extrude_faces(
     Ok(out)
 }
 
-/// Inset each selected face toward its centroid by `amount` (metric distance clamped safely),
-/// optionally offsetting the inner face along its normal by `depth`.
+/// Inset each selected face uniformly inward by physical distance `amount` via exact
+/// edge-normal / miter line intersections, returning an error if `amount` cannot fit.
 pub fn inset_faces(
     mesh: &PolyMesh,
     sel: &FaceSelector,
@@ -95,55 +101,159 @@ pub fn inset_faces(
     depth: f64,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if !amount.is_finite() || amount <= 1e-9 {
+        return Err(format!("inset amount must be finite and positive (got {amount})"));
+    }
+    if !depth.is_finite() {
+        return Err("inset depth must be finite".into());
+    }
     let selected: Vec<usize> = sel.select(mesh);
     if selected.is_empty() {
         return Err("inset: face selector matched 0 faces".into());
     }
-    let sel_set: HashSet<usize> = selected.iter().copied().collect();
+    let mut is_sel = vec![false; mesh.faces.len()];
+    for &fi in &selected {
+        is_sel[fi] = true;
+    }
+    let fit_err = |msg: &str| format!("inset: amount ({amount}) {msg}");
     let mut out = PolyMesh::new();
     out.verts = mesh.verts.clone();
+    out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
 
     for (fi, f) in mesh.faces.iter().enumerate() {
-        if !sel_set.contains(&fi) {
+        if !is_sel[fi] {
             out.faces.push(f.clone());
             continue;
         }
-        let c = mesh.face_centroid(fi);
-        let nrm = mesh.face_normal(fi);
         let n = f.verts.len();
-        // Compute max safe inset fraction from min centroid-to-vertex distance
-        let min_r = f
-            .verts
-            .iter()
-            .map(|&vi| (mesh.verts[vi] - c).len())
-            .fold(f64::INFINITY, f64::min);
-        let frac = if min_r > 1e-6 {
-            (amount / min_r).clamp(0.02, 0.92)
-        } else {
-            0.2
+        if n < 3 {
+            return Err("inset: selected face is degenerate".into());
+        }
+        let nrm = mesh.face_normal(fi);
+        if nrm.len_sq() < 1e-12 {
+            return Err("inset: selected face has zero area".into());
+        }
+        let ref_ax = if nrm.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let u_ax = ref_ax.cross(nrm).normalized();
+        let v_ax = nrm.cross(u_ax).normalized();
+        let origin = mesh.verts[f.verts[0]];
+
+        let mut poly_2d: Vec<(f64, f64)> = Vec::with_capacity(n);
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &vi in &f.verts {
+            let d = mesh.verts[vi] - origin;
+            let x = d.dot(u_ax);
+            let y = d.dot(v_ax);
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            poly_2d.push((x, y));
+        }
+        let scale = (max_x - min_x).max(max_y - min_y).max(1e-12);
+        let orig_area = poly_area_2d(&poly_2d);
+        if !orig_area.is_finite() || orig_area <= 1e-12 * scale * scale {
+            return Err("inset: selected face is degenerate or inverted".into());
+        }
+
+        let mut e_dirs = Vec::with_capacity(n);
+        let mut e_norms = Vec::with_capacity(n);
+        let mut e_lens = Vec::with_capacity(n);
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let dx = poly_2d[j].0 - poly_2d[i].0;
+            let dy = poly_2d[j].1 - poly_2d[i].1;
+            let len = dx.hypot(dy);
+            if len <= 1e-9 * scale {
+                return Err("inset: selected face has degenerate zero-length edge".into());
+            }
+            let tx = dx / len;
+            let ty = dy / len;
+            e_dirs.push((tx, ty));
+            e_norms.push((-ty, tx));
+            e_lens.push(len);
+        }
+
+        let mut inner_2d = Vec::with_capacity(n);
+        for i in 0..n {
+            let n1 = e_norms[(i + n - 1) % n];
+            let n2 = e_norms[i];
+            let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+            if denom <= 1e-6 {
+                return Err(fit_err("cannot fit at degenerate sharp corner"));
+            }
+            let mx = (n1.0 + n2.0) / denom;
+            let my = (n1.1 + n2.1) / denom;
+            inner_2d.push((poly_2d[i].0 + mx * amount, poly_2d[i].1 + my * amount));
+        }
+
+        // Verify uniform inset fits cleanly without collapsing, reversing, or crossing
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let proj = (inner_2d[j].0 - inner_2d[i].0) * e_dirs[i].0
+                + (inner_2d[j].1 - inner_2d[i].1) * e_dirs[i].1;
+            if proj <= 1e-7 * e_lens[i].max(amount) {
+                return Err(fit_err("cannot fit within selected face without collapsing edge"));
+            }
+        }
+        let inner_area = poly_area_2d(&inner_2d);
+        if !inner_area.is_finite() || inner_area <= 1e-9 * orig_area {
+            return Err(fit_err("cannot fit within selected face"));
+        }
+        let eps = (1e-8 * scale).max(1e-12);
+        if poly_has_self_intersection_2d(&inner_2d, eps) {
+            return Err(fit_err("produces self-intersecting offset loop"));
+        }
+        for i in 0..n {
+            if !point_in_poly_2d(inner_2d[i], &poly_2d) {
+                return Err(fit_err("escapes selected face boundary"));
+            }
+            let a0 = inner_2d[i];
+            let a1 = inner_2d[(i + 1) % n];
+            for j in 0..n {
+                if segs_intersect_2d(a0, a1, poly_2d[j], poly_2d[(j + 1) % n], eps) {
+                    return Err(fit_err("intersects outer boundary"));
+                }
+            }
+        }
+        let min_tri2 = 1e-10 * scale * scale;
+        let cross2 = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| -> f64 {
+            (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
         };
+        for i in 0..n {
+            let j = (i + 1) % n;
+            if cross2(poly_2d[i], poly_2d[j], inner_2d[j]) <= min_tri2
+                || cross2(poly_2d[i], inner_2d[j], inner_2d[i]) <= min_tri2
+            {
+                return Err(fit_err("inverts rim quad"));
+            }
+        }
 
         let mut inner_verts: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for &vi in &f.verts {
-            let p = mesh.verts[vi];
-            let np = p.lerp(c, frac) + nrm * depth;
+        for &(qx, qy) in &inner_2d {
+            let np = origin + u_ax * qx + v_ax * qy + nrm * depth;
             inner_verts.push(out.add_vert(np));
         }
         // Rim quads
         for i in 0..n {
             let j = (i + 1) % n;
-            out.add_face(
+            let rfi = out.add_face(
                 smallvec![f.verts[i], f.verts[j], inner_verts[j], inner_verts[i]],
                 op_id,
                 Some("rim"),
             );
+            out.faces[rfi].mat_id = f.mat_id;
         }
         // Inner face
         let mut inner_tags = f.tags.clone();
         if !inner_tags.iter().any(|t| t == "inner") {
             inner_tags.push("inner".into());
         }
-        out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
+        let ifi = out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
+        out.faces[ifi].mat_id = f.mat_id;
     }
     out.ensure_outward_winding();
     Ok(out)
@@ -160,6 +270,9 @@ pub fn bevel_edges(
     segments: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if !width.is_finite() || width < 0.0 {
+        return Err(format!("bevel width must be finite and non-negative (got {width})"));
+    }
     if width <= 1e-7 {
         return Ok(mesh.clone());
     }
@@ -169,7 +282,7 @@ pub fn bevel_edges(
         return Err("bevel: edge selector matched 0 edges".into());
     }
 
-    // Specialized exact path 1: Vertical edges of a Z-prism/box (e.g. beveled_enclosure)
+    // Specialized exact path 1: Vertical edges of a Z-prism/box (including holed & notched prisms)
     if matches!(sel, EdgeSelector::Vertical) {
         if let Some(filleted) = try_bevel_vertical_prism(mesh, width, segments, op_id) {
             return Ok(filleted);
@@ -188,39 +301,134 @@ pub fn bevel_edges(
         }
     }
 
-    // General path: chamfer/bevel arbitrary selected edges via vertex-split & corner bridging
+    // General path: chamfer/bevel arbitrary selected sharp edges via coplanar-patch splitting
     bevel_general_polyhedron(mesh, &edges, width, op_id)
 }
 
-/// Exact 2D corner-fillet + Z-extrusion for vertical edges of an axis-aligned Z-prism/box.
-fn try_bevel_vertical_prism(
+fn chain_2d_boundary_loops(
     mesh: &PolyMesh,
-    radius: f64,
-    segments: usize,
-    op_id: u32,
-) -> Option<PolyMesh> {
+    face_indices: &[usize],
+    reverse_cw_to_ccw: bool,
+    xy_tol: f64,
+) -> Option<(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)> {
+    let loops = extract_face_set_boundary_loops(mesh, face_indices)?;
+    let mut outers: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
+
+    for raw in loops {
+        let mut pts: Vec<(f64, f64)> = raw.into_iter().map(|vi| (mesh.verts[vi].x, mesh.verts[vi].y)).collect();
+        if reverse_cw_to_ccw {
+            pts.reverse();
+        }
+        // Simplify collinear consecutive vertices along straight runs
+        let mut changed = true;
+        while changed && pts.len() > 3 {
+            changed = false;
+            let n = pts.len();
+            for i in 0..n {
+                let a = pts[(i + n - 1) % n];
+                let b = pts[i];
+                let c = pts[(i + 1) % n];
+                let e1 = (b.0 - a.0, b.1 - a.1);
+                let e2 = (c.0 - b.0, c.1 - b.1);
+                let l1 = e1.0.hypot(e1.1);
+                let l2 = e2.0.hypot(e2.1);
+                if l1 < xy_tol || l2 < xy_tol {
+                    pts.remove(i);
+                    changed = true;
+                    break;
+                }
+                let u1 = (e1.0 / l1, e1.1 / l1);
+                let u2 = (e2.0 / l2, e2.1 / l2);
+                if (u1.0 * u2.1 - u1.1 * u2.0).abs() < 1e-5 && (u1.0 * u2.0 + u1.1 * u2.1) > 0.9999 {
+                    pts.remove(i);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if pts.len() < 3 {
+            return None;
+        }
+        let area = poly_area_2d(&pts);
+        if area > 0.0 {
+            outers.push(pts);
+        } else if area < 0.0 {
+            holes.push(pts);
+        } else {
+            return None;
+        }
+    }
+
+    if outers.len() != 1 {
+        return None;
+    }
+    Some((outers.into_iter().next().unwrap(), holes))
+}
+
+/// Extract outer CCW loop + 0..N inner CW hole loops of any pure Z-prism (`z0..z1`)
+/// with only horizontal top/bottom faces and vertical walls.
+fn extract_z_prism_profile(
+    mesh: &PolyMesh,
+    z_tol: f64,
+) -> Option<(f64, f64, Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)> {
     let bb = mesh.aabb();
     let z0 = bb.min.z;
     let z1 = bb.max.z;
     let h = z1 - z0;
-    if h < 1e-9 {
+    if h < 1e-9 || mesh.faces.is_empty() {
         return None;
     }
-    let z_tol = (1e-4 * h).max(1e-9);
-    // Find top face polygon
-    let top_faces: Vec<usize> = (0..mesh.faces.len())
-        .filter(|&fi| mesh.face_normal(fi).z > 0.99 && (mesh.face_centroid(fi).z - z1).abs() < z_tol)
-        .collect();
-    if top_faces.len() != 1 {
+    let xy_tol = (1e-5 * bb.size().x.max(bb.size().y)).max(1e-9);
+    let mut top_faces = Vec::new();
+    let mut bot_faces = Vec::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = mesh.face_normal(fi);
+        if n.len_sq() < 1e-12 {
+            return None;
+        }
+        if n.z > 0.99 && f.verts.iter().all(|&vi| (mesh.verts[vi].z - z1).abs() < z_tol) {
+            top_faces.push(fi);
+        } else if n.z < -0.99 && f.verts.iter().all(|&vi| (mesh.verts[vi].z - z0).abs() < z_tol) {
+            bot_faces.push(fi);
+        } else if n.z.abs() < 0.01
+            && f.verts
+                .iter()
+                .all(|&vi| (mesh.verts[vi].z - z0).abs() < z_tol || (mesh.verts[vi].z - z1).abs() < z_tol)
+        {
+            // vertical side/hole wall
+        } else {
+            return None;
+        }
+    }
+    if top_faces.is_empty() || bot_faces.is_empty() {
         return None;
     }
-    let fv = &mesh.faces[top_faces[0]].verts;
-    if fv.len() < 3 {
+    let (top_outer, top_holes) = chain_2d_boundary_loops(mesh, &top_faces, false, xy_tol)?;
+    let (bot_outer, bot_holes) = chain_2d_boundary_loops(mesh, &bot_faces, true, xy_tol)?;
+    if top_holes.len() != bot_holes.len() {
         return None;
     }
-    let poly: Vec<(f64, f64)> = fv.iter().map(|&vi| (mesh.verts[vi].x, mesh.verts[vi].y)).collect();
+    let top_area = poly_area_2d(&top_outer) + top_holes.iter().map(|hp| poly_area_2d(hp)).sum::<f64>();
+    let bot_area = poly_area_2d(&bot_outer) + bot_holes.iter().map(|hp| poly_area_2d(hp)).sum::<f64>();
+    if top_area <= 0.0 || (top_area - bot_area).abs() > 1e-4 * poly_area_2d(&top_outer).abs().max(1e-9) {
+        return None;
+    }
+    Some((z0, z1, top_outer, top_holes))
+}
+
+fn fillet_loop_2d(poly: &[(f64, f64)], radius: f64, segments: usize, xy_scale: f64) -> Option<Vec<(f64, f64)>> {
     let n = poly.len();
+    if n < 3 {
+        return None;
+    }
     let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
+    let dup_tol = (1e-9 * xy_scale).max(1e-12);
+    let push_pt = |out: &mut Vec<(f64, f64)>, pt: (f64, f64)| {
+        if out.last().map_or(true, |&prev| (pt.0 - prev.0).hypot(pt.1 - prev.1) > dup_tol) {
+            out.push(pt);
+        }
+    };
 
     for i in 0..n {
         let prev = poly[(i + n - 1) % n];
@@ -230,30 +438,33 @@ fn try_bevel_vertical_prism(
         let e2 = (next.0 - curr.0, next.1 - curr.1);
         let l1 = e1.0.hypot(e1.1);
         let l2 = e2.0.hypot(e2.1);
-        if l1 < 1e-6 || l2 < 1e-6 {
+        if l1 < 1e-6 * xy_scale || l2 < 1e-6 * xy_scale {
             return None;
         }
         let u1 = (e1.0 / l1, e1.1 / l1);
         let u2 = (e2.0 / l2, e2.1 / l2);
+        let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-1.0, 1.0);
+        // Preserve smooth circular curve vertices (>= 165 deg) without adding micro-segments
+        if dot <= -0.965 {
+            push_pt(&mut rounded, curr);
+            continue;
+        }
         let d = radius.min(l1 * 0.45).min(l2 * 0.45);
         let p_start = (curr.0 + u1.0 * d, curr.1 + u1.1 * d);
         let p_end = (curr.0 + u2.0 * d, curr.1 + u2.1 * d);
 
         if segments == 1 {
-            rounded.push(p_start);
-            rounded.push(p_end);
+            push_pt(&mut rounded, p_start);
+            push_pt(&mut rounded, p_end);
         } else {
-            // Circular fillet tangent to both edges at p_start and p_end
-            let dot = (u1.0 * u2.0 + u1.1 * u2.1).clamp(-0.999, 0.999);
-            let half_angle = dot.acos() * 0.5;
+            let half_angle = dot.clamp(-0.999, 0.999).acos() * 0.5;
             let tan_half = half_angle.tan();
             let arc_r = d * tan_half;
-            // Bisector direction pointing inward
             let bis = (u1.0 + u2.0, u1.1 + u2.1);
             let bl = bis.0.hypot(bis.1);
             if bl < 1e-6 {
-                rounded.push(p_start);
-                rounded.push(p_end);
+                push_pt(&mut rounded, p_start);
+                push_pt(&mut rounded, p_end);
                 continue;
             }
             let dist_c = d / half_angle.cos();
@@ -271,13 +482,62 @@ fn try_bevel_vertical_prism(
             for s in 0..=segments {
                 let t = (s as f64) / (segments as f64);
                 let a = a0 + (a1 - a0) * t;
-                rounded.push((center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
+                push_pt(&mut rounded, (center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
             }
         }
     }
-    let mut res = make_extrude_2d(&rounded, z0, z1, op_id).ok()?;
-    res.tag_all_faces("bevel");
-    Some(res)
+    while rounded.len() > 3
+        && (rounded[0].0 - rounded.last().unwrap().0).hypot(rounded[0].1 - rounded.last().unwrap().1) <= dup_tol
+    {
+        rounded.pop();
+    }
+    if rounded.len() >= 3 { Some(rounded) } else { None }
+}
+
+/// Exact 2D corner-fillet + Z-extrusion for vertical edges of an axis-aligned Z-prism/box
+/// (supporting single-face, notched, and through-holed prisms).
+fn try_bevel_vertical_prism(
+    mesh: &PolyMesh,
+    radius: f64,
+    segments: usize,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    let bb = mesh.aabb();
+    let h = bb.size().z;
+    if h < 1e-9 {
+        return None;
+    }
+    let z_tol = (1e-4 * h).max(1e-9);
+    let xy_scale = bb.size().x.max(bb.size().y).max(1e-9);
+    let (z0, z1, outer, holes) = extract_z_prism_profile(mesh, z_tol)?;
+
+    let mut cur_r = radius;
+    for _attempt in 0..5 {
+        if let Some(outer_r) = fillet_loop_2d(&outer, cur_r, segments, xy_scale) {
+            let mut holes_r = Vec::with_capacity(holes.len());
+            let mut ok = true;
+            for hole in &holes {
+                if let Some(hr) = fillet_loop_2d(hole, cur_r, segments, xy_scale) {
+                    holes_r.push(hr);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && validate_outer_and_holes_2d(&outer_r, &holes_r) {
+                let mut res = if holes_r.is_empty() {
+                    make_extrude_2d(&outer_r, z0, z1, op_id).ok()?
+                } else {
+                    make_extrude_2d_with_holes(&outer_r, &holes_r, z0, z1, op_id).ok()?
+                };
+                res.materials = mesh.materials.clone();
+                res.tag_all_faces("bevel");
+                return Some(res);
+            }
+        }
+        cur_r *= 0.5;
+    }
+    None
 }
 
 /// Extract ordered horizontal rings `(poly_xy, z)` from bottom face to top face on a Z-prism
@@ -521,7 +781,118 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
     }
 }
 
-/// Exact top and/or bottom perimeter bevel on a Z-prism (box, hex prism, cylinder, etc.).
+fn min_loop_distance_2d(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
+    let pt_seg = |p: (f64, f64), s0: (f64, f64), s1: (f64, f64)| -> f64 {
+        let dx = s1.0 - s0.0;
+        let dy = s1.1 - s0.1;
+        let l2 = dx * dx + dy * dy;
+        if l2 < 1e-24 {
+            return (p.0 - s0.0).hypot(p.1 - s0.1);
+        }
+        let t = (((p.0 - s0.0) * dx + (p.1 - s0.1) * dy) / l2).clamp(0.0, 1.0);
+        (p.0 - (s0.0 + dx * t)).hypot(p.1 - (s0.1 + dy * t))
+    };
+    let mut best = f64::INFINITY;
+    for &p in a {
+        for j in 0..b.len() {
+            best = best.min(pt_seg(p, b[j], b[(j + 1) % b.len()]));
+        }
+    }
+    for &p in b {
+        for i in 0..a.len() {
+            best = best.min(pt_seg(p, a[i], a[(i + 1) % a.len()]));
+        }
+    }
+    best
+}
+
+fn max_safe_hole_expand(hole: &[(f64, f64)]) -> f64 {
+    let n = hole.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut miters = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = hole[(i + n - 1) % n];
+        let curr = hole[i];
+        let next = hole[(i + 1) % n];
+        let e1 = (curr.0 - prev.0, curr.1 - prev.1);
+        let e2 = (next.0 - curr.0, next.1 - curr.1);
+        let l1 = e1.0.hypot(e1.1).max(1e-9);
+        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        let n1 = (-e1.1 / l1, e1.0 / l1);
+        let n2 = (-e2.1 / l2, e2.0 / l2);
+        let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+        if denom > 0.1 {
+            miters.push(((n1.0 + n2.0) / denom, (n1.1 + n2.1) / denom));
+        } else {
+            miters.push(((n1.0 + n2.0) * 0.5, (n1.1 + n2.1) * 0.5));
+        }
+    }
+    let mut max_d = f64::INFINITY;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let ex = hole[j].0 - hole[i].0;
+        let ey = hole[j].1 - hole[i].1;
+        let elen = ex.hypot(ey);
+        if elen < 1e-12 {
+            continue;
+        }
+        let tx = ex / elen;
+        let ty = ey / elen;
+        let shrink_rate = (miters[i].0 * tx + miters[i].1 * ty) - (miters[j].0 * tx + miters[j].1 * ty);
+        if shrink_rate > 1e-9 {
+            max_d = max_d.min(0.9 * elen / shrink_rate);
+        }
+    }
+    if max_d.is_finite() { max_d.max(0.0) } else { f64::INFINITY }
+}
+
+fn push_bevel_end_rings(
+    poly: &[(f64, f64)],
+    z_end: f64,
+    w: f64,
+    is_top: bool,
+    segments: usize,
+    out: &mut Vec<(Vec<(f64, f64)>, f64, &'static str)>,
+) {
+    for s in 0..=segments {
+        let t = (s as f64) / (segments as f64);
+        let (ins, dz) = if segments == 1 {
+            if is_top { (w * t, w * (1.0 - t)) } else { (w * (1.0 - t), w * t) }
+        } else {
+            let a = t * PI * 0.5;
+            if is_top {
+                (w * (1.0 - a.cos()), w * (1.0 - a.sin()))
+            } else {
+                (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
+            }
+        };
+        let z = if is_top { z_end - dz } else { z_end + dz };
+        let tag = if is_top && s == 0 { "side" } else { "bevel" };
+        out.push((inset_ccw_poly(poly, ins), z, tag));
+    }
+}
+
+fn dedup_z_rings<'a>(
+    rings: Vec<(Vec<(f64, f64)>, f64, &'a str)>,
+    xy_tol: f64,
+) -> Vec<(Vec<(f64, f64)>, f64, &'a str)> {
+    let mut clean: Vec<(Vec<(f64, f64)>, f64, &'a str)> = Vec::with_capacity(rings.len());
+    for r in rings {
+        if let Some(prev) = clean.last() {
+            if (prev.1 - r.1).abs() < 1e-7
+                && prev.0.iter().zip(r.0.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+            {
+                continue;
+            }
+        }
+        clean.push(r);
+    }
+    clean
+}
+
+/// Exact top and/or bottom perimeter bevel on a Z-prism (box, hex prism, cylinder, holed/notched prism).
 /// Preserves any existing bevel on the opposite rim so chained `bevel(top_rim) | bevel(bottom_rim)`
 /// produces exact, non-shrinking geometry identical to `bevel(outer_rim)`.
 fn try_bevel_z_rims(
@@ -547,285 +918,425 @@ fn try_bevel_z_rims(
     let bot_faces: Vec<usize> = (0..mesh.faces.len())
         .filter(|&fi| mesh.face_normal(fi).z < -0.99 && (mesh.face_centroid(fi).z - z0).abs() < z_tol)
         .collect();
-    if top_faces.len() != 1 || bot_faces.len() != 1 {
+
+    if top_faces.len() == 1 && bot_faces.len() == 1 {
+        if let Some(existing) = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0], z_tol) {
+            let n = existing[0].0.len();
+            let k = existing.len();
+
+            // Helper: check if two consecutive rings have identical XY (i.e. a vertical side wall)
+            let is_same_xy = |a: &[(f64, f64)], b: &[(f64, f64)]| -> bool {
+                a.iter().zip(b.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+            };
+
+            let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+            let bot_avail = existing[1].1 - existing[0].1;
+            let top_avail = existing[k - 1].1 - existing[k - 2].1;
+            let bot_is_vert = is_same_xy(&existing[0].0, &existing[1].0);
+            let top_is_vert = is_same_xy(&existing[k - 2].0, &existing[k - 1].0);
+            let bot_xy_max = max_safe_poly_inset(&existing[0].0);
+            let top_xy_max = max_safe_poly_inset(&existing[k - 1].0);
+
+            let (w_bot, w_top) = if k == 2 && do_top && do_bot {
+                let w = width.min(h * 0.45).min(bot_xy_max).min(top_xy_max);
+                (w, w)
+            } else {
+                let wb = width.min(bot_avail * 0.9).min(bot_xy_max);
+                let wt = width.min(top_avail * 0.9).min(top_xy_max);
+                (wb, wt)
+            };
+
+            if do_bot && bot_is_vert && w_bot > 1e-7 {
+                push_bevel_end_rings(&existing[0].0, z0, w_bot, false, segments, &mut final_rings);
+            } else {
+                final_rings.push((existing[0].0.clone(), existing[0].1, "side"));
+            }
+
+            for idx in 1..(k - 1) {
+                let tag = if is_same_xy(&existing[idx - 1].0, &existing[idx].0) {
+                    "side"
+                } else {
+                    "bevel"
+                };
+                final_rings.push((existing[idx].0.clone(), existing[idx].1, tag));
+            }
+
+            if do_top && top_is_vert && w_top > 1e-7 {
+                push_bevel_end_rings(&existing[k - 1].0, z1, w_top, true, segments, &mut final_rings);
+            } else {
+                let tag = if is_same_xy(&existing[k - 2].0, &existing[k - 1].0) {
+                    "side"
+                } else {
+                    "bevel"
+                };
+                final_rings.push((existing[k - 1].0.clone(), existing[k - 1].1, tag));
+            }
+
+            let clean_rings = dedup_z_rings(final_rings, xy_tol);
+
+            let mut m = PolyMesh::new();
+            m.materials = mesh.materials.clone();
+            let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
+            for (p2, z, _) in &clean_rings {
+                let mut ring = Vec::with_capacity(n);
+                for &(x, y) in p2 {
+                    ring.push(m.add_vert(Vec3::new(x, y, *z)));
+                }
+                rings.push(ring);
+            }
+
+            let bot_rev: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
+            m.add_face(bot_rev, op_id, Some("bottom"));
+            for i in 0..(rings.len() - 1) {
+                let tag = clean_rings[i + 1].2;
+                for j in 0..n {
+                    let nj = (j + 1) % n;
+                    m.add_face(
+                        smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
+                        op_id,
+                        Some(tag),
+                    );
+                }
+            }
+            let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
+            m.add_face(top_f, op_id, Some("top"));
+            m.ensure_outward_winding();
+            return Some(m);
+        }
+    }
+
+    // Holed / notched Z-prism path
+    let (z0, z1, outer, holes) = extract_z_prism_profile(mesh, z_tol)?;
+    let mut min_clr = f64::INFINITY;
+    for (hi, hole) in holes.iter().enumerate() {
+        min_clr = min_clr.min(min_loop_distance_2d(&outer, hole));
+        for hj in (hi + 1)..holes.len() {
+            min_clr = min_clr.min(min_loop_distance_2d(hole, &holes[hj]));
+        }
+    }
+    let clr_cap = if min_clr.is_finite() { 0.45 * min_clr } else { f64::INFINITY };
+    let mut hole_cap = f64::INFINITY;
+    for hole in &holes {
+        hole_cap = hole_cap.min(max_safe_hole_expand(hole));
+    }
+    let h_cap = if do_top && do_bot { h * 0.45 } else { h * 0.9 };
+    let w_safe = width
+        .min(h_cap)
+        .min(max_safe_poly_inset(&outer))
+        .min(hole_cap)
+        .min(clr_cap);
+    if w_safe <= 1e-7 {
         return None;
     }
 
-    let existing = extract_z_prism_rings(mesh, bot_faces[0], top_faces[0], z_tol)?;
-    let n = existing[0].0.len();
-    let k = existing.len();
-
-    // Helper: check if two consecutive rings have identical XY (i.e. a vertical side wall)
-    let is_same_xy = |a: &[(f64, f64)], b: &[(f64, f64)]| -> bool {
-        a.iter().zip(b.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+    let build_stack = |loop_2d: &[(f64, f64)]| -> Vec<(Vec<(f64, f64)>, f64, &str)> {
+        let mut stack: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+        if do_bot {
+            push_bevel_end_rings(loop_2d, z0, w_safe, false, segments, &mut stack);
+        } else {
+            stack.push((loop_2d.to_vec(), z0, "side"));
+        }
+        if do_top {
+            push_bevel_end_rings(loop_2d, z1, w_safe, true, segments, &mut stack);
+        } else {
+            stack.push((loop_2d.to_vec(), z1, "side"));
+        }
+        dedup_z_rings(stack, xy_tol)
     };
 
-    // Build final ring stack `(poly_xy, z, tag_from_prev)` preserving untouched ends!
-    let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
+    let outer_stack = build_stack(&outer);
+    let hole_stacks: Vec<_> = holes.iter().map(|h| build_stack(h)).collect();
 
-    // Determine vertical span available at bottom & top, AND clamp against 2D cap XY inradius!
-    let bot_avail = existing[1].1 - existing[0].1;
-    let top_avail = existing[k - 1].1 - existing[k - 2].1;
-    let bot_is_vert = is_same_xy(&existing[0].0, &existing[1].0);
-    let top_is_vert = is_same_xy(&existing[k - 2].0, &existing[k - 1].0);
-    let bot_xy_max = max_safe_poly_inset(&existing[0].0);
-    let top_xy_max = max_safe_poly_inset(&existing[k - 1].0);
-
-    // If k == 2 and both ends requested, share available height symmetrically
-    let (w_bot, w_top) = if k == 2 && do_top && do_bot {
-        let w = width.min(h * 0.45).min(bot_xy_max).min(top_xy_max);
-        (w, w)
-    } else {
-        let wb = width.min(bot_avail * 0.9).min(bot_xy_max);
-        let wt = width.min(top_avail * 0.9).min(top_xy_max);
-        (wb, wt)
-    };
-
-    // Bottom end
-    if do_bot && bot_is_vert && w_bot > 1e-7 {
-        let base_poly = &existing[0].0;
-        for s in 0..=segments {
-            let t = (s as f64) / (segments as f64); // 0 = bottom cap inner, 1 = side start
-            let (ins, dz) = if segments == 1 {
-                (w_bot * (1.0 - t), w_bot * t)
-            } else {
-                let a = t * PI * 0.5;
-                (w_bot * (1.0 - a.sin()), w_bot * (1.0 - a.cos()))
-            };
-            final_rings.push((inset_ccw_poly(base_poly, ins), z0 + dz, "bevel"));
-        }
-    } else {
-        final_rings.push((existing[0].0.clone(), existing[0].1, "side"));
-    }
-
-    // Middle untouched rings (preserving any existing bevel on top or bottom!)
-    for idx in 1..(k - 1) {
-        let tag = if is_same_xy(&existing[idx - 1].0, &existing[idx].0) {
-            "side"
-        } else {
-            "bevel"
-        };
-        final_rings.push((existing[idx].0.clone(), existing[idx].1, tag));
-    }
-
-    // Top end
-    if do_top && top_is_vert && w_top > 1e-7 {
-        let top_poly = &existing[k - 1].0;
-        for s in 0..=segments {
-            let t = (s as f64) / (segments as f64); // 0 = side end, 1 = top cap inner
-            let (ins, dz) = if segments == 1 {
-                (w_top * t, w_top * (1.0 - t))
-            } else {
-                let a = t * PI * 0.5;
-                (w_top * (1.0 - a.cos()), w_top * (1.0 - a.sin()))
-            };
-            let tag = if s == 0 { "side" } else { "bevel" };
-            final_rings.push((inset_ccw_poly(top_poly, ins), z1 - dz, tag));
-        }
-    } else {
-        let tag = if is_same_xy(&existing[k - 2].0, &existing[k - 1].0) {
-            "side"
-        } else {
-            "bevel"
-        };
-        final_rings.push((existing[k - 1].0.clone(), existing[k - 1].1, tag));
-    }
-
-    // Deduplicate consecutive rings at virtually identical Z & XY
-    let mut clean_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::with_capacity(final_rings.len());
-    for r in final_rings {
-        if let Some(prev) = clean_rings.last() {
-            if (prev.1 - r.1).abs() < 1e-7 && is_same_xy(&prev.0, &r.0) {
-                continue;
-            }
-        }
-        clean_rings.push(r);
+    let bot_holes_2d: Vec<Vec<(f64, f64)>> = hole_stacks.iter().map(|st| st[0].0.clone()).collect();
+    let top_holes_2d: Vec<Vec<(f64, f64)>> = hole_stacks.iter().map(|st| st.last().unwrap().0.clone()).collect();
+    if !validate_outer_and_holes_2d(&outer_stack[0].0, &bot_holes_2d)
+        || !validate_outer_and_holes_2d(&outer_stack.last().unwrap().0, &top_holes_2d)
+    {
+        return None;
     }
 
     let mut m = PolyMesh::new();
-    let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
-    for (p2, z, _) in &clean_rings {
-        let mut ring = Vec::with_capacity(n);
-        for &(x, y) in p2 {
-            ring.push(m.add_vert(Vec3::new(x, y, *z)));
+    m.materials = mesh.materials.clone();
+    let add_stack = |m: &mut PolyMesh, stack: &[(Vec<(f64, f64)>, f64, &str)], wall_tag: &str| -> Vec<Vec<usize>> {
+        let mut rings = Vec::with_capacity(stack.len());
+        for (pts, z, _) in stack {
+            let mut ring = Vec::with_capacity(pts.len());
+            for &(x, y) in pts {
+                ring.push(m.add_vert(Vec3::new(x, y, *z)));
+            }
+            rings.push(ring);
         }
-        rings.push(ring);
+        let n = rings[0].len();
+        for i in 0..(rings.len() - 1) {
+            let tag = if stack[i + 1].2 == "bevel" { "bevel" } else { wall_tag };
+            for j in 0..n {
+                let nj = (j + 1) % n;
+                m.add_face(
+                    smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
+                    op_id,
+                    Some(tag),
+                );
+            }
+        }
+        rings
+    };
+
+    let outer_rings = add_stack(&mut m, &outer_stack, "side");
+    let mut bot_hole_ids = Vec::with_capacity(hole_stacks.len());
+    let mut top_hole_ids = Vec::with_capacity(hole_stacks.len());
+    for h_st in &hole_stacks {
+        let hr = add_stack(&mut m, h_st, "hole");
+        bot_hole_ids.push(hr[0].clone());
+        top_hole_ids.push(hr.last().unwrap().clone());
     }
 
-    // Bottom cap
-    let bot_rev: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
-    m.add_face(bot_rev, op_id, Some("bottom"));
-    // Side & bevel quad strips
-    for i in 0..(rings.len() - 1) {
-        let tag = clean_rings[i + 1].2;
-        for j in 0..n {
-            let nj = (j + 1) % n;
-            m.add_face(
-                smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
-                op_id,
-                Some(tag),
-            );
-        }
+    let bot_tris = triangulate_planar_loops_with_holes(&outer_stack[0].0, &outer_rings[0], &bot_holes_2d, &bot_hole_ids);
+    let top_tris = triangulate_planar_loops_with_holes(
+        &outer_stack.last().unwrap().0,
+        outer_rings.last().unwrap(),
+        &top_holes_2d,
+        &top_hole_ids,
+    );
+    for [a, b, c] in bot_tris {
+        m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
     }
-    // Top cap
-    let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
-    m.add_face(top_f, op_id, Some("top"));
+    for [a, b, c] in top_tris {
+        m.add_face(smallvec![a, b, c], op_id, Some("top"));
+    }
+
     m.ensure_outward_winding();
+    if crate::boolean::has_self_intersections(&m) {
+        return None;
+    }
     Some(m)
 }
 
-/// General polyhedral chamfer for arbitrary selected edges via per-face corner shrinking.
+/// General polyhedral chamfer for arbitrary selected edges using coplanar-patch vertex offsets.
 fn bevel_general_polyhedron(
     mesh: &PolyMesh,
     selected_edges: &[(usize, usize)],
     width: f64,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    let sel_set: HashSet<(usize, usize)> = selected_edges.iter().copied().collect();
-    let mut out = PolyMesh::new();
-    let mut face_corner_map: HashMap<(usize, usize), usize> = HashMap::new(); // (fi, orig_v) -> new_v
-
-    // Shrink corners of faces adjacent to selected edges
-    let mut affected_verts: HashSet<usize> = HashSet::new();
-    for &(u, v) in &sel_set {
-        affected_verts.insert(u);
-        affected_verts.insert(v);
+    let adj = mesh.build_adjacency();
+    let mut sharp_sel: Vec<(usize, usize)> = Vec::new();
+    for &e in selected_edges {
+        let ek = edge_key(e.0, e.1);
+        if let Some(inc) = adj.edge_faces.get(&ek) {
+            if inc.len() == 2 && mesh.dihedral_angle(inc[0], inc[1]) > 1e-2 {
+                sharp_sel.push(ek);
+            }
+        }
+    }
+    sharp_sel.sort_unstable();
+    sharp_sel.dedup();
+    if sharp_sel.is_empty() {
+        return Ok(mesh.clone());
     }
 
-    let mut unaffected_map: HashMap<usize, usize> = HashMap::new();
-    for (vi, &p) in mesh.verts.iter().enumerate() {
-        if !affected_verts.contains(&vi) {
-            unaffected_map.insert(vi, out.add_vert(p));
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    let face_normals: Vec<Vec3> = (0..nf).map(|fi| mesh.face_normal(fi)).collect();
+
+    // Group faces into coplanar connected patches so internal triangulation diagonals are never beveled
+    let mut parent: Vec<u32> = (0..nf as u32).collect();
+    for (&e, inc) in &adj.edge_faces {
+        if inc.len() == 2 && sharp_sel.binary_search(&e).is_err() {
+            let n0 = face_normals[inc[0]];
+            let n1 = face_normals[inc[1]];
+            if n0.len_sq() > 1e-12 && n1.len_sq() > 1e-12 && n0.dot(n1) > 1.0 - 1e-4 {
+                dsu_union(&mut parent, inc[0] as u32, inc[1] as u32);
+            }
+        }
+    }
+    let mut patch_of = vec![0usize; nf];
+    for fi in 0..nf {
+        patch_of[fi] = dsu_find(&mut parent, fi as u32) as usize;
+    }
+
+    let mut affected_verts = vec![false; nv];
+    for &(u, v) in &sharp_sel {
+        affected_verts[u] = true;
+        affected_verts[v] = true;
+    }
+
+    // Precompute patch boundary neighbor `(pid, other_v)` list per vertex
+    let mut patch_bnd_nbrs: Vec<SmallVec<[(usize, usize); 6]>> = vec![SmallVec::new(); nv];
+    for (&(u, v), inc) in &adj.edge_faces {
+        if !affected_verts[u] && !affected_verts[v] {
+            continue;
+        }
+        let is_patch_bnd = inc.len() != 2 || patch_of[inc[0]] != patch_of[inc[1]];
+        if !is_patch_bnd {
+            continue;
+        }
+        for &fi in inc {
+            let pid = patch_of[fi];
+            if affected_verts[u] && !patch_bnd_nbrs[u].contains(&(pid, v)) {
+                patch_bnd_nbrs[u].push((pid, v));
+            }
+            if affected_verts[v] && !patch_bnd_nbrs[v].contains(&(pid, u)) {
+                patch_bnd_nbrs[v].push((pid, u));
+            }
         }
     }
 
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let c = mesh.face_centroid(fi);
-        let n = f.verts.len();
-        let mut new_fv: SmallVec<[usize; 4]> = SmallVec::with_capacity(n);
-        for i in 0..n {
-            let v = f.verts[i];
-            if !affected_verts.contains(&v) {
-                new_fv.push(unaffected_map[&v]);
+    for scale in [1.0_f64, 0.5_f64] {
+        let w = width * scale;
+        let mut out = PolyMesh::new();
+        out.materials = mesh.materials.clone();
+        let mut unaffected_map = vec![usize::MAX; nv];
+        for (vi, &p) in mesh.verts.iter().enumerate() {
+            if !affected_verts[vi] {
+                unaffected_map[vi] = out.add_vert(p);
+            }
+        }
+
+        let mut v_to_patches: Vec<SmallVec<[usize; 4]>> = vec![SmallVec::new(); nv];
+        let mut patch_corner_map: Vec<SmallVec<[(usize, usize); 4]>> = vec![SmallVec::new(); nv];
+
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let pid = patch_of[fi];
+            let mut new_fv: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len());
+            for &v in &f.verts {
+                if !affected_verts[v] {
+                    new_fv.push(unaffected_map[v]);
+                    continue;
+                }
+                if !v_to_patches[v].contains(&pid) {
+                    v_to_patches[v].push(pid);
+                }
+                let nvi = if let Some(&(_, id)) = patch_corner_map[v].iter().find(|&&(p, _)| p == pid) {
+                    id
+                } else {
+                    let p = mesh.verts[v];
+                    let mut shift = Vec3::ZERO;
+                    for &(nbr_pid, nb) in &patch_bnd_nbrs[v] {
+                        if nbr_pid == pid && sharp_sel.binary_search(&edge_key(v, nb)).is_ok() {
+                            let d = mesh.verts[nb] - p;
+                            let l = d.len();
+                            if l > 1e-12 {
+                                shift += (d / l) * w.min(l * 0.35);
+                            }
+                        }
+                    }
+                    let id = out.add_vert(p + shift);
+                    patch_corner_map[v].push((pid, id));
+                    id
+                };
+                new_fv.push(nvi);
+            }
+            let nfi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
+            out.faces[nfi].mat_id = f.mat_id;
+        }
+
+        let get_v = |pid: usize, orig_v: usize| -> Option<usize> {
+            if !affected_verts[orig_v] {
+                let m = unaffected_map[orig_v];
+                (m != usize::MAX).then_some(m)
+            } else {
+                patch_corner_map[orig_v]
+                    .iter()
+                    .find(|&&(p, _)| p == pid)
+                    .map(|&(_, id)| id)
+            }
+        };
+
+        // Bridge bevel quads across sharp patch boundaries
+        for (&(u, v), inc_faces) in &adj.edge_faces {
+            if inc_faces.len() != 2 {
                 continue;
             }
-            let prev = f.verts[(i + n - 1) % n];
-            let next = f.verts[(i + 1) % n];
-            let e_prev_sel = sel_set.contains(&edge_key(prev, v));
-            let e_next_sel = sel_set.contains(&edge_key(v, next));
-            let p = mesh.verts[v];
-            let np = if e_prev_sel || e_next_sel {
-                let d_prev = (mesh.verts[prev] - p).normalized();
-                let d_next = (mesh.verts[next] - p).normalized();
-                let l_prev = (mesh.verts[prev] - p).len();
-                let l_next = (mesh.verts[next] - p).len();
-                let mut shift = Vec3::ZERO;
-                if e_prev_sel {
-                    shift = shift + d_prev * width.min(l_prev * 0.35);
+            let f0 = inc_faces[0];
+            let f1 = inc_faces[1];
+            let p0 = patch_of[f0];
+            let p1 = patch_of[f1];
+            if p0 == p1 || (!affected_verts[u] && !affected_verts[v]) {
+                continue;
+            }
+            let fv0 = &mesh.faces[f0].verts;
+            let mut forward = false;
+            for i in 0..fv0.len() {
+                if fv0[i] == u && fv0[(i + 1) % fv0.len()] == v {
+                    forward = true;
+                    break;
                 }
-                if e_next_sel {
-                    shift = shift + d_next * width.min(l_next * 0.35);
+            }
+            let (a, b) = if forward { (u, v) } else { (v, u) };
+            if let (Some(a0), Some(b0), Some(b1), Some(a1)) =
+                (get_v(p0, a), get_v(p0, b), get_v(p1, b), get_v(p1, a))
+            {
+                let mut quad: SmallVec<[usize; 4]> = SmallVec::new();
+                for x in [a0, a1, b1, b0] {
+                    if quad.last().copied() != Some(x) {
+                        quad.push(x);
+                    }
                 }
-                if shift.len_sq() < 1e-12 {
-                    p.lerp(c, 0.1)
-                } else {
-                    p + shift
+                if quad.len() > 1 && quad.first() == quad.last() {
+                    quad.pop();
                 }
+                if quad.len() >= 3 {
+                    out.add_face(quad, op_id, Some("bevel"));
+                }
+            }
+        }
+
+        // Fill vertex corner patches for affected vertices touching >= 3 distinct patches
+        for (v, pids) in v_to_patches.iter().enumerate() {
+            if pids.len() < 3 {
+                continue;
+            }
+            let mut vn = Vec3::ZERO;
+            for &pid in pids {
+                vn += face_normals[pid];
+            }
+            let vn = vn.normalized();
+            if vn.len_sq() < 1e-12 {
+                continue;
+            }
+            let u_ax = if vn.x.abs() < 0.9 {
+                vn.cross(Vec3::X).normalized()
             } else {
-                p.lerp(c, (width / (p - c).len().max(1e-6)).min(0.35))
+                vn.cross(Vec3::Y).normalized()
             };
-            let nvi = out.add_vert(np);
-            face_corner_map.insert((fi, v), nvi);
-            new_fv.push(nvi);
-        }
-        out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
-    }
-
-    // Bridge bevel quads across every edge touching affected vertices
-    let adj = mesh.build_adjacency();
-    for (&(u, v), inc_faces) in &adj.edge_faces {
-        if inc_faces.len() != 2 {
-            continue;
-        }
-        if !affected_verts.contains(&u) && !affected_verts.contains(&v) {
-            continue;
-        }
-        let f0 = inc_faces[0];
-        let f1 = inc_faces[1];
-        // Determine orientation of (u, v) in f0
-        let fv0 = &mesh.faces[f0].verts;
-        let mut forward = false;
-        for i in 0..fv0.len() {
-            if fv0[i] == u && fv0[(i + 1) % fv0.len()] == v {
-                forward = true;
-                break;
-            }
-        }
-        let (a, b) = if forward { (u, v) } else { (v, u) };
-        let a0 = face_corner_map.get(&(f0, a)).copied().or_else(|| unaffected_map.get(&a).copied());
-        let b0 = face_corner_map.get(&(f0, b)).copied().or_else(|| unaffected_map.get(&b).copied());
-        let b1 = face_corner_map.get(&(f1, b)).copied().or_else(|| unaffected_map.get(&b).copied());
-        let a1 = face_corner_map.get(&(f1, a)).copied().or_else(|| unaffected_map.get(&a).copied());
-        if let (Some(a0), Some(b0), Some(b1), Some(a1)) = (a0, b0, b1, a1) {
-            let mut quad: SmallVec<[usize; 4]> = SmallVec::new();
-            for x in [a0, a1, b1, b0] {
-                if quad.last().copied() != Some(x) {
-                    quad.push(x);
+            let v_ax = vn.cross(u_ax).normalized();
+            let center = mesh.verts[v];
+            let mut corners: Vec<(f64, usize)> = pids
+                .iter()
+                .filter_map(|&pid| {
+                    let nvi = patch_corner_map[v].iter().find(|&&(p, _)| p == pid)?.1;
+                    let d = out.verts[nvi] - center;
+                    Some((d.dot(v_ax).atan2(d.dot(u_ax)), nvi))
+                })
+                .collect();
+            corners.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut poly: SmallVec<[usize; 4]> = SmallVec::new();
+            for (_, vi) in corners {
+                if !poly.contains(&vi) {
+                    poly.push(vi);
                 }
             }
-            if quad.len() > 1 && quad.first() == quad.last() {
-                quad.pop();
+            if poly.len() >= 3 {
+                out.add_face(poly, op_id, Some("bevel_corner"));
             }
-            if quad.len() >= 3 {
-                out.add_face(quad, op_id, Some("bevel"));
-            }
+        }
+
+        out.weld_and_clean(1e-6);
+        out.ensure_outward_winding();
+        let inv = MeshInvariants::compute(&out);
+        if inv.watertight
+            && inv.consistent_winding
+            && inv.non_manifold_edges == 0
+            && !inv.has_negligible_volume()
+            && !crate::boolean::has_self_intersections(&out)
+        {
+            return Ok(out);
         }
     }
 
-    // Fill vertex corner patches for every affected vertex
-    let mut v_to_faces: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        for &vi in &f.verts {
-            if affected_verts.contains(&vi) {
-                v_to_faces.entry(vi).or_default().push(fi);
-            }
-        }
-    }
-    for (v, inc) in v_to_faces {
-        if inc.len() < 3 {
-            continue;
-        }
-        // Order incident corners angularly around average vertex normal
-        let mut vn = Vec3::ZERO;
-        for &fi in &inc {
-            vn = vn + mesh.face_normal(fi);
-        }
-        let vn = vn.normalized();
-        let u_ax = if vn.x.abs() < 0.9 {
-            vn.cross(Vec3::X).normalized()
-        } else {
-            vn.cross(Vec3::Y).normalized()
-        };
-        let v_ax = vn.cross(u_ax).normalized();
-        let center = mesh.verts[v];
-        let mut corners: Vec<(f64, usize)> = inc
-            .iter()
-            .filter_map(|&fi| {
-                let nvi = face_corner_map.get(&(fi, v)).copied()?;
-                let d = out.verts[nvi] - center;
-                Some((d.dot(v_ax).atan2(d.dot(u_ax)), nvi))
-            })
-            .collect();
-        corners.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let poly: SmallVec<[usize; 4]> = corners.into_iter().map(|(_, vi)| vi).collect();
-        if poly.len() >= 3 {
-            out.add_face(poly, op_id, Some("bevel_corner"));
-        }
-    }
-
-    out.weld_and_clean(1e-6);
-    out.ensure_outward_winding();
-    Ok(out)
+    Err(format!(
+        "bevel: could not cleanly bevel selected edges at width={width} without self-intersection or invalid topology"
+    ))
 }
 
 /// Exact Catmull-Clark subdivision (`levels` iterations) on closed manifold polyhedral meshes.
@@ -1011,8 +1522,8 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     out
 }
 
-/// Hollow a closed solid with wall thickness `t`, optionally opening the top face
-/// (ideal for enclosures, cups, housings).
+/// Hollow a solid with uniform wall thickness `t` (using normal-offset solidify first,
+/// with star-shaped convex AABB fallback for smooth fillets where `t >= fillet_radius`).
 pub fn shell_solid(
     mesh: &PolyMesh,
     thickness: f64,
@@ -1030,32 +1541,56 @@ pub fn shell_solid(
     if sx <= 0.01 || sy <= 0.01 {
         return Err("shell thickness exceeds part dimensions".into());
     }
-    let mut inner = mesh.clone();
     if open_top {
         if thickness >= sz.z * 0.99 {
             return Err("shell thickness exceeds part height".into());
-        }
-        // Keep floor thickness = `thickness` at bottom, extend cavity above top to cut open cleanly
-        let z_floor = bb.min.z + thickness;
-        let z_top_ext = bb.max.z + thickness.max(0.05 * sz.z.max(1e-6));
-        for v in &mut inner.verts {
-            v.x = c.x + (v.x - c.x) * sx;
-            v.y = c.y + (v.y - c.y) * sy;
-            let tz = ((v.z - bb.min.z) / sz.z.max(1e-9)).clamp(0.0, 1.0);
-            v.z = z_floor + tz * (z_top_ext - z_floor);
         }
     } else {
         let sz_s = (sz.z - 2.0 * thickness) / sz.z.max(1e-9);
         if sz_s <= 0.01 {
             return Err("shell thickness exceeds part height".into());
         }
-        for v in &mut inner.verts {
-            v.x = c.x + (v.x - c.x) * sx;
-            v.y = c.y + (v.y - c.y) * sy;
-            v.z = c.z + (v.z - c.z) * sz_s;
+    }
+
+    match crate::deform::solidify_mesh(mesh, thickness, -1.0, open_top, op_id) {
+        Ok(res) => return Ok(res),
+        Err(solidify_err) => {
+            let inv = MeshInvariants::compute(mesh);
+            let mesh_scale = sz.x.max(sz.y).max(sz.z).max(1e-9);
+            let is_star_convex = inv.watertight
+                && inv.genus == 0
+                && (0..mesh.faces.len()).all(|fi| {
+                    let fnrm = mesh.face_normal(fi);
+                    fnrm.len_sq() > 1e-12 && (mesh.face_centroid(fi) - c).dot(fnrm) > 1e-6 * mesh_scale
+                });
+            if !is_star_convex {
+                return Err(solidify_err);
+            }
+            let mut inner = mesh.clone();
+            if open_top {
+                let z_floor = bb.min.z + thickness;
+                let z_top_ext = bb.max.z + thickness.max(0.05 * sz.z.max(1e-6));
+                for v in &mut inner.verts {
+                    v.x = c.x + (v.x - c.x) * sx;
+                    v.y = c.y + (v.y - c.y) * sy;
+                    let tz = ((v.z - bb.min.z) / sz.z.max(1e-9)).clamp(0.0, 1.0);
+                    v.z = z_floor + tz * (z_top_ext - z_floor);
+                }
+            } else {
+                let sz_s = (sz.z - 2.0 * thickness) / sz.z.max(1e-9);
+                for v in &mut inner.verts {
+                    v.x = c.x + (v.x - c.x) * sx;
+                    v.y = c.y + (v.y - c.y) * sy;
+                    v.z = c.z + (v.z - c.z) * sz_s;
+                }
+            }
+            let res = boolean_op(mesh, &inner, BoolOp::Difference, Some("cavity"), op_id)?;
+            if crate::boolean::has_self_intersections(&res) {
+                return Err(solidify_err);
+            }
+            Ok(res)
         }
     }
-    boolean_op(mesh, &inner, BoolOp::Difference, Some("cavity"), op_id)
 }
 
 /// Mirror a mesh across the X=0, Y=0, or Z=0 plane, optionally unioning with the original.

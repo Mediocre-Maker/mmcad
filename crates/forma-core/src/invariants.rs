@@ -24,6 +24,58 @@ pub(crate) fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
     }
 }
 
+/// Partition mesh faces into connected shell components via sort-based edge Union-Find.
+pub(crate) fn face_components(mesh: &PolyMesh) -> (usize, Vec<u32>) {
+    let n_faces = mesh.faces.len();
+    if n_faces == 0 {
+        return (0, Vec::new());
+    }
+    let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n_faces * 4);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        let fi32 = fi as u32;
+        for i in 0..n {
+            let u = f.verts[i];
+            let v = f.verts[(i + 1) % n];
+            if u != v {
+                let (a, b) = if u < v { (u as u32, v as u32) } else { (v as u32, u as u32) };
+                edges.push((a, b, fi32));
+            }
+        }
+    }
+    edges.sort_unstable_by_key(|&(a, b, _)| ((a as u64) << 32) | (b as u64));
+
+    let mut parent: Vec<u32> = (0..n_faces as u32).collect();
+    let mut i = 0;
+    let m = edges.len();
+    while i < m {
+        let (u, v, f0) = edges[i];
+        let mut j = i + 1;
+        while j < m && edges[j].0 == u && edges[j].1 == v {
+            dsu_union(&mut parent, f0, edges[j].2);
+            j += 1;
+        }
+        i = j;
+    }
+
+    let mut root_to_cid = vec![u32::MAX; n_faces];
+    let mut face_comp = vec![0u32; n_faces];
+    let mut nc = 0u32;
+    for fi in 0..n_faces {
+        let r = dsu_find(&mut parent, fi as u32) as usize;
+        let cid = if root_to_cid[r] == u32::MAX {
+            let id = nc;
+            root_to_cid[r] = id;
+            nc += 1;
+            id
+        } else {
+            root_to_cid[r]
+        };
+        face_comp[fi] = cid;
+    }
+    (nc as usize, face_comp)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MeshInvariants {
     pub verts: usize,
@@ -64,6 +116,8 @@ impl MeshInvariants {
         }
 
         // Single-pass half-edge collection, face area/tri count, and signed volume!
+        let diag_sq = if bb.is_valid() { bb.size().len_sq() } else { 0.0 };
+        let area_tol = (1e-14 * diag_sq).min(1e-12).max(1e-30);
         let mut half_edges: Vec<(u32, u32, u32, i8)> = Vec::with_capacity(faces * 4);
         let mut degenerate_faces = 0usize;
         let mut tris = 0usize;
@@ -94,7 +148,7 @@ impl MeshInvariants {
                 }
                 let f_area = 0.5 * area_vec.len();
                 surface_area += f_area;
-                if f_area < 1e-12 {
+                if f_area < area_tol {
                     degenerate_faces += 1;
                 }
             } else {
@@ -197,13 +251,22 @@ impl MeshInvariants {
         }
     }
 
-    /// Scale-invariant check for zero or collapsed/pancake volume (`mean thickness <= 1e-9 * bbox_diag`).
+    /// Scale-invariant check for zero or collapsed/sliver volume across arbitrary length units
+    /// (`volume / surface_area^1.5 <= 1e-9` or `mean thickness <= 1e-9 * bbox_diag`).
     pub fn has_negligible_volume(&self) -> bool {
         if !(self.signed_volume.is_finite() && self.signed_volume > 0.0) {
             return true;
         }
         let diag = (self.size[0] * self.size[0] + self.size[1] * self.size[1] + self.size[2] * self.size[2]).sqrt();
         if !(diag.is_finite() && diag > 0.0 && self.surface_area.is_finite() && self.surface_area > 0.0) {
+            return true;
+        }
+        let area_1_5 = self.surface_area * self.surface_area.sqrt();
+        if !(area_1_5.is_finite() && area_1_5 > 0.0) {
+            return true;
+        }
+        let iso_ratio = self.volume / area_1_5;
+        if !iso_ratio.is_finite() || iso_ratio <= 1e-9 {
             return true;
         }
         self.volume <= 1e-9 * self.surface_area * diag

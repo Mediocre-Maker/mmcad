@@ -3,6 +3,11 @@
 //! - Non-linear deformers: `deform_simple` (bend, twist, taper), `deform_curve`, `deform_lattice`
 //!   with automatic edge pre-subdivision so coarse primitives deform smoothly!
 
+use crate::curves::{
+    extract_face_set_boundary_loops, point_in_poly_2d, poly_area_2d,
+    triangulate_planar_loops_with_holes, validate_outer_and_holes_2d,
+};
+use crate::invariants::dsu_union;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
@@ -78,10 +83,179 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     cur
 }
 
-/// True normal-offset Solidify modifier (angle-weighted vertex pseudonormals + miter clamping).
-/// Works cleanly on concave L-shapes, curved vaults, and open shells without AABB distortion!
+/// Solve 3x3 symmetric eigenproblem via Jacobi rotations and return the unique-plane
+/// vertex offset direction `x` minimizing `sum (u_i · x - 1)^2` (with singular cutoff `0.05`).
+fn solve_vertex_offset_dir(raw_normals: &[Vec3], avg_norm: Vec3) -> Vec3 {
+    // Cluster nearly parallel incident face normals so triangulated planar patches count as 1 plane.
+    let mut planes: SmallVec<[Vec3; 6]> = SmallVec::new();
+    let mut counts: SmallVec<[usize; 6]> = SmallVec::new();
+    for &n in raw_normals {
+        if let Some(idx) = planes.iter().position(|p| p.dot(n) > 1.0 - 1e-4) {
+            planes[idx] = (planes[idx] * (counts[idx] as f64) + n).normalized();
+            counts[idx] += 1;
+        } else {
+            planes.push(n);
+            counts.push(1);
+        }
+    }
+
+    let m = planes.len();
+    if m == 0 {
+        return Vec3::ZERO;
+    }
+    if m == 1 {
+        return planes[0];
+    }
+    if m == 2 {
+        let d = 1.0 + planes[0].dot(planes[1]);
+        if d > 0.15 {
+            let x = (planes[0] + planes[1]) / d;
+            let xl = x.len();
+            return if xl > 2.5 { x * (2.5 / xl) } else { x };
+        }
+    }
+
+    // Build A = (1/m) sum u_i u_i^T and b = (1/m) sum u_i
+    let inv_m = 1.0 / (m as f64);
+    let mut a = [[0.0f64; 3]; 3];
+    let mut b = Vec3::ZERO;
+    for &u in &planes {
+        b += u;
+        let arr = u.to_array();
+        for r in 0..3 {
+            for c in 0..3 {
+                a[r][c] += arr[r] * arr[c] * inv_m;
+            }
+        }
+    }
+    b = b * inv_m;
+
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..8 {
+        for (p, q) in [(0usize, 1usize), (0, 2), (1, 2)] {
+            let apq = a[p][q];
+            if apq.abs() <= 1e-15 {
+                continue;
+            }
+            let tau = (a[q][q] - a[p][p]) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+            let app = a[p][p] - t * apq;
+            let aqq = a[q][q] + t * apq;
+            a[p][p] = app;
+            a[q][q] = aqq;
+            a[p][q] = 0.0;
+            a[q][p] = 0.0;
+            let r = 3 - p - q;
+            let arp = a[r][p];
+            let arq = a[r][q];
+            a[r][p] = c * arp - s * arq;
+            a[p][r] = a[r][p];
+            a[r][q] = s * arp + c * arq;
+            a[q][r] = a[r][q];
+            for row in 0..3 {
+                let vp = v[row][p];
+                let vq = v[row][q];
+                v[row][p] = c * vp - s * vq;
+                v[row][q] = s * vp + c * vq;
+            }
+        }
+    }
+
+    let mut x = Vec3::ZERO;
+    for k in 0..3 {
+        if a[k][k] >= 0.05 {
+            let ek = Vec3::new(v[0][k], v[1][k], v[2][k]);
+            x += ek * (b.dot(ek) / a[k][k]);
+        }
+    }
+    if x.len_sq() >= 0.25 {
+        let xl = x.len();
+        return if xl > 2.5 { x * (2.5 / xl) } else { x };
+    }
+
+    let mut min_dot = 1.0f64;
+    for &u in &planes {
+        let d = avg_norm.dot(u);
+        if d > 0.1 {
+            min_dot = min_dot.min(d);
+        }
+    }
+    let miter = (1.0 / min_dot.max(0.4)).clamp(1.0, 2.5);
+    avg_norm * miter
+}
+
+/// Re-triangulate one side (`outer` or `cavity`) of a planar solidify patch with holes/notches.
+fn retriangulate_solidify_patch(
+    mesh: &PolyMesh,
+    patch_k: &[usize],
+    keep_faces: &[usize],
+    vert_map: &[Option<usize>],
+    is_inner: bool,
+    pn: Vec3,
+    out: &PolyMesh,
+) -> Option<Vec<[usize; 3]>> {
+    let patch_mesh_faces: Vec<usize> = patch_k.iter().map(|&ki| keep_faces[ki]).collect();
+    let loops_orig = extract_face_set_boundary_loops(mesh, &patch_mesh_faces)?;
+    let ref_ax = if pn.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    let u_ax = ref_ax.cross(pn).normalized();
+    let v_ax = pn.cross(u_ax).normalized();
+    let origin = out.verts[vert_map[loops_orig[0][0]]?];
+
+    let mut outers: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::new();
+    let mut holes: Vec<(Vec<(f64, f64)>, Vec<usize>)> = Vec::new();
+    for lp in loops_orig {
+        let mut p2 = Vec::with_capacity(lp.len());
+        let mut ids = Vec::with_capacity(lp.len());
+        for vi in lp {
+            let mapped = vert_map[vi]?;
+            let d = out.verts[mapped] - origin;
+            p2.push((d.dot(u_ax), d.dot(v_ax)));
+            ids.push(mapped);
+        }
+        let area = poly_area_2d(&p2);
+        if area > 0.0 {
+            outers.push((p2, ids));
+        } else if area < 0.0 {
+            holes.push((p2, ids));
+        } else {
+            return None;
+        }
+    }
+    if outers.is_empty() {
+        return None;
+    }
+
+    let mut tris_out = Vec::new();
+    let multi_outer = outers.len() > 1;
+    for (o_pts, o_ids) in &outers {
+        let mut h_pts = Vec::new();
+        let mut h_ids = Vec::new();
+        for (hp, hi) in &holes {
+            if !multi_outer || point_in_poly_2d(hp[0], o_pts) {
+                h_pts.push(hp.clone());
+                h_ids.push(hi.clone());
+            }
+        }
+        if !validate_outer_and_holes_2d(o_pts, &h_pts) {
+            return None;
+        }
+        for [a, b, c] in triangulate_planar_loops_with_holes(o_pts, o_ids, &h_pts, &h_ids) {
+            tris_out.push(if is_inner { [a, c, b] } else { [a, b, c] });
+        }
+    }
+    Some(tris_out)
+}
+
+/// True normal-offset Solidify modifier (unique-plane pseudoinverse offset + coplanar patch
+/// re-triangulation for holed/notched solids).
 /// When `open_top == true` on a closed solid, removes top faces (`normal.z > 0.85` at `z_max`) first,
-/// then offsets the remaining shell along exact vertex pseudonormals and bridges the rim cleanly.
+/// then offsets the remaining shell along exact vertex offsets and bridges the rim cleanly.
 pub fn solidify_mesh(
     mesh: &PolyMesh,
     thickness: f64,
@@ -89,9 +263,14 @@ pub fn solidify_mesh(
     open_top: bool,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if thickness.abs() < 1e-6 {
-        return Err("solidify thickness must be non-zero".into());
+    if !thickness.is_finite() || !offset.is_finite() || thickness.abs() <= 1e-9 {
+        return Err("solidify thickness must be finite and non-zero".into());
     }
+    let (thickness, offset) = if thickness < 0.0 {
+        (-thickness, -offset)
+    } else {
+        (thickness, offset)
+    };
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("solidify: empty mesh".into());
     }
@@ -102,8 +281,7 @@ pub fn solidify_mesh(
     for (fi, f) in mesh.faces.iter().enumerate() {
         if open_top {
             let n = mesh.face_normal(fi);
-            let z_avg = f.verts.iter().map(|&vi| mesh.verts[vi].z).sum::<f64>() / (f.verts.len().max(1) as f64);
-            if n.z > 0.85 && (z_avg - bb.max.z).abs() < z_tol {
+            if n.z > 0.85 && f.verts.iter().all(|&vi| (mesh.verts[vi].z - bb.max.z).abs() < z_tol) {
                 continue;
             }
         }
@@ -113,15 +291,19 @@ pub fn solidify_mesh(
         return Err("solidify: no faces left after removing top".into());
     }
 
-    // Compute angle-weighted vertex pseudonormals & even-thickness miter scale factor
+    // Compute angle-weighted vertex pseudonormals and unique-plane offset vectors
     let nv = mesh.verts.len();
     let mut v_norm = vec![Vec3::ZERO; nv];
     let mut v_face_normals: Vec<Vec<Vec3>> = vec![Vec::new(); nv];
+    let mut keep_normals: Vec<Vec3> = Vec::with_capacity(keep_faces.len());
 
     for &fi in &keep_faces {
         let f = &mesh.faces[fi];
         let fnrm = mesh.face_normal(fi);
-        if fnrm.len_sq() < 1e-12 { continue; }
+        keep_normals.push(fnrm);
+        if fnrm.len_sq() < 1e-12 {
+            continue;
+        }
         let k = f.verts.len();
         for ci in 0..k {
             let vi = f.verts[ci];
@@ -136,22 +318,14 @@ pub fn solidify_mesh(
         }
     }
 
-    // Even-thickness offset: d_v = thickness / mean(dot(n_v, n_f)), miter-clamped to [1.0, 2.2]
     let mut v_disp = vec![Vec3::ZERO; nv];
     for vi in 0..nv {
         let n = v_norm[vi].normalized();
         if n.len_sq() < 1e-12 {
             continue;
         }
-        let mut min_dot = 1.0f64;
-        for &fnrm in &v_face_normals[vi] {
-            let d = n.dot(fnrm);
-            if d > 0.1 {
-                min_dot = min_dot.min(d);
-            }
-        }
-        let miter = (1.0 / min_dot.max(0.45)).clamp(1.0, 2.2);
-        v_disp[vi] = n * (thickness * miter);
+        let x = solve_vertex_offset_dir(&v_face_normals[vi], n);
+        v_disp[vi] = x * thickness;
     }
 
     // offset in [-1.0, +1.0]: -1.0 = inward only, 0.0 = centered, +1.0 = outward only
@@ -178,60 +352,172 @@ pub fn solidify_mesh(
         }
     }
 
-    // Track directed boundary edges of the kept face set so we bridge the rim cleanly
-    let mut dir_count: HashMap<(usize, usize), usize> = HashMap::new();
-    for &fi in &keep_faces {
+    // Group kept faces into connected coplanar patches and collect naked rim edges in one sorted pass
+    let nk = keep_faces.len();
+    let mut half_edges: Vec<(u32, u32, u32, i8)> = Vec::with_capacity(nk * 4);
+    for (ki, &fi) in keep_faces.iter().enumerate() {
         let f = &mesh.faces[fi];
         let k = f.verts.len();
-        // Outer shell face (original winding)
-        let mut ov: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
-        let mut iv: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
-        for &vi in &f.verts {
-            ov.push(outer_map[vi].unwrap());
-            iv.push(inner_map[vi].unwrap());
-        }
-        let ofi = out.add_face(ov, op_id, Some("outer"));
-        out.faces[ofi].mat_id = f.mat_id;
-        for t in &f.tags { out.faces[ofi].add_tag(t.clone()); }
-
-        // Inner shell face (reversed winding)
-        iv.reverse();
-        let ifi = out.add_face(iv, op_id, Some("cavity"));
-        out.faces[ifi].mat_id = f.mat_id;
-
-        // Guard against excessive thickness folding/inverting outer or inner offset faces
-        let orig_n = mesh.face_normal(fi);
-        if orig_n.len_sq() > 1e-12 {
-            let out_n = out.face_normal(ofi);
-            let in_n = out.face_normal(ifi);
-            if out_n.dot(orig_n) <= 1e-4 || (-in_n).dot(orig_n) <= 1e-4 {
-                return Err(format!(
-                    "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
-                ));
-            }
-        }
-
+        let ki32 = ki as u32;
         for ci in 0..k {
             let a = f.verts[ci];
             let b = f.verts[(ci + 1) % k];
-            *dir_count.entry((a, b)).or_insert(0) += 1;
+            if a != b {
+                if a < b {
+                    half_edges.push((a as u32, b as u32, ki32, 1));
+                } else {
+                    half_edges.push((b as u32, a as u32, ki32, -1));
+                }
+            }
+        }
+    }
+    half_edges.sort_unstable_by_key(|&(u, v, _, _)| ((u as u64) << 32) | (v as u64));
+    let mut parent: Vec<u32> = (0..nk as u32).collect();
+    let mut rim_edges: Vec<(usize, usize)> = Vec::new();
+    let mut ei = 0;
+    while ei < half_edges.len() {
+        let (u, v, _, _) = half_edges[ei];
+        let mut ej = ei + 1;
+        while ej < half_edges.len() && half_edges[ej].0 == u && half_edges[ej].1 == v {
+            ej += 1;
+        }
+        if ej - ei == 1 {
+            let dir = half_edges[ei].3;
+            rim_edges.push(if dir > 0 { (u as usize, v as usize) } else { (v as usize, u as usize) });
+        } else if ej - ei == 2 {
+            let k0 = half_edges[ei].2 as usize;
+            let k1 = half_edges[ei + 1].2 as usize;
+            let n0 = keep_normals[k0];
+            let n1 = keep_normals[k1];
+            if n0.len_sq() > 1e-12 && n1.len_sq() > 1e-12 && n0.dot(n1) > 1.0 - 1e-4 {
+                dsu_union(&mut parent, k0 as u32, k1 as u32);
+            }
+        }
+        ei = ej;
+    }
+
+    let mut root_to_pid = vec![usize::MAX; nk];
+    let mut patches: Vec<Vec<usize>> = Vec::new();
+    for ki in 0..nk {
+        let r = crate::invariants::dsu_find(&mut parent, ki as u32) as usize;
+        let pid = if root_to_pid[r] == usize::MAX {
+            let id = patches.len();
+            root_to_pid[r] = id;
+            patches.push(Vec::new());
+            id
+        } else {
+            root_to_pid[r]
+        };
+        patches[pid].push(ki);
+    }
+
+    for patch in patches {
+        let mut patch_outer_fis = Vec::with_capacity(patch.len());
+        let mut patch_inner_fis = Vec::with_capacity(patch.len());
+        let mut outer_bad = false;
+        let mut inner_bad = false;
+        let mut pn = Vec3::ZERO;
+
+        for &ki in &patch {
+            let fi = keep_faces[ki];
+            let f = &mesh.faces[fi];
+            let orig_n = keep_normals[ki];
+            pn += orig_n;
+
+            let mut ov: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len());
+            let mut iv: SmallVec<[usize; 4]> = SmallVec::with_capacity(f.verts.len());
+            for &vi in &f.verts {
+                ov.push(outer_map[vi].unwrap());
+                iv.push(inner_map[vi].unwrap());
+            }
+            let ofi = out.add_face(ov, op_id, Some("outer"));
+            out.faces[ofi].mat_id = f.mat_id;
+            for t in &f.tags {
+                out.faces[ofi].add_tag(t.clone());
+            }
+            patch_outer_fis.push(ofi);
+
+            iv.reverse();
+            let ifi = out.add_face(iv, op_id, Some("cavity"));
+            out.faces[ifi].mat_id = f.mat_id;
+            patch_inner_fis.push(ifi);
+
+            if orig_n.len_sq() > 1e-12 {
+                if out.face_normal(ofi).dot(orig_n) <= 1e-4 {
+                    outer_bad = true;
+                }
+                if (-out.face_normal(ifi)).dot(orig_n) <= 1e-4 {
+                    inner_bad = true;
+                }
+            }
+        }
+
+        if !outer_bad && !inner_bad {
+            continue;
+        }
+        let pn = pn.normalized();
+        if patch.len() < 2 || pn.len_sq() < 1e-12 {
+            return Err(format!(
+                "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
+            ));
+        }
+
+        let rep0 = &mesh.faces[keep_faces[patch[0]]];
+        let rep_mat = rep0.mat_id;
+        let rep_tags = rep0.tags.clone();
+
+        if outer_bad {
+            let Some(new_tris) =
+                retriangulate_solidify_patch(mesh, &patch, &keep_faces, &outer_map, false, pn, &out)
+            else {
+                return Err(format!(
+                    "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
+                ));
+            };
+            for &ofi in &patch_outer_fis {
+                out.faces[ofi].verts.clear();
+            }
+            for t in new_tris {
+                let nfi = out.add_face(SmallVec::from_slice(&t), op_id, Some("outer"));
+                out.faces[nfi].mat_id = rep_mat;
+                for tg in &rep_tags {
+                    out.faces[nfi].add_tag(tg.clone());
+                }
+            }
+        }
+        if inner_bad {
+            let Some(new_tris) =
+                retriangulate_solidify_patch(mesh, &patch, &keep_faces, &inner_map, true, pn, &out)
+            else {
+                return Err(format!(
+                    "solidify thickness ({thickness}) inverts offset faces / self-intersects; reduce thickness"
+                ));
+            };
+            for &ifi in &patch_inner_fis {
+                out.faces[ifi].verts.clear();
+            }
+            for t in new_tris {
+                let nfi = out.add_face(SmallVec::from_slice(&t), op_id, Some("cavity"));
+                out.faces[nfi].mat_id = rep_mat;
+            }
         }
     }
 
-    // Bridge every naked boundary half-edge (a -> b where (b -> a) is absent) with a rim quad
-    for (&(a, b), &cnt) in &dir_count {
-        if cnt == 1 && !dir_count.contains_key(&(b, a)) {
-            let oa = outer_map[a].unwrap();
-            let ob = outer_map[b].unwrap();
-            let ib = inner_map[b].unwrap();
-            let ia = inner_map[a].unwrap();
-            // Outer face uses (oa -> ob), inner reversed face uses (ib -> ia), so rim uses (ob -> oa -> ia -> ib)
-            out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
-        }
+    out.faces.retain(|f| f.verts.len() >= 3);
+
+    // Bridge every naked boundary half-edge deterministically
+    rim_edges.sort_unstable();
+    for (a, b) in rim_edges {
+        let oa = outer_map[a].unwrap();
+        let ob = outer_map[b].unwrap();
+        let ib = inner_map[b].unwrap();
+        let ia = inner_map[a].unwrap();
+        out.add_face(smallvec![ob, oa, ia, ib], op_id, Some("rim"));
     }
 
+    out.compact_unused_verts();
     out.ensure_outward_winding();
-    if out.faces.len() <= 8_000 && crate::boolean::has_self_intersections(&out) {
+    if crate::boolean::has_self_intersections(&out) {
         return Err(format!(
             "solidify thickness ({thickness}) produces a self-intersecting shell; reduce thickness"
         ));

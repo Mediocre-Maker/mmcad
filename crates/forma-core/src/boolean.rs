@@ -19,8 +19,10 @@
 //! 8. Deterministic perturbation retry (2 nudged `(shift, scale)` attempts) on grazing curved seams,
 //!    un-normalizing the final mesh back to world coordinates.
 
+use crate::invariants::face_components;
 use crate::math::{Aabb, Vec3};
 use crate::mesh::{edge_key, Face, LineageId, PolyMesh};
+use crate::spatial::AabbBvh;
 use smallvec::SmallVec;
 use std::collections::HashSet;
 use std::f64::consts::PI;
@@ -49,9 +51,22 @@ struct Tri {
 impl Tri {
     #[inline]
     fn from_verts(v0: Vec3, v1: Vec3, v2: Vec3, tag_idx: u32, lineage: LineageId, mat_id: u16) -> Option<Self> {
+        Self::from_verts_tol(v0, v1, v2, tag_idx, lineage, mat_id, 1e-13)
+    }
+
+    #[inline]
+    fn from_verts_tol(
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        tag_idx: u32,
+        lineage: LineageId,
+        mat_id: u16,
+        min_cross: f64,
+    ) -> Option<Self> {
         let n = (v1 - v0).cross(v2 - v0);
         let l = n.len();
-        if l < 1e-13 {
+        if !l.is_finite() || l < min_cross {
             return None;
         }
         let normal = n / l;
@@ -74,185 +89,119 @@ impl Tri {
     }
 }
 
-/// Flat array-backed binary AABB-BVH for O(log N) triangle overlap & ray/winding queries.
-struct BvhNode {
-    aabb: Aabb,
-    left: u32,  // if count > 0, start index into `indices`; else left child node index
-    right: u32, // right child node index (unused for leaf)
-    count: u32, // > 0 => leaf
-}
-
-struct TriBvh {
-    nodes: Vec<BvhNode>,
-    indices: Vec<u32>,
-    root_aabb: Aabb,
-}
+/// Wrapper over shared `AabbBvh` providing triangle overlap & ray/winding queries.
+struct TriBvh(AabbBvh);
 
 impl TriBvh {
     fn build(tris: &[Tri]) -> Self {
-        let n = tris.len();
-        if n == 0 {
-            return Self {
-                nodes: Vec::new(),
-                indices: Vec::new(),
-                root_aabb: Aabb::empty(),
-            };
-        }
-        let mut indices: Vec<u32> = (0..n as u32).collect();
-        let mut nodes = Vec::with_capacity(n * 2);
-        Self::build_rec(tris, &mut indices, &mut nodes, 0, n);
-        let root_aabb = nodes[0].aabb;
-        Self {
-            nodes,
-            indices,
-            root_aabb,
-        }
-    }
-
-    fn build_rec(tris: &[Tri], indices: &mut [u32], nodes: &mut Vec<BvhNode>, start: usize, end: usize) -> u32 {
-        let mut aabb = Aabb::empty();
-        let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
-        let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for &idx in &indices[start..end] {
-            let t = &tris[idx as usize];
-            aabb.min = aabb.min.min(t.aabb.min);
-            aabb.max = aabb.max.max(t.aabb.max);
-            cmin = cmin.min(t.centroid);
-            cmax = cmax.max(t.centroid);
-        }
-        let count = end - start;
-        let node_idx = nodes.len() as u32;
-        nodes.push(BvhNode {
-            aabb,
-            left: start as u32,
-            right: 0,
-            count: count as u32,
-        });
-        if count <= 4 {
-            return node_idx;
-        }
-        let ext = cmax - cmin;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z {
-            0
-        } else if ext.y >= ext.z {
-            1
-        } else {
-            2
-        };
-        let split_val = match axis {
-            0 => 0.5 * (cmin.x + cmax.x),
-            1 => 0.5 * (cmin.y + cmax.y),
-            _ => 0.5 * (cmin.z + cmax.z),
-        };
-        let mut mid = start;
-        for i in start..end {
-            let c = tris[indices[i] as usize].centroid;
-            let cv = match axis {
-                0 => c.x,
-                1 => c.y,
-                _ => c.z,
-            };
-            if cv < split_val {
-                indices.swap(i, mid);
-                mid += 1;
-            }
-        }
-        if mid == start || mid == end {
-            mid = start + count / 2;
-        }
-        let left = Self::build_rec(tris, indices, nodes, start, mid);
-        let right = Self::build_rec(tris, indices, nodes, mid, end);
-        nodes[node_idx as usize].left = left;
-        nodes[node_idx as usize].right = right;
-        nodes[node_idx as usize].count = 0;
-        node_idx
+        let aabbs: Vec<Aabb> = tris.iter().map(|t| t.aabb).collect();
+        Self(AabbBvh::build(&aabbs))
     }
 
     /// Collect all triangle indices whose AABB overlaps `query` (within `eps`).
+    #[inline]
     fn query_aabb(&self, query: &Aabb, eps: f64, out: &mut Vec<u32>) {
-        out.clear();
-        if self.nodes.is_empty() || !self.root_aabb.overlaps(query, eps) {
-            return;
-        }
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let node = &self.nodes[ni as usize];
-            if !node.aabb.overlaps(query, eps) {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.left as usize;
-                let e = s + node.count as usize;
-                out.extend_from_slice(&self.indices[s..e]);
-            } else {
-                stack.push(node.left);
-                stack.push(node.right);
-            }
-        }
+        self.0.query_aabb(query, eps, usize::MAX, out);
     }
 
     /// Fast O(log N) exact ray-parity inside test along a non-axis-aligned golden-ratio ray.
     /// If ray 1 grazes an edge/vertex, tries a second independent irrational ray in O(log N)
     /// before falling back to exact Generalized Winding Number.
+    #[inline]
     fn point_inside(&self, tris: &[Tri], p: Vec3) -> bool {
-        if self.nodes.is_empty() || !self.root_aabb.overlaps(&Aabb { min: p, max: p }, 1e-6) {
-            return false;
-        }
-        const RAYS: [(Vec3, Vec3); 2] = [
-            (
-                Vec3 { x: 0.7310552815, y: 0.5178911243, z: 0.4442371891 },
-                Vec3 { x: 1.0 / 0.7310552815, y: 1.0 / 0.5178911243, z: 1.0 / 0.4442371891 },
-            ),
-            (
-                Vec3 { x: 0.3917284512, y: 0.8129471638, z: 0.4309184726 },
-                Vec3 { x: 1.0 / 0.3917284512, y: 1.0 / 0.8129471638, z: 1.0 / 0.4309184726 },
-            ),
-        ];
+        bvh_point_inside_filtered(&self.0, &self.0.root_aabb, tris, None, 0, p)
+    }
+}
 
-        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
-        for &(ray_dir, inv_dir) in &RAYS {
-            let mut hits = 0u32;
-            let mut grazing = false;
-            stack.clear();
-            stack.push(0);
-            while let Some(ni) = stack.pop() {
-                let node = &self.nodes[ni as usize];
-                if !ray_hits_aabb(p, inv_dir, &node.aabb) {
-                    continue;
-                }
-                if node.count > 0 {
-                    let s = node.left as usize;
-                    let e = s + node.count as usize;
-                    for &ti in &self.indices[s..e] {
-                        let t = &tris[ti as usize];
-                        if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, 1e-4) {
+fn bvh_point_inside_filtered(
+    bvh: &AabbBvh,
+    comp_bb: &Aabb,
+    tris: &[Tri],
+    tri_comp: Option<&[u32]>,
+    target_comp: u32,
+    p: Vec3,
+) -> bool {
+    if bvh.nodes.is_empty() || !comp_bb.overlaps(&Aabb { min: p, max: p }, 1e-6) {
+        return false;
+    }
+    const RAYS: [(Vec3, Vec3); 2] = [
+        (
+            Vec3 { x: 0.7310552815, y: 0.5178911243, z: 0.4442371891 },
+            Vec3 { x: 1.0 / 0.7310552815, y: 1.0 / 0.5178911243, z: 1.0 / 0.4442371891 },
+        ),
+        (
+            Vec3 { x: 0.3917284512, y: 0.8129471638, z: 0.4309184726 },
+            Vec3 { x: 1.0 / 0.3917284512, y: 1.0 / 0.8129471638, z: 1.0 / 0.4309184726 },
+        ),
+    ];
+
+    let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+    for &(ray_dir, inv_dir) in &RAYS {
+        let mut hits = 0u32;
+        let mut grazing = false;
+        stack.clear();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &bvh.nodes[ni as usize];
+            if !ray_hits_aabb(p, inv_dir, &node.aabb) {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                for &ti in &bvh.indices[s..e] {
+                    if let Some(tc) = tri_comp {
+                        if tc[ti as usize] != target_comp {
                             continue;
                         }
-                        match ray_tri_intersect(p, ray_dir, t.v[0], t.v[1], t.v[2]) {
-                            RayHit::Hit => hits += 1,
-                            RayHit::Graze => {
-                                grazing = true;
-                                break;
-                            }
-                            RayHit::Miss => {}
+                    }
+                    let t = &tris[ti as usize];
+                    if !ray_hits_aabb_padded(p, inv_dir, &t.aabb, 1e-4) {
+                        continue;
+                    }
+                    match ray_tri_intersect(p, ray_dir, t.v[0], t.v[1], t.v[2]) {
+                        RayHit::Hit => hits += 1,
+                        RayHit::Graze => {
+                            grazing = true;
+                            break;
                         }
+                        RayHit::Miss => {}
                     }
-                    if grazing {
-                        break;
-                    }
-                } else {
-                    stack.push(node.left);
-                    stack.push(node.right);
                 }
-            }
-            if !grazing {
-                return (hits & 1) == 1;
+                if grazing {
+                    break;
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
             }
         }
-        // Exact Generalized Winding Number fallback (Jacobson et al. 2013)
-        winding_number(tris, p).abs() > 0.5
+        if !grazing {
+            return (hits & 1) == 1;
+        }
     }
+    // Exact Generalized Winding Number fallback (Jacobson et al. 2013)
+    let wn = if let Some(tc) = tri_comp {
+        let mut sum = 0.0;
+        for (idx, t) in tris.iter().enumerate() {
+            if tc[idx] != target_comp {
+                continue;
+            }
+            let a = t.v[0] - p;
+            let b = t.v[1] - p;
+            let c = t.v[2] - p;
+            let la = a.len();
+            let lb = b.len();
+            let lc = c.len();
+            let det = a.dot(b.cross(c));
+            let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+            sum += 2.0 * det.atan2(denom);
+        }
+        sum / (4.0 * PI)
+    } else {
+        winding_number(tris, p)
+    };
+    wn.abs() > 0.5
 }
 
 #[inline]
@@ -724,9 +673,19 @@ struct OutTri {
     tag_idx: u32,
     lineage: LineageId,
     mat_id: u16,
+    from_b: bool,
 }
 
-fn emit_poly_tris(poly: &PolyVerts, normal: Vec3, flip: bool, tag_idx: u32, lineage: LineageId, mat_id: u16, out: &mut Vec<OutTri>) {
+fn emit_poly_tris(
+    poly: &PolyVerts,
+    normal: Vec3,
+    flip: bool,
+    tag_idx: u32,
+    lineage: LineageId,
+    mat_id: u16,
+    from_b: bool,
+    out: &mut Vec<OutTri>,
+) {
     // Deduplicate & drop strictly collinear boundary points
     let mut pts: PolyVerts = SmallVec::with_capacity(poly.len());
     for &v in poly {
@@ -767,7 +726,7 @@ fn emit_poly_tris(poly: &PolyVerts, normal: Vec3, flip: bool, tag_idx: u32, line
         let area2 = (b - a).cross(c - a).len();
         let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
         if area2 / max_e > 1e-8 {
-            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id });
+            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, from_b });
         }
         return;
     }
@@ -797,7 +756,7 @@ fn emit_poly_tris(poly: &PolyVerts, normal: Vec3, flip: bool, tag_idx: u32, line
         let c = pts[(best_i + 1) % k];
         if best_h > 1e-8 {
             let v = if flip { [a, c, b] } else { [a, b, c] };
-            out.push(OutTri { v, tag_idx, lineage, mat_id });
+            out.push(OutTri { v, tag_idx, lineage, mat_id, from_b });
         }
         pts.remove(best_i);
     }
@@ -805,7 +764,7 @@ fn emit_poly_tris(poly: &PolyVerts, normal: Vec3, flip: bool, tag_idx: u32, line
     let area2 = (b - a).cross(c - a).len();
     let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
     if area2 / max_e > 1e-8 {
-        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id });
+        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, from_b });
     }
 }
 
@@ -873,19 +832,20 @@ fn process_csg_side(
     op: BoolOp,
     is_a: bool,
 ) -> Vec<OutTri> {
+    let from_b = !is_a;
     let mut out_tris: Vec<OutTri> = Vec::with_capacity(src_tris.len());
     let mut cands: Vec<u32> = Vec::with_capacity(32);
     let mut scratch_a: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
     let mut scratch_b: Vec<(PolyVerts, Aabb)> = Vec::with_capacity(16);
     let mut cuts: Vec<CutPlane> = Vec::with_capacity(16);
-    let root_bb = other_bvh.root_aabb;
+    let root_bb = other_bvh.0.root_aabb;
 
     for t in src_tris {
         // Ultra-fast root-AABB rejection: guaranteed strictly outside opposing solid -> zero BVH/ray work!
         if !t.aabb.overlaps(&root_bb, 1e-5) {
             if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
                 let v = if flip { [t.v[0], t.v[2], t.v[1]] } else { t.v };
-                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id });
+                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id, from_b });
             }
             continue;
         }
@@ -898,7 +858,7 @@ fn process_csg_side(
             };
             if let Some(flip) = keep_decision(op, is_a, loc) {
                 let v = if flip { [t.v[0], t.v[2], t.v[1]] } else { t.v };
-                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id });
+                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id, from_b });
             }
             continue;
         }
@@ -911,14 +871,14 @@ fn process_csg_side(
             c = c / (poly.len() as f64);
             let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &cands);
             if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_poly_tris(poly, t.normal, flip, t.tag_idx, t.lineage, t.mat_id, &mut out_tris);
+                emit_poly_tris(poly, t.normal, flip, t.tag_idx, t.lineage, t.mat_id, from_b, &mut out_tris);
             }
         }
     }
     out_tris
 }
 
-fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_id: u32) -> (PolyMesh, usize) {
+fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_id: u32) -> (PolyMesh, usize, bool) {
     // Merge material palettes from A and B
     let mut merged_mats = a.materials.clone();
     let mut b_mat_remap: Vec<u16> = Vec::new();
@@ -941,20 +901,22 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
     let tris_a = extract_tris(a, None, &[], &mut tag_table);
     let tris_b = extract_tris(b, b_tag, &b_mat_remap, &mut tag_table);
     if tris_a.is_empty() {
+        let collapsed = !a.faces.is_empty();
         let m = match op {
             BoolOp::Union => b.clone(),
             BoolOp::Difference | BoolOp::Intersect => PolyMesh::new(),
         };
         let bad = count_bad_edges(&m);
-        return (m, bad);
+        return (m, bad, collapsed);
     }
     if tris_b.is_empty() {
+        let collapsed = !b.faces.is_empty();
         let m = match op {
             BoolOp::Union | BoolOp::Difference => a.clone(),
             BoolOp::Intersect => PolyMesh::new(),
         };
         let bad = count_bad_edges(&m);
-        return (m, bad);
+        return (m, bad, collapsed);
     }
 
     let bvh_a = TriBvh::build(&tris_a);
@@ -962,34 +924,38 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
 
     // Only spawn an OS thread for very large meshes (>=8,000 tris) on native targets (never wasm32).
     #[cfg(not(target_arch = "wasm32"))]
-    let out_tris = if tris_a.len() + tris_b.len() >= 8_000 {
+    let (out_tris, kept_b_before) = if tris_a.len() + tris_b.len() >= 8_000 {
         std::thread::scope(|s| {
             let h_b = s.spawn(|| process_csg_side(&tris_b, &tris_a, &bvh_a, op, false));
             let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
             let out_b = h_b.join().unwrap_or_default();
+            let kb = out_b.len();
             out_a.extend(out_b);
-            out_a
+            (out_a, kb)
         })
     } else {
         let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
         let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
+        let kb = out_b.len();
         out_a.extend(out_b);
-        out_a
+        (out_a, kb)
     };
     #[cfg(target_arch = "wasm32")]
-    let out_tris = {
+    let (out_tris, kept_b_before) = {
         let mut out_a = process_csg_side(&tris_a, &tris_b, &bvh_b, op, true);
         let out_b = process_csg_side(&tris_b, &tris_a, &bvh_a, op, false);
+        let kb = out_b.len();
         out_a.extend(out_b);
-        out_a
+        (out_a, kb)
     };
 
-    let (mut m, bad) = assemble_clean_mesh(out_tris, &tag_table, op_id);
+    let (mut m, bad, surviving_b) = assemble_clean_mesh(out_tris, &tag_table, op_id);
     m.materials = merged_mats;
-    (m, bad)
+    let collapsed = kept_b_before > 0 && surviving_b == 0;
+    (m, bad, collapsed)
 }
 
-fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>], op_id: u32) -> (PolyMesh, usize) {
+fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>], op_id: u32) -> (PolyMesh, usize, usize) {
     let mut m = PolyMesh::new();
     m.verts.reserve(out_tris.len() * 3);
     m.faces.reserve(out_tris.len());
@@ -998,7 +964,8 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         m.verts.push(ot.v[0]);
         m.verts.push(ot.v[1]);
         m.verts.push(ot.v[2]);
-        let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, op_id);
+        let marker = if ot.from_b { 1 } else { 0 };
+        let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, marker);
         f.tags = tag_table[ot.tag_idx as usize].clone();
         f.mat_id = ot.mat_id;
         m.faces.push(f);
@@ -1018,10 +985,14 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
             bad = count_bad_edges(&m);
         }
     }
+    let surviving_b = m.faces.iter().filter(|f| f.op_id == 1).count();
+    for f in &mut m.faces {
+        f.op_id = op_id;
+    }
     if bad == 0 && m.faces.len() > 24 {
         simplify_coplanar_mesh(&mut m);
     }
-    (m, bad)
+    (m, bad, surviving_b)
 }
 
 /// Strictly manifold-preserving, zero-error coplanar & collinear-ridge half-edge collapse.
@@ -1414,7 +1385,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                         continue;
                     }
                     let t = (q - a).dot(ab) / ab_len_sq;
-                    if t > 1e-5 && t < 1.0 - 1e-5 {
+                    if t > 0.0 && t < 1.0 {
                         let proj = a + ab * t;
                         if (q - proj).len_sq() < seg_tol_sq {
                             hits.push((t, bv));
@@ -1771,10 +1742,30 @@ pub fn boolean_op(
 
     let cmin = bb_a.min.min(bb_b.min);
     let cmax = bb_a.max.max(bb_b.max);
-    let center = (cmin + cmax) * 0.5;
     let ext = cmax - cmin;
-    let scale = ext.x.max(ext.y).max(ext.z).max(1e-9);
-    let rel_eps = 1e-5 * scale;
+    let combined_scale = ext.x.max(ext.y).max(ext.z).max(1e-9);
+
+    let min_pos_ext = |bb: &Aabb| -> f64 {
+        let s = bb.size();
+        let max_s = s.x.max(s.y).max(s.z);
+        let floor = 1e-12 * max_s.max(1e-12);
+        let mut mn = f64::INFINITY;
+        for c in [s.x, s.y, s.z] {
+            if c > floor {
+                mn = mn.min(c);
+            }
+        }
+        if mn.is_finite() { mn } else { max_s }
+    };
+    let feature_scale = min_pos_ext(&bb_a).min(min_pos_ext(&bb_b));
+    let high_ratio = feature_scale < combined_scale * 0.05;
+    let norm_scale = if feature_scale < combined_scale * 0.1 {
+        feature_scale.max(combined_scale * 1e-5)
+    } else {
+        combined_scale
+    }
+    .max(1e-12);
+    let rel_eps = 1e-5 * norm_scale;
 
     if !bb_a.overlaps(&bb_b, rel_eps) {
         return Ok(match op {
@@ -1788,20 +1779,27 @@ pub fn boolean_op(
         });
     }
 
-    // Normalize both operands to a unit cube around their combined AABB center whenever
-    // the geometry is far from unit scale or far from the origin, keeping all boolean
-    // tolerances scale-invariant while avoiding unnecessary floating-point churn at unit scale.
-    let needs_norm = scale < 0.25 || scale > 8.0 || center.len() > 1e3;
+    let omin = bb_a.min.max(bb_b.min);
+    let omax = bb_a.max.min(bb_b.max);
+    let overlap_center = if omin.x <= omax.x && omin.y <= omax.y && omin.z <= omax.z {
+        (omin + omax) * 0.5
+    } else {
+        (cmin + cmax) * 0.5
+    };
+
+    // Normalize both operands around their overlap center at feature scale whenever operands
+    // have extreme size ratios, non-unit scale, or sit far from the origin.
+    let needs_norm = high_ratio || combined_scale < 0.25 || combined_scale > 8.0 || overlap_center.len() > 1e3;
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
-        let inv_scale = 1.0 / scale;
+        let inv_scale = 1.0 / norm_scale;
         let mut an = a.clone();
         for v in &mut an.verts {
-            *v = (*v - center) * inv_scale;
+            *v = (*v - overlap_center) * inv_scale;
         }
         let mut bn = b.clone();
         for v in &mut bn.verts {
-            *v = (*v - center) * inv_scale;
+            *v = (*v - overlap_center) * inv_scale;
         }
         an_buf = an;
         bn_buf = bn;
@@ -1813,16 +1811,16 @@ pub fn boolean_op(
     let unnormalize = |mut m: PolyMesh| -> PolyMesh {
         if needs_norm {
             for v in &mut m.verts {
-                *v = *v * scale + center;
+                *v = *v * norm_scale + overlap_center;
             }
         }
         m
     };
 
     let tag_str = b_name.map(|n| format!("bool:{n}"));
-    let (res, _) = run_bvh_csg(a_ref, b_ref, op, tag_str.as_deref(), op_id);
-    let bad0 = count_bad_or_unoriented_edges(&res);
-    if bad0 == 0 && !res.faces.is_empty() {
+    let (res, _, collapsed0) = run_bvh_csg(a_ref, b_ref, op, tag_str.as_deref(), op_id);
+    let bad0 = count_bad_or_unoriented_edges(&res) + usize::from(collapsed0);
+    if !collapsed0 && bad0 == 0 && !res.faces.is_empty() {
         return Ok(unnormalize(res));
     }
 
@@ -1835,6 +1833,7 @@ pub fn boolean_op(
     ];
     let mut best = res;
     let mut best_bad = bad0;
+    let mut any_valid_b = !collapsed0;
 
     for (shift, sc, (rx, ry, rz)) in perturbations {
         let mut bp = b_ref.clone();
@@ -1846,15 +1845,24 @@ pub fn boolean_op(
             }
             *v = c + rel + shift;
         }
-        let (cand, _) = run_bvh_csg(a_ref, &bp, op, tag_str.as_deref(), op_id);
-        let bad = count_bad_or_unoriented_edges(&cand);
-        if bad == 0 && !cand.faces.is_empty() {
+        let (cand, _, collapsed) = run_bvh_csg(a_ref, &bp, op, tag_str.as_deref(), op_id);
+        let bad = count_bad_or_unoriented_edges(&cand) + usize::from(collapsed);
+        if !collapsed {
+            any_valid_b = true;
+        }
+        if !collapsed && bad == 0 && !cand.faces.is_empty() {
             return Ok(unnormalize(cand));
         }
         if bad < best_bad {
             best_bad = bad;
             best = cand;
         }
+    }
+
+    if !any_valid_b {
+        return Err(
+            "boolean failed: tool geometry collapsed below numerical tolerance relative to target scale".into(),
+        );
     }
 
     Ok(unnormalize(best))
@@ -2096,157 +2104,370 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
     ta0.max(tb0) < ta1.min(tb1) - 1e-7 * scale.max(1e-9)
 }
 
-/// Fast per-component AABB + BVH inter-shell overlap check for multi-component meshes.
-/// Zero cost for single-component meshes; cleanly permits valid negative-volume inner cavities
-/// (e.g. closed `shell(..., open_top=false)`) whose triangles do not intersect the outer shell.
+/// Fast BVH-accelerated inter-shell overlap check for multi-component meshes.
+/// Uses a shell-level BVH + single global triangle BVH with bounded work budgets;
+/// cleanly permits valid negative-volume inner cavities whose triangles do not intersect the outer shell.
 pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
+    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false).0
+}
+
+/// Combined overlap and intra-component self-intersection check sharing `face_components`,
+/// component AABBs, and scratch buffers so clean multi-shell parts never build redundant BVHs.
+pub(crate) fn check_overlap_and_self(mesh: &PolyMesh, components_hint: usize) -> (bool, bool) {
+    check_overlap_and_self_impl(mesh, components_hint, true)
+}
+
+fn check_overlap_and_self_impl(
+    mesh: &PolyMesh,
+    components_hint: usize,
+    check_self: bool,
+) -> (bool, bool) {
     let n_faces = mesh.faces.len();
     if n_faces < 2 {
-        return false;
+        return (false, false);
+    }
+    if components_hint <= 1 {
+        return (false, check_self && has_self_intersections(mesh));
     }
 
     // 1. Sort-based face-edge Union-Find to partition connected shell components
-    let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n_faces * 4);
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = f.verts.len();
-        let fi32 = fi as u32;
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u != v {
-                let (a, b) = if u < v { (u as u32, v as u32) } else { (v as u32, u as u32) };
-                edges.push((a, b, fi32));
-            }
-        }
-    }
-    edges.sort_unstable_by_key(|&(a, b, _)| ((a as u64) << 32) | (b as u64));
-
-    let mut parent: Vec<u32> = (0..n_faces as u32).collect();
-    let find = |parent: &mut [u32], mut x: u32| -> u32 {
-        while parent[x as usize] != x {
-            let gp = parent[parent[x as usize] as usize];
-            parent[x as usize] = gp;
-            x = gp;
-        }
-        x
-    };
-    let mut i = 0;
-    let m = edges.len();
-    while i < m {
-        let (u, v, f0) = edges[i];
-        let mut j = i + 1;
-        while j < m && edges[j].0 == u && edges[j].1 == v {
-            let ra = find(&mut parent, f0);
-            let rb = find(&mut parent, edges[j].2);
-            if ra != rb {
-                parent[rb as usize] = ra;
-            }
-            j += 1;
-        }
-        i = j;
-    }
-
-    let mut root_to_cid = vec![u32::MAX; n_faces];
-    let mut comp_faces: Vec<Vec<usize>> = Vec::new();
-    for fi in 0..n_faces {
-        let r = find(&mut parent, fi as u32) as usize;
-        if root_to_cid[r] == u32::MAX {
-            root_to_cid[r] = comp_faces.len() as u32;
-            comp_faces.push(Vec::new());
-        }
-        comp_faces[root_to_cid[r] as usize].push(fi);
-    }
-
-    let nc = comp_faces.len();
+    let (nc, face_comp) = face_components(mesh);
     if nc <= 1 {
+        return (false, check_self && has_self_intersections(mesh));
+    }
+
+    // 2. Per-component AABB and signed volume in one O(N) pass
+    let mut comp_bbs: Vec<Aabb> = vec![Aabb::empty(); nc];
+    let mut comp_vols: Vec<f64> = vec![0.0; nc];
+    let mut global_bb = Aabb::empty();
+    for fi in 0..n_faces {
+        let cid = face_comp[fi] as usize;
+        for &vi in &mesh.faces[fi].verts {
+            let p = mesh.verts[vi];
+            comp_bbs[cid].include(p);
+            global_bb.include(p);
+        }
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            comp_vols[cid] += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+        }
+    }
+    for v in &mut comp_vols {
+        *v /= 6.0;
+    }
+
+    if !global_bb.is_valid() {
+        return (false, false);
+    }
+    let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
+    let aabb_eps = 1e-6 * mesh_scale;
+    let min_cross = (1e-13 * mesh_scale * mesh_scale).max(1e-30);
+    let min_solid_vol = (1e-15 * mesh_scale.powi(3)).max(1e-45);
+
+    // 3. Shell-level BVH query: find candidate component pairs with overlapping AABBs
+    let shell_bvh = AabbBvh::build(&comp_bbs);
+    let mut shell_budget: usize = 500_000;
+    let mut overlap_pairs: Vec<(usize, usize)> = Vec::new();
+    let mut active = vec![false; nc];
+    let mut cand: Vec<u32> = Vec::new();
+    for ci in 0..nc {
+        if shell_budget == 0 {
+            break;
+        }
+        shell_bvh.query_aabb(&comp_bbs[ci], aabb_eps, shell_budget, &mut cand);
+        shell_budget = shell_budget.saturating_sub(cand.len());
+        for &cj_u32 in &cand {
+            let cj = cj_u32 as usize;
+            if cj > ci {
+                overlap_pairs.push((ci, cj));
+                active[ci] = true;
+                active[cj] = true;
+            }
+        }
+    }
+
+    // 4. Inter-component triangle overlap + lazy containment for active shell pairs
+    if !overlap_pairs.is_empty() {
+        let mut active_faces: Vec<(u32, usize)> = Vec::new();
+        for (fi, &cid32) in face_comp.iter().enumerate() {
+            if active[cid32 as usize] {
+                active_faces.push((cid32, fi));
+            }
+        }
+        active_faces.sort_unstable();
+
+        let mut tris: Vec<Tri> = Vec::with_capacity(active_faces.len() * 2);
+        let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(active_faces.len() * 2);
+        let mut tri_comp: Vec<u32> = Vec::with_capacity(active_faces.len() * 2);
+        let mut comp_range: Vec<(usize, usize)> = vec![(0, 0); nc];
+        let mut comp_sample: Vec<Option<Vec3>> = vec![None; nc];
+        let mut idx = 0usize;
+        while idx < active_faces.len() {
+            let cid32 = active_faces[idx].0;
+            let cid = cid32 as usize;
+            let tri_start = tris.len();
+            while idx < active_faces.len() && active_faces[idx].0 == cid32 {
+                let fi = active_faces[idx].1;
+                for [a, b, c] in mesh.triangulate_face(fi) {
+                    if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
+                        if comp_sample[cid].is_none() {
+                            comp_sample[cid] = Some(t.centroid);
+                        }
+                        tri_aabbs.push(t.aabb);
+                        tris.push(t);
+                        tri_comp.push(cid32);
+                    }
+                }
+                idx += 1;
+            }
+            comp_range[cid] = (tri_start, tris.len());
+        }
+        let nt = tris.len();
+        if nt >= 2 {
+            let tri_bvh = AabbBvh::build(&tri_aabbs);
+            let mut tri_budget: usize = 500_000;
+            let mut visit_budget: usize = 1_000_000;
+            for i in 0..nt {
+                if tri_budget == 0 || visit_budget == 0 {
+                    break;
+                }
+                let ci = tri_comp[i];
+                let ti = &tris[i];
+                tri_bvh.query_aabb(&ti.aabb, aabb_eps, visit_budget.min(4096), &mut cand);
+                visit_budget = visit_budget.saturating_sub(cand.len());
+                for &j_u32 in &cand {
+                    let j = j_u32 as usize;
+                    if j > i && tri_comp[j] != ci {
+                        if tri_budget == 0 {
+                            break;
+                        }
+                        tri_budget -= 1;
+                        if tris_overlap_3d(ti, &tris[j], mesh_scale) {
+                            return (true, false);
+                        }
+                    }
+                }
+            }
+
+            // Solid-inside-solid full containment (skip valid negative-volume inner cavities)
+            let mut comp_bvhs: Vec<Option<AabbBvh>> = (0..nc).map(|_| None).collect();
+            for &(ci, cj) in &overlap_pairs {
+                if comp_vols[ci] > min_solid_vol && comp_vols[cj] > min_solid_vol {
+                    if let Some(p) = comp_sample[ci] {
+                        if comp_bbs[cj].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
+                            let (s, e) = comp_range[cj];
+                            let bvh_j = comp_bvhs[cj].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                            if bvh_point_inside_filtered(bvh_j, &comp_bbs[cj], &tris[s..e], None, 0, p) {
+                                return (true, false);
+                            }
+                        }
+                    }
+                    if let Some(p) = comp_sample[cj] {
+                        if comp_bbs[ci].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
+                            let (s, e) = comp_range[ci];
+                            let bvh_i = comp_bvhs[ci].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                            if bvh_point_inside_filtered(bvh_i, &comp_bbs[ci], &tris[s..e], None, 0, p) {
+                                return (true, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. No shells overlap: check intra-component self-intersection per component using O(F) flat buckets
+    if check_self {
+        let mut comp_counts = vec![0usize; nc];
+        for &cid in &face_comp {
+            comp_counts[cid as usize] += 1;
+        }
+        let mut comp_offsets = vec![0usize; nc + 1];
+        for ci in 0..nc {
+            comp_offsets[ci + 1] = comp_offsets[ci] + comp_counts[ci];
+        }
+        let mut write_pos = comp_offsets[..nc].to_vec();
+        let mut comp_faces = vec![0usize; n_faces];
+        for (fi, &cid) in face_comp.iter().enumerate() {
+            let cid = cid as usize;
+            comp_faces[write_pos[cid]] = fi;
+            write_pos[cid] += 1;
+        }
+
+        let mut self_tris: Vec<Tri> = Vec::new();
+        let mut self_aabbs: Vec<Aabb> = Vec::new();
+        let mut self_tv: Vec<[usize; 3]> = Vec::new();
+        let mut self_budget: usize = 500_000;
+
+        for ci in 0..nc {
+            if self_budget == 0 {
+                break;
+            }
+            let s = comp_offsets[ci];
+            let e = comp_offsets[ci + 1];
+            if e - s < 2 {
+                continue;
+            }
+            let c_bb = comp_bbs[ci];
+            if !c_bb.is_valid() {
+                continue;
+            }
+            let c_scale = c_bb.size().x.max(c_bb.size().y).max(c_bb.size().z).max(1e-9);
+            let c_aabb_eps = 1e-6 * c_scale;
+            let c_min_cross = (1e-13 * c_scale * c_scale).max(1e-30);
+            let c_plane_eps = 1e-6 * c_scale;
+            let c_area_eps = 1e-10 * c_scale * c_scale;
+            collect_tri_slice(
+                mesh,
+                Some(&comp_faces[s..e]),
+                c_min_cross,
+                &mut self_tris,
+                &mut self_aabbs,
+                &mut self_tv,
+            );
+            if tris_slice_has_self_intersection(
+                &self_tris,
+                &self_aabbs,
+                &self_tv,
+                c_scale,
+                c_aabb_eps,
+                c_plane_eps,
+                c_area_eps,
+                &mut self_budget,
+                &mut cand,
+            ) {
+                return (false, true);
+            }
+        }
+    }
+
+    (false, false)
+}
+
+fn collect_tri_slice(
+    mesh: &PolyMesh,
+    faces: Option<&[usize]>,
+    min_cross: f64,
+    tris: &mut Vec<Tri>,
+    tri_aabbs: &mut Vec<Aabb>,
+    tri_v: &mut Vec<[usize; 3]>,
+) {
+    tris.clear();
+    tri_aabbs.clear();
+    tri_v.clear();
+    let mut push_face = |fi: usize| {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            if a == b || b == c || c == a {
+                continue;
+            }
+            if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
+                tri_aabbs.push(t.aabb);
+                tris.push(t);
+                tri_v.push([a, b, c]);
+            }
+        }
+    };
+    if let Some(list) = faces {
+        for &fi in list {
+            push_face(fi);
+        }
+    } else {
+        for fi in 0..mesh.faces.len() {
+            push_face(fi);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tris_slice_has_self_intersection(
+    tris: &[Tri],
+    tri_aabbs: &[Aabb],
+    tri_v: &[[usize; 3]],
+    mesh_scale: f64,
+    aabb_eps: f64,
+    plane_eps: f64,
+    area_eps: f64,
+    budget: &mut usize,
+    cand: &mut Vec<u32>,
+) -> bool {
+    let nt = tris.len();
+    if nt < 2 {
         return false;
     }
 
-    // 2. Per-component AABB and signed volume (fast O(N) pass)
-    let mut comp_bbs: Vec<Aabb> = Vec::with_capacity(nc);
-    let mut comp_vols: Vec<f64> = Vec::with_capacity(nc);
-    let mut global_bb = Aabb::empty();
-    for c_faces in &comp_faces {
-        let mut bb = Aabb::empty();
-        let mut vol6 = 0.0;
-        for &fi in c_faces {
-            for &vi in &mesh.faces[fi].verts {
-                bb.include(mesh.verts[vi]);
-            }
-            for [a, b, c] in mesh.triangulate_face(fi) {
-                vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+    let check_pair = |i: usize, j: usize, budget: &mut usize| -> bool {
+        let vi = tri_v[i];
+        let vj = tri_v[j];
+        let mut shared = 0u32;
+        for &a in &vi {
+            if a == vj[0] || a == vj[1] || a == vj[2] {
+                shared += 1;
             }
         }
-        global_bb.min = global_bb.min.min(bb.min);
-        global_bb.max = global_bb.max.max(bb.max);
-        comp_bbs.push(bb);
-        comp_vols.push(vol6 / 6.0);
-    }
-
-    let mesh_scale = global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9);
-    let aabb_eps = 1e-6 * mesh_scale;
-
-    // 3. Lazy per-component triangle + BVH build ONLY for components with an AABB overlap
-    let mut comp_data: Vec<Option<(Vec<Tri>, TriBvh)>> = (0..nc).map(|_| None).collect();
-    let ensure_comp = |cid: usize, comp_data: &mut [Option<(Vec<Tri>, TriBvh)>]| {
-        if comp_data[cid].is_some() {
-            return;
-        }
-        let mut tris = Vec::with_capacity(comp_faces[cid].len() * 2);
-        for &fi in &comp_faces[cid] {
-            for [a, b, c] in mesh.triangulate_face(fi) {
-                if let Some(t) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0) {
-                    tris.push(t);
+        let ti = &tris[i];
+        let tj = &tris[j];
+        match shared {
+            1 => false,
+            2 => {
+                if ti.normal.dot(tj.normal) < -0.999999 {
+                    if *budget == 0 {
+                        return false;
+                    }
+                    *budget -= 1;
+                    let max_off = tj
+                        .v
+                        .iter()
+                        .map(|&v| (ti.normal.dot(v) - ti.w).abs())
+                        .fold(0.0f64, f64::max);
+                    max_off < plane_eps && coplanar_tris_overlap_area(&ti.v, &tj.v, ti.normal) > area_eps
+                } else {
+                    false
                 }
             }
+            3 => true,
+            _ => {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                tris_overlap_3d(ti, tj, mesh_scale)
+            }
         }
-        let bvh = TriBvh::build(&tris);
-        comp_data[cid] = Some((tris, bvh));
     };
 
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
-    for ci in 0..nc {
-        for cj in (ci + 1)..nc {
-            if !comp_bbs[ci].overlaps(&comp_bbs[cj], aabb_eps) {
-                continue;
-            }
-            ensure_comp(ci, &mut comp_data);
-            ensure_comp(cj, &mut comp_data);
-            let (tris_i, bvh_i) = comp_data[ci].as_ref().unwrap();
-            let (tris_j, bvh_j) = comp_data[cj].as_ref().unwrap();
-
-            // Check triangle-triangle crossing or coplanar face overlap
-            for ta in tris_i {
-                bvh_j.query_aabb(&ta.aabb, aabb_eps, &mut hits);
-                for &tb_idx in &hits {
-                    if tris_overlap_3d(ta, &tris_j[tb_idx as usize], mesh_scale) {
-                        return true;
-                    }
+    if nt <= 24 {
+        for i in 0..nt {
+            for j in (i + 1)..nt {
+                if *budget == 0 {
+                    return false;
                 }
-            }
-
-            // Check solid-inside-solid full containment (skip valid negative-volume inner cavities!)
-            if comp_vols[ci] > 1e-12 && comp_vols[cj] > 1e-12 {
-                if let Some(t0) = tris_i.first() {
-                    if bvh_j.point_inside(tris_j, t0.centroid) {
-                        return true;
-                    }
-                }
-                if let Some(t0) = tris_j.first() {
-                    if bvh_i.point_inside(tris_i, t0.centroid) {
-                        return true;
-                    }
+                if tri_aabbs[i].overlaps(&tri_aabbs[j], aabb_eps) && check_pair(i, j, budget) {
+                    return true;
                 }
             }
         }
+        return false;
     }
 
+    let bvh = AabbBvh::build(tri_aabbs);
+    let mut visit_budget: usize = 1_000_000;
+    for i in 0..nt {
+        if *budget == 0 || visit_budget == 0 {
+            break;
+        }
+        bvh.query_aabb(&tris[i].aabb, aabb_eps, visit_budget.min(4096), cand);
+        visit_budget = visit_budget.saturating_sub(cand.len());
+        for &j_u32 in cand.iter() {
+            let j = j_u32 as usize;
+            if j > i && check_pair(i, j, budget) {
+                return true;
+            }
+        }
+    }
     false
 }
 
 /// Fast BVH-accelerated geometric self-intersection detector for a single mesh.
-/// Checks every pair of non-adjacent triangles (sharing zero vertex indices and no coincident
-/// vertex coordinates) whose AABBs overlap, returning `true` if any pair crosses or overlaps in 3D.
+/// Checks both non-adjacent triangle crossings and 180-deg coplanar edge fold-overs.
 pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
     if mesh.faces.len() < 2 {
         return false;
@@ -2257,63 +2478,26 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
     }
     let mesh_scale = bb.size().x.max(bb.size().y).max(bb.size().z).max(1e-9);
     let aabb_eps = 1e-6 * mesh_scale;
-    let weld_sq = (1e-5 * mesh_scale).powi(2);
+    let min_cross = (1e-13 * mesh_scale * mesh_scale).max(1e-30);
+    let plane_eps = 1e-6 * mesh_scale;
+    let area_eps = 1e-10 * mesh_scale * mesh_scale;
 
     let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
+    let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut tri_v: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
-    for fi in 0..mesh.faces.len() {
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            if a == b || b == c || c == a {
-                continue;
-            }
-            if let Some(t) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0) {
-                tris.push(t);
-                tri_v.push([a, b, c]);
-            }
-        }
-    }
-    let nt = tris.len();
-    if nt < 2 {
-        return false;
-    }
-    let bvh = TriBvh::build(&tris);
-    let mut hits: Vec<u32> = Vec::with_capacity(32);
+    collect_tri_slice(mesh, None, min_cross, &mut tris, &mut tri_aabbs, &mut tri_v);
 
-    for i in 0..nt {
-        let vi = tri_v[i];
-        let ti = &tris[i];
-        bvh.query_aabb(&ti.aabb, aabb_eps, &mut hits);
-        for &j_u32 in &hits {
-            let j = j_u32 as usize;
-            if j <= i {
-                continue;
-            }
-            let vj = tri_v[j];
-            // Skip topologically adjacent triangles sharing any vertex
-            if vi[0] == vj[0] || vi[0] == vj[1] || vi[0] == vj[2]
-                || vi[1] == vj[0] || vi[1] == vj[1] || vi[1] == vj[2]
-                || vi[2] == vj[0] || vi[2] == vj[1] || vi[2] == vj[2]
-            {
-                continue;
-            }
-            let tj = &tris[j];
-            // Skip triangles meeting at a coincident unwelded vertex
-            let mut shares_pos = false;
-            'pos_chk: for p in &ti.v {
-                for q in &tj.v {
-                    if (*p - *q).len_sq() <= weld_sq {
-                        shares_pos = true;
-                        break 'pos_chk;
-                    }
-                }
-            }
-            if shares_pos {
-                continue;
-            }
-            if tris_overlap_3d(ti, tj, mesh_scale) {
-                return true;
-            }
-        }
-    }
-    false
+    let mut budget: usize = 500_000;
+    let mut cand: Vec<u32> = Vec::new();
+    tris_slice_has_self_intersection(
+        &tris,
+        &tri_aabbs,
+        &tri_v,
+        mesh_scale,
+        aabb_eps,
+        plane_eps,
+        area_eps,
+        &mut budget,
+        &mut cand,
+    )
 }

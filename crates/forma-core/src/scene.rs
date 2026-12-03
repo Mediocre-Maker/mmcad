@@ -33,8 +33,16 @@ pub enum SceneError {
 }
 
 #[derive(Debug, Clone)]
+struct PartEntry {
+    mesh: Arc<PolyMesh>,
+    inv: MeshInvariants,
+    checked_overlap: Option<bool>,
+    checked_self_isect: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
 struct SceneSnapshot {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<PartEntry>>,
     op_counter: u32,
     unit: LengthUnit,
 }
@@ -53,7 +61,7 @@ pub struct Observation {
 
 #[derive(Debug, Clone)]
 pub struct Scene {
-    parts: BTreeMap<String, Arc<PolyMesh>>,
+    parts: BTreeMap<String, Arc<PartEntry>>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
@@ -170,7 +178,7 @@ impl Scene {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
             .parts
             .iter()
-            .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
+            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
             .collect();
         crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, unit).map_err(SceneError::OpFailed)
     }
@@ -195,6 +203,7 @@ impl Scene {
     pub fn get_part(&self, name: &str) -> Result<&Arc<PolyMesh>, SceneError> {
         self.parts
             .get(name)
+            .map(|entry| &entry.mesh)
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
     }
 
@@ -265,6 +274,8 @@ impl Scene {
             mesh.flip_winding();
             inv = MeshInvariants::compute(&mesh);
         }
+        let mut checked_overlap = None;
+        let mut checked_self_isect = None;
         if self.strict_manifold {
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
                 return Err(SceneError::InvariantViolation {
@@ -285,7 +296,11 @@ impl Scene {
                     reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
                 });
             }
-            if inv.components > 1 && crate::boolean::has_overlapping_components(&mesh) {
+            let (has_overlap, has_self_isect) =
+                crate::boolean::check_overlap_and_self(&mesh, inv.components);
+            checked_overlap = Some(has_overlap);
+            checked_self_isect = Some(has_self_isect);
+            if has_overlap {
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
@@ -294,9 +309,23 @@ impl Scene {
                     ),
                 });
             }
+            if has_self_isect {
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: "self-intersecting mesh geometry detected".into(),
+                });
+            }
         }
         self.last_modified = Some(name.clone());
-        self.parts.insert(name, Arc::new(mesh));
+        self.parts.insert(
+            name,
+            Arc::new(PartEntry {
+                mesh: Arc::new(mesh),
+                inv: inv.clone(),
+                checked_overlap,
+                checked_self_isect,
+            }),
+        );
         Ok(inv)
     }
 
@@ -530,15 +559,15 @@ impl Scene {
             return Ok((**self.get_part(p)?).clone());
         }
         if let Some(last) = self.last_part_name() {
-            return Ok((**self.parts.get(last).unwrap()).clone());
+            return Ok((*self.parts.get(last).unwrap().mesh).clone());
         }
         if self.parts.is_empty() {
             return Err(SceneError::EmptyScene);
         }
         let mut iter = self.parts.values();
-        let mut out = (**iter.next().unwrap()).clone();
+        let mut out = (*iter.next().unwrap().mesh).clone();
         for p in iter {
-            out.append_mesh(p);
+            out.append_mesh(&p.mesh);
         }
         Ok(out)
     }
@@ -549,9 +578,9 @@ impl Scene {
             return Err(SceneError::EmptyScene);
         }
         let mut iter = self.parts.values();
-        let mut out = (**iter.next().unwrap()).clone();
+        let mut out = (*iter.next().unwrap().mesh).clone();
         for p in iter {
-            out.append_mesh(p);
+            out.append_mesh(&p.mesh);
         }
         Ok(out)
     }
@@ -580,8 +609,9 @@ impl Scene {
         lines.push(format!("OK [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit));
 
         let mut all_manifold = true;
-        for (name, mesh) in &self.parts {
-            let inv = MeshInvariants::compute(mesh);
+        for (name, entry) in &self.parts {
+            let inv = entry.inv.clone();
+            let mesh = &entry.mesh;
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
                 warnings.push(format!(
@@ -589,12 +619,19 @@ impl Scene {
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
-            if inv.components > 1 && crate::boolean::has_overlapping_components(mesh) {
+            let (has_overlap, has_self_isect) = match (entry.checked_overlap, entry.checked_self_isect) {
+                (Some(ov), Some(si)) => (ov, si),
+                _ => crate::boolean::check_overlap_and_self(mesh, inv.components),
+            };
+            if has_overlap {
                 all_manifold = false;
                 warnings.push(format!(
                     "part '{name}' has overlapping/self-intersecting shells ({} components; use union=true)",
                     inv.components
                 ));
+            } else if has_self_isect {
+                all_manifold = false;
+                warnings.push(format!("part '{name}' has self-intersecting geometry"));
             }
             if inv.degenerate_faces > 0 {
                 warnings.push(format!("part '{name}' has {} micro-sliver faces", inv.degenerate_faces));

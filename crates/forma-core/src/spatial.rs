@@ -6,7 +6,138 @@
 use crate::math::{Aabb, Vec3};
 use crate::mesh::PolyMesh;
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::f64::consts::PI;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BvhNode {
+    pub(crate) aabb: Aabb,
+    pub(crate) left: u32,  // leaf: start in indices; internal: left child node idx
+    pub(crate) right: u32, // internal: right child node idx
+    pub(crate) count: u32, // > 0 => leaf
+}
+
+/// Non-generic flat binary AABB-BVH shared across boolean, invariant, and DFM queries.
+pub(crate) struct AabbBvh {
+    pub(crate) nodes: Vec<BvhNode>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) root_aabb: Aabb,
+}
+
+impl AabbBvh {
+    pub(crate) fn build(aabbs: &[Aabb]) -> Self {
+        let n = aabbs.len();
+        if n == 0 {
+            return Self {
+                nodes: Vec::new(),
+                indices: Vec::new(),
+                root_aabb: Aabb::empty(),
+            };
+        }
+        let mut indices: Vec<u32> = (0..n as u32).collect();
+        let mut nodes = Vec::with_capacity(n * 2);
+        Self::build_rec(aabbs, &mut indices, &mut nodes, 0, n);
+        let root_aabb = nodes[0].aabb;
+        Self {
+            nodes,
+            indices,
+            root_aabb,
+        }
+    }
+
+    fn build_rec(
+        aabbs: &[Aabb],
+        indices: &mut [u32],
+        nodes: &mut Vec<BvhNode>,
+        start: usize,
+        end: usize,
+    ) -> u32 {
+        let mut aabb = Aabb::empty();
+        let mut cmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut cmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &idx in &indices[start..end] {
+            let bb = aabbs[idx as usize];
+            aabb.min = aabb.min.min(bb.min);
+            aabb.max = aabb.max.max(bb.max);
+            let c = bb.center();
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+        }
+        let count = end - start;
+        let node_idx = nodes.len() as u32;
+        nodes.push(BvhNode {
+            aabb,
+            left: start as u32,
+            right: 0,
+            count: count as u32,
+        });
+        if count <= 4 {
+            return node_idx;
+        }
+        let ext = cmax - cmin;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let split_val = match axis {
+            0 => 0.5 * (cmin.x + cmax.x),
+            1 => 0.5 * (cmin.y + cmax.y),
+            _ => 0.5 * (cmin.z + cmax.z),
+        };
+        let mut mid = start;
+        for i in start..end {
+            let c = aabbs[indices[i] as usize].center();
+            let cv = match axis {
+                0 => c.x,
+                1 => c.y,
+                _ => c.z,
+            };
+            if cv < split_val {
+                indices.swap(i, mid);
+                mid += 1;
+            }
+        }
+        if mid == start || mid == end {
+            mid = start + count / 2;
+        }
+        let left = Self::build_rec(aabbs, indices, nodes, start, mid);
+        let right = Self::build_rec(aabbs, indices, nodes, mid, end);
+        nodes[node_idx as usize].left = left;
+        nodes[node_idx as usize].right = right;
+        nodes[node_idx as usize].count = 0;
+        node_idx
+    }
+
+    pub(crate) fn query_aabb(&self, query: &Aabb, eps: f64, max_hits: usize, out: &mut Vec<u32>) {
+        out.clear();
+        if self.nodes.is_empty() || max_hits == 0 || !self.root_aabb.overlaps(query, eps) {
+            return;
+        }
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if !node.aabb.overlaps(query, eps) {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                let take = (e - s).min(max_hits - out.len());
+                out.extend_from_slice(&self.indices[s..s + take]);
+                if out.len() >= max_hits {
+                    return;
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClearanceReport {

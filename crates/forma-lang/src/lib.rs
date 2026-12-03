@@ -19,6 +19,30 @@ pub enum Dialect {
     Compact,
 }
 
+/// Validate a discrete integer count argument (`>= min_val`, finite, whole number).
+pub(crate) fn parse_count(val: f64, param: &str, min_val: usize, ctx: &str) -> Result<usize, String> {
+    if !val.is_finite() {
+        return Err(format!(
+            "{ctx}: '{param}' must be a finite whole number >= {min_val} (got {val})"
+        ));
+    }
+    if val < 0.0 || (val - val.round()).abs() > 1e-9 {
+        return Err(format!(
+            "{ctx}: '{param}' must be a whole number >= {min_val} (got {val})"
+        ));
+    }
+    if val > 1_000_000.0 {
+        return Err(format!("{ctx}: '{param}' is out of range (got {val})"));
+    }
+    let n = val.round() as usize;
+    if n < min_val {
+        return Err(format!(
+            "{ctx}: '{param}' must be a whole number >= {min_val} (got {n})"
+        ));
+    }
+    Ok(n)
+}
+
 impl Dialect {
     pub fn parse_name(s: &str) -> Result<Self, String> {
         match s.to_lowercase().as_str() {
@@ -194,5 +218,116 @@ mod tests {
 
         let topic = spec_topic("print").unwrap();
         assert!(topic.contains("--print-check") && topic.contains("units("));
+    }
+
+    #[test]
+    fn test_parse_non_finite_revolve_negative_and_count_guards() {
+        // 1. Pipe dialect: reject non-finite literals, arithmetic overflow, division by zero
+        for bad_pipe in [
+            "b = box(1e999, 1, 1)",
+            "b = box(inf, 1, 1)",
+            "b = box(-inf, 1, 1)",
+            "b = box(nan, 1, 1)",
+            "b = box(1/0, 1, 1)",
+            "b = box(0/0, 1, 1)",
+            "b = box(1e308 * 10, 1, 1)",
+            "b = box(1e308 + 1e308, 1, 1)",
+            "b = box(sqrt(-1), 1, 1)",
+            "b = box(asin(2), 1, 1)",
+        ] {
+            let mut s = Scene::new();
+            s.strict_manifold = true;
+            assert!(
+                eval_script(&mut s, Dialect::Pipe, bad_pipe).is_err(),
+                "expected Pipe parse/eval error for: {bad_pipe}"
+            );
+        }
+
+        // 2. Compact dialect: reject non-finite literals, overflow, division by zero
+        for bad_compact in [
+            "box b 1e999 1 1",
+            "box b inf 1 1",
+            "box b -inf 1 1",
+            "box b nan 1 1",
+            "box b 1/0 1 1",
+            "box b 1e308*10 1 1",
+        ] {
+            let mut s = Scene::new();
+            s.strict_manifold = true;
+            assert!(
+                eval_script(&mut s, Dialect::Compact, bad_compact).is_err(),
+                "expected Compact parse/eval error for: {bad_compact}"
+            );
+        }
+
+        // 3. Revolve rejects negative and non-finite radii in both dialects
+        for bad_rev_pipe in [
+            "r = revolve([(-0.5, 0.0), (1.0, 1.0)], segs=16)",
+            "r = revolve([(0.5, 0.0), (-0.1, 1.0)], segs=16)",
+        ] {
+            let mut s = Scene::new();
+            let err = eval_script(&mut s, Dialect::Pipe, bad_rev_pipe).unwrap_err();
+            assert!(err.contains("non-negative") || err.contains("radius"), "err={err}");
+        }
+        {
+            let mut s = Scene::new();
+            let err = eval_script(&mut s, Dialect::Compact, "rev r 16 -0.5,0 1,1").unwrap_err();
+            assert!(err.contains("non-negative") || err.contains("radius"), "err={err}");
+        }
+
+        // 4. Discrete count arguments reject negative, fractional, and below-min values
+        for bad_cnt_pipe in [
+            "c = cyl(1, 2, segs=-4)",
+            "c = cyl(1, 2, segs=2)",
+            "c = cyl(1, 2, segs=6.5)",
+            "s = sphere(1, segs=3)",
+            "s = sphere(1, segs=8.2)",
+            "b = box(2, 2, 2) | bevel(vertical, 0.2, segs=0)",
+            "b = box(2, 2, 2) | bevel(vertical, 0.2, segs=-1)",
+            "b = box(2, 2, 2) | bevel(vertical, 0.2, segs=1.5)",
+            "b = box(2, 2, 2) | subsurf(levels=-1)",
+            "b = box(2, 2, 2) | subsurf(levels=1.5)",
+            "b = box(1, 1, 1) | array(0, (2, 0, 0))",
+            "b = box(1, 1, 1) | array(-2, (2, 0, 0))",
+            "b = box(1, 1, 1) | array(2.5, (2, 0, 0))",
+            "b = box(1, 1, 1) | radial(0, r=2)",
+            "c = nurbs([(0,0,0), (1,1,0), (2,0,0)], degree=0)",
+            "c = nurbs([(0,0,0), (1,1,0), (2,0,0)], degree=2.5)",
+            "c = bezier([(0,0,0), (1,1,0)], segs=0)",
+        ] {
+            let mut s = Scene::new();
+            assert!(
+                eval_script(&mut s, Dialect::Pipe, bad_cnt_pipe).is_err(),
+                "expected Pipe count error for: {bad_cnt_pipe}"
+            );
+        }
+
+        for bad_cnt_compact in [
+            "cyl c 1 2 -4",
+            "cyl c 1 2 2",
+            "cyl c 1 2 6.5",
+            "sph s 1 3",
+            "rev r 2 0.5,0 0.5,1",
+            "box b 2 2 2\nbev b vertical 0.2 0",
+            "box b 2 2 2\nsubdiv b -1",
+            "box b 2 2 2\nsubdiv b 1.5",
+        ] {
+            let mut s = Scene::new();
+            assert!(
+                eval_script(&mut s, Dialect::Compact, bad_cnt_compact).is_err(),
+                "expected Compact count error for: {bad_cnt_compact}"
+            );
+        }
+
+        // Valid whole-number edge cases work cleanly (levels=0, fractional turns, exact division)
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let obs = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "b = box(2, 2, 2) | subsurf(levels=0)\nt = thread(0.4, 0.5, 0.2, turns=2.5, segs=6/2*4)",
+        )
+        .unwrap();
+        assert!(obs.ok);
     }
 }

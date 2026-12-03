@@ -195,17 +195,72 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     m
 }
 
+/// Validate a 3D sweep/tube path for finiteness, duplicate points, and 180-degree reversals.
+pub(crate) fn validate_path_3d(points: &[Vec3], closed: bool, name: &str) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err(format!("{name} requires at least 2 path points"));
+    }
+    if closed && points.len() < 3 {
+        return Err(format!("closed {name} requires at least 3 path points"));
+    }
+    if points.len() > 256 {
+        return Err(format!("{name} path exceeds maximum of 256 points"));
+    }
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err(format!("{name} path contains non-finite coordinates"));
+    }
+    let n = points.len();
+    for i in 1..n {
+        if (points[i] - points[i - 1]).len() <= 1e-9 {
+            return Err(format!("{name} contains duplicate adjacent points"));
+        }
+    }
+    if closed && (points[0] - points[n - 1]).len() <= 1e-9 {
+        return Err(format!("closed {name} path must not repeat start point at end"));
+    }
+    for i in 1..(n - 1) {
+        let d_prev = (points[i] - points[i - 1]).normalized();
+        let d_next = (points[i + 1] - points[i]).normalized();
+        if d_prev.dot(d_next) < -0.9999 {
+            return Err(format!("{name} path reverses 180 degrees onto itself"));
+        }
+    }
+    if closed {
+        let d_last = (points[0] - points[n - 1]).normalized();
+        let d_first = (points[1] - points[0]).normalized();
+        if d_last.dot(d_first) < -0.9999 {
+            return Err(format!("{name} path reverses 180 degrees onto itself"));
+        }
+        let d_prev = (points[n - 1] - points[n - 2]).normalized();
+        if d_prev.dot(d_last) < -0.9999 {
+            return Err(format!("{name} path reverses 180 degrees onto itself"));
+        }
+    }
+    Ok(())
+}
+
 /// Revolve a 2D (radius, z) profile around the Z axis to form a watertight solid of revolution.
 /// If the first or last point has radius > 0, it is automatically closed to the Z axis at that Z.
 pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
+    for (idx, &(r, z)) in profile.iter().enumerate() {
+        if !r.is_finite() || !z.is_finite() {
+            return Err(format!(
+                "revolve profile point {idx} has non-finite coordinates (r={r}, z={z})"
+            ));
+        }
+        if r < 0.0 {
+            return Err(format!(
+                "revolve profile radius must be non-negative (got r={r} at point {idx})"
+            ));
+        }
+    }
     let segs = segs.clamp(6, 128);
     // Clean consecutive duplicates and build explicit list starting/ending at r=0 if needed
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for &(r, z) in profile {
-        let r = r.max(0.0);
         if let Some(&(pr, pz)) = pts.last() {
             if (pr - r).hypot(pz - z) < 1e-9 {
                 continue;
@@ -215,6 +270,9 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     }
     if pts.len() < 2 {
         return Err("revolve profile collapsed to fewer than 2 distinct points".into());
+    }
+    if !pts.iter().any(|&(r, _)| r > 1e-7) {
+        return Err("revolve profile requires at least one point with positive radius".into());
     }
     let closed_loop = (pts[0].0 - pts.last().unwrap().0).hypot(pts[0].1 - pts.last().unwrap().1) < 1e-7;
     if closed_loop {
@@ -283,12 +341,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
     if !radius.is_finite() || radius <= 1e-9 {
         return Err(format!("tube requires radius > 0 (got {radius})"));
     }
-    if points.len() < 2 {
-        return Err("tube requires at least 2 path points".into());
-    }
-    if points.len() > 256 {
-        return Err("tube path exceeds maximum of 256 points".into());
-    }
+    validate_path_3d(points, closed, "tube")?;
     let ring_segs = ring_segs.clamp(6, 64);
     let n = points.len();
     let mut tangents = Vec::with_capacity(n);
@@ -380,6 +433,9 @@ pub fn make_arc_tube(
     ring_segs: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    if !center.is_finite() {
+        return Err("arc_tube center must have finite coordinates".into());
+    }
     if !tube_r.is_finite() || tube_r <= 1e-9 {
         return Err(format!("arc_tube requires r > 0 (got {tube_r})"));
     }
@@ -403,15 +459,21 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     if pts_2d.len() < 3 {
         return Err("extrude_2d requires at least 3 2D points".into());
     }
+    if pts_2d.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("extrude_2d polygon contains non-finite coordinates".into());
+    }
     if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 {
         return Err(format!("extrude_2d requires |z1 - z0| > 0 (got z0={z0}, z1={z1})"));
     }
-    // Ensure CCW winding in XY
+    // Reject consecutive or closing duplicate points and check non-degenerate signed area
     let mut area2 = 0.0;
     let n = pts_2d.len();
     for i in 0..n {
         let (x0, y0) = pts_2d[i];
         let (x1, y1) = pts_2d[(i + 1) % n];
+        if (x1 - x0).hypot(y1 - y0) <= 1e-9 {
+            return Err("extrude_2d polygon contains duplicate consecutive or closing points".into());
+        }
         area2 += x0 * y1 - x1 * y0;
     }
     if !area2.is_finite() || area2.abs() <= 1e-12 {
@@ -445,10 +507,10 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
 /// Hollow cylinder / pipe aligned with Z, centered at origin (`z in [-h/2, +h/2]`).
 /// Exact genus=1 manifold topology with zero booleans required.
 pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) -> Result<PolyMesh, String> {
-    if r_out <= 1e-6 || r_in <= 1e-6 || r_in >= r_out - 1e-6 {
+    if !r_out.is_finite() || !r_in.is_finite() || r_out <= 1e-6 || r_in <= 1e-6 || r_in >= r_out - 1e-6 {
         return Err(format!("pipe requires 0 < r_in ({r_in}) < r_out ({r_out})"));
     }
-    if height <= 1e-6 {
+    if !height.is_finite() || height <= 1e-6 {
         return Err("pipe height must be positive".into());
     }
     let segs = segs.clamp(6, 128);
@@ -551,6 +613,11 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
     if sections.len() < 2 {
         return Err("loft requires at least 2 (z, profile) sections".into());
     }
+    for (z, prof) in sections {
+        if !z.is_finite() || prof.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Err("loft sections must have finite coordinates".into());
+        }
+    }
     let segs = segs.clamp(8, 128);
     let mut ordered = sections.to_vec();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -593,10 +660,10 @@ pub fn make_thread(
     segs_per_turn: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if r_minor <= 1e-5 || r_major <= r_minor + 1e-5 {
+    if !r_minor.is_finite() || !r_major.is_finite() || r_minor <= 1e-5 || r_major <= r_minor + 1e-5 {
         return Err("thread requires 0 < r_minor < r_major".into());
     }
-    if pitch <= 1e-5 || turns <= 0.25 {
+    if !pitch.is_finite() || !turns.is_finite() || pitch <= 1e-5 || turns <= 0.25 {
         return Err("thread requires pitch > 0 and turns > 0.25".into());
     }
     let segs = segs_per_turn.clamp(12, 96);
@@ -668,9 +735,10 @@ pub fn make_sweep(
     if profile_2d.len() < 3 {
         return Err("sweep requires a 2D profile with at least 3 points".into());
     }
-    if path.len() < 2 {
-        return Err("sweep requires a 3D path with at least 2 points".into());
+    if profile_2d.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("sweep profile contains non-finite coordinates".into());
     }
+    validate_path_3d(path, closed, "sweep")?;
     // Ensure CCW profile in 2D
     let mut area2 = 0.0;
     let np = profile_2d.len();
@@ -766,7 +834,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
     if text.chars().count() > 64 {
         return Err("text3d exceeds maximum of 64 characters".into());
     }
-    if height <= 1e-5 || depth <= 1e-5 {
+    if !height.is_finite() || !depth.is_finite() || height <= 1e-5 || depth <= 1e-5 {
         return Err("text3d height and depth must be positive".into());
     }
     let glyph = |ch: char| -> [u8; 7] {

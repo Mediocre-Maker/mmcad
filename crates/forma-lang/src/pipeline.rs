@@ -124,6 +124,9 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 }
                 let s: String = chars[start..i].iter().collect();
                 let v: f64 = s.parse().map_err(|_| format!("line {line}: invalid number '{s}'"))?;
+                if !v.is_finite() {
+                    return Err(format!("line {line}: non-finite numeric literal '{s}'"));
+                }
                 out.push((Tok::Num(v), line));
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
@@ -153,7 +156,13 @@ enum Val {
 impl Val {
     fn as_num(&self, ctx: &str) -> Result<f64, String> {
         match self {
-            Val::Num(n) => Ok(*n),
+            Val::Num(n) => {
+                if n.is_finite() {
+                    Ok(*n)
+                } else {
+                    Err(format!("{ctx}: expected finite number (got {n})"))
+                }
+            }
             _ => Err(format!("{ctx}: expected number")),
         }
     }
@@ -471,7 +480,14 @@ impl<'a> Parser<'a> {
             let rhs = self.parse_unary()?;
             let a = lhs.as_num("arithmetic")?;
             let b = rhs.as_num("arithmetic")?;
-            let r = if op == Tok::Star { a * b } else { a / b };
+            let r = if op == Tok::Star {
+                a * b
+            } else {
+                if b == 0.0 {
+                    return Err("arithmetic: division by zero".into());
+                }
+                a / b
+            };
             lhs = Val::Num(check_finite(r, "arithmetic")?);
         }
         Ok(lhs)
@@ -482,10 +498,11 @@ impl<'a> Parser<'a> {
         let res = if matches!(self.peek(), Tok::Minus) {
             self.bump();
             let v = self.parse_unary()?;
-            Ok(Val::Num(-v.as_num("unary '-'")?))
+            Ok(Val::Num(check_finite(-v.as_num("unary '-'")?, "unary '-'")?))
         } else if matches!(self.peek(), Tok::Plus) {
             self.bump();
-            self.parse_unary()
+            let v = self.parse_unary()?;
+            Ok(Val::Num(check_finite(v.as_num("unary '+'")?, "unary '+'")?))
         } else {
             self.parse_atom()
         };
@@ -547,6 +564,8 @@ impl<'a> Parser<'a> {
                             Ok(v.clone())
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             Ok(Val::Mesh((**m).clone()))
+                        } else if matches!(id.to_ascii_lowercase().as_str(), "inf" | "infinity" | "nan") {
+                            Err(format!("line {line}: non-finite numeric literal '{id}'"))
                         } else if matches!(
                             id.as_str(),
                             "vertical"
@@ -652,13 +671,13 @@ impl<'a> Parser<'a> {
             "cos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.cos(), "cos")?)),
             "asin" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.asin(), "asin")?)),
             "acos" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.acos(), "acos")?)),
-            "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
-            "deg" => return Ok(Val::Num(get_num(0, "x", None)?.to_degrees())),
-            "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "abs" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.abs(), "abs")?)),
+            "deg" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_degrees(), "deg")?)),
+            "rad" => return Ok(Val::Num(check_finite(get_num(0, "x", None)?.to_radians(), "rad")?)),
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
-                let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, "segs", 1, &ctx)?;
                 warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
                 let pts = forma_core::curves::eval_bezier_3d(&ctrl, segs).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
@@ -666,8 +685,8 @@ impl<'a> Parser<'a> {
             "nurbs" | "bspline" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
-                let degree = get_num_any(1, &["degree", "deg"], Some(3.0))? as usize;
-                let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                let degree = crate::parse_count(get_num_any(1, &["degree", "deg"], Some(3.0))?, "degree", 1, &ctx)?;
+                let segs = crate::parse_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, "segs", 1, &ctx)?;
                 warn_if_clamped(self.scene, "nurbs", "segs", segs, 4, 128);
                 let weights: Option<Vec<f64>> = kw.get("weights").map(|v| match v {
                     Val::List(items) => items.iter().map(|it| it.as_num(&ctx)).collect::<Result<Vec<_>, _>>(),
@@ -755,7 +774,12 @@ impl<'a> Parser<'a> {
                 if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
                     return Err(format!("{ctx}: cyl requires positive radius and height (r={r}, h={h})"));
                 }
-                let segs = get_num_any(2, &["segs", "segments", "sides"], Some(32.0))? as usize;
+                let segs = crate::parse_count(
+                    get_num_any(2, &["segs", "segments", "sides"], Some(32.0))?,
+                    "segs",
+                    3,
+                    &ctx,
+                )?;
                 warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cylinder(r, h, segs, op_id);
                 let axis = kw
@@ -777,7 +801,7 @@ impl<'a> Parser<'a> {
                 if !h.is_finite() || h <= 1e-9 || !r0.is_finite() || !r1.is_finite() || r0 < 0.0 || r1 < 0.0 || r0.max(r1) <= 1e-9 {
                     return Err(format!("{ctx}: cone requires positive height and at least one positive radius (r0={r0}, r1={r1}, h={h})"));
                 }
-                let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = crate::parse_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
                 let mut m = forma_core::primitives::make_cone(r0, r1, h, segs, op_id);
                 if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
@@ -794,7 +818,7 @@ impl<'a> Parser<'a> {
                 if !r.is_finite() || r <= 1e-9 {
                     return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
                 }
-                let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, "segs", 4, &ctx)?;
                 warn_if_clamped(self.scene, "sphere", "segs", segs, 4, 96);
                 forma_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
             }
@@ -804,7 +828,7 @@ impl<'a> Parser<'a> {
                 if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
                     return Err(format!("{ctx}: torus requires positive major and minor radii (R={maj}, r={min})"));
                 }
-                let segs = get_num_any(2, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = crate::parse_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "torus", "segs", segs, 6, 96);
                 forma_core::primitives::make_torus(maj, min, segs, (segs / 2).max(12), op_id)
             }
@@ -816,7 +840,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
-                let segs = get_num_any(1, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "revolve", "segs", segs, 6, 128);
                 forma_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -831,7 +855,12 @@ impl<'a> Parser<'a> {
                 let start = get_num_any(3, &["start", "start_deg", "a0"], Some(-90.0))?;
                 let end = get_num_any(4, &["end", "end_deg", "a1"], Some(90.0))?;
                 let r = get_num_any(5, &["r", "tube_r", "radius"], Some(0.08))?;
-                let segs = get_num_any(6, &["segs", "segments", "arc_segs"], Some(16.0))? as usize;
+                let segs = crate::parse_count(
+                    get_num_any(6, &["segs", "segments", "arc_segs"], Some(16.0))?,
+                    "segs",
+                    1,
+                    &ctx,
+                )?;
                 warn_if_clamped(self.scene, "arc_tube", "segs", segs, 4, 128);
                 forma_core::primitives::make_arc_tube(center, rx, rz, start, end, r, segs, 12, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
@@ -844,7 +873,7 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec3_list(&ctx)?;
                 let r = get_num_any(1, &["r", "radius"], Some(0.08))?;
-                let segs = get_num_any(2, &["segs", "segments"], Some(12.0))? as usize;
+                let segs = crate::parse_count(get_num_any(2, &["segs", "segments"], Some(12.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "tube", "segs", segs, 6, 64);
                 let closed = kw.get("closed").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::primitives::make_tube(&pts, r, segs, closed, op_id).map_err(|e| format!("{ctx}: {e}"))?
@@ -878,7 +907,7 @@ impl<'a> Parser<'a> {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
                 let h = get_num_any(2, &["h", "height", "len", "length"], None)?;
-                let segs = get_num_any(3, &["segs", "segments"], Some(32.0))? as usize;
+                let segs = crate::parse_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "pipe", "segs", segs, 6, 128);
                 let mut m = forma_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?;
@@ -916,7 +945,7 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(format!("{ctx}: sections must be a list"));
                 }
-                let segs = get_num_any(1, &["segs", "segments"], Some(24.0))? as usize;
+                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
                 forma_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
@@ -925,7 +954,7 @@ impl<'a> Parser<'a> {
                 let r_maj = get_num_any(1, &["r_major", "r_maj", "r_out"], Some(r_min * 1.15))?;
                 let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
                 let turns = get_num_any(3, &["turns", "n"], Some(4.0))?;
-                let segs = get_num_any(4, &["segs", "segments"], Some(28.0))? as usize;
+                let segs = crate::parse_count(get_num_any(4, &["segs", "segments"], Some(28.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "thread", "segs", segs, 12, 96);
                 forma_core::primitives::make_thread(r_min, r_maj, pitch, turns, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
@@ -1088,7 +1117,9 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .ok_or(format!("{ctx}: missing width"))?
                     .as_num(&ctx)?;
-                let segs = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as usize;
+                let segs_v = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let segs = crate::parse_count(segs_v, "segs", 1, &ctx)?;
+                warn_if_clamped(self.scene, "bevel", "segs", segs, 1, 8);
                 forma_core::ops::bevel_edges(&mesh, &sel, w, segs, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "shell" => {
@@ -1116,14 +1147,16 @@ impl<'a> Parser<'a> {
                 forma_core::ops::inset_faces(&mesh, &sel, amt, depth, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "subsurf" | "subdiv" => {
-                let lv = kw
+                let lv_v = kw
                     .get("levels")
                     .or_else(|| kw.get("level"))
                     .or_else(|| kw.get("n"))
                     .or_else(|| pos.first())
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
-                    .unwrap_or(1.0) as usize;
+                    .unwrap_or(1.0);
+                let lv = crate::parse_count(lv_v, "levels", 0, &ctx)?;
+                warn_if_clamped(self.scene, "subsurf", "levels", lv, 0, 4);
                 let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
                     match cv {
                         Val::Bool(true) => Some(55.0),
@@ -1233,13 +1266,15 @@ impl<'a> Parser<'a> {
                 forma_core::ops::mirror_mesh(&mesh, ax, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_linear" | "array" => {
-                let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
+                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
+                let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
                 let step = kw.get("step").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
                 let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 forma_core::ops::array_linear(&mesh, cnt, step, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_radial" | "radial" => {
-                let cnt = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)? as usize;
+                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
+                let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
                 let (pos_r, pos_u) = match pos.get(1) {
                     Some(Val::Bool(_)) => (None, pos.get(1)),
                     Some(_) => (pos.get(1), pos.get(2)),
@@ -1256,7 +1291,11 @@ impl<'a> Parser<'a> {
             }
             "decimate" | "lod" => {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
-                let target_faces = kw.get("faces").or_else(|| kw.get("target_faces")).map(|v| v.as_num(&ctx)).transpose()?.map(|x| x.max(4.0) as usize);
+                let target_faces = kw
+                    .get("faces")
+                    .or_else(|| kw.get("target_faces"))
+                    .map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "faces", 4, &ctx)))
+                    .transpose()?;
                 forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "smooth" => {
@@ -1301,7 +1340,8 @@ impl<'a> Parser<'a> {
                     _ => {
                         let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
                         let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
-                        let subdivs = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as usize;
+                        let subdivs_v = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                        let subdivs = crate::parse_count(subdivs_v, "subdivs", 0, &ctx)?;
                         forma_core::deform::deform_simple(&mesh, mode, axis, angle, factor, subdivs, op_id)
                             .map_err(|e| format!("{ctx}: {e}"))
                     }
