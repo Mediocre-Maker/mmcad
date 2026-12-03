@@ -70,7 +70,7 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 
 /// Concise system prompt spec for Candidate A (Forma-Pipe), ~355 o200k tokens.
 /// Keeps core MCP schema strictly <800 tokens; advanced Tier-1 domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up meters, watertight 3D):
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in), watertight 3D):
 `name = expr | op | op` (multi-line `|`, math `+ - * / sqrt sin cos pi`, last assigned part exports).
 Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
 - `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` (`segs=6`: verts k*60deg)
@@ -82,7 +82,7 @@ Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
 - `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
 - `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
 - `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
-More: `inspect(topic="deform|curves|uv|remesh|scene")`"#;
+More: `inspect(topic="deform|curves|uv|remesh|scene|print")`"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -117,14 +117,20 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Multi-Object glTF Scene Graph:\n\
              - Pass `scene: true` to MCP `export` or `--scene` to `forma eval --out scene.glb` to export all named parts as separate glTF 2.0 nodes with shared Arc<PolyMesh> instancing."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "print" | "dfm" => Ok(
+            "Forma-Pipe // Units & 3D-Printing DFM Gate:\n\
+             - `units(mm|cm|m|in)` — set scene length unit (default `mm`). `.3mf` and `.step` emit matching units; `.glb` scales to glTF 2.0 meters.\n\
+             - CLI: `forma eval --print-check [--unit mm|cm|m|in] [--min-wall 0.8] [--max-overhang 45] [--bed WxDxH]` (add `--json` for structured report).\n\
+             - MCP: `inspect(print_check=true)` runs DFM checks; `export(path, unit=...)` overrides export unit."
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, print)")),
     }
 }
 
 /// Concise system prompt spec + EBNF for Candidate B (Forma-DSL), ~330 o200k tokens.
-pub const SPEC_COMPACT: &str = r#"Forma-DSL (Z-up meters, watertight 3D line DSL; last modified part exports):
+pub const SPEC_COMPACT: &str = r#"Forma-DSL (Z-up mm, watertight 3D line DSL; last modified part exports):
 EBNF:
-  stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx
+  stmt := 'new' ID prim | ('add'|'sub'|'int') ID (ID|prim) ['@' x y z (',' x y z)*] | mod | tx | 'unit' ('mm'|'cm'|'m'|'in')
   prim := 'box' sx sy sz [opts] | 'cyl' r h [segs] [ax] [opts] | 'cone' r0 r1 h [segs] [ax] [opts]
         | 'sph' r [opts] | 'tor' R r [opts] | 'rev' segs r0,z0 r1,z1 ...
         | 'arc' cx cy cz rx rz a0 a1 r [segs] | 'tube' r x0,y0,z0 ... | 'ext2' z0 z1 x0,y0 ...
@@ -168,5 +174,25 @@ mod tests {
             obs.warnings
         );
         assert!(obs.text.contains("WARN:"));
+    }
+
+    #[test]
+    fn test_units_command_in_pipe_and_compact_and_print_spec_topic() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        assert_eq!(s.unit, forma_core::LengthUnit::Mm);
+
+        let obs = eval_script(&mut s, Dialect::Pipe, "units(in)\nb = box(2, 1, 0.5)").unwrap();
+        assert!(obs.ok);
+        assert_eq!(obs.unit, forma_core::LengthUnit::In);
+        assert!(obs.text.contains("unit=in"), "text={}", obs.text);
+
+        let obs2 = eval_script(&mut s, Dialect::Compact, "unit cm\nbox c 4 2 1").unwrap();
+        assert!(obs2.ok);
+        assert_eq!(obs2.unit, forma_core::LengthUnit::Cm);
+        assert!(obs2.text.contains("unit=cm"), "text={}", obs2.text);
+
+        let topic = spec_topic("print").unwrap();
+        assert!(topic.contains("--print-check") && topic.contains("units("));
     }
 }

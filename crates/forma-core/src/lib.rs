@@ -12,6 +12,7 @@
 pub mod boolean;
 pub mod curves;
 pub mod deform;
+pub mod dfm;
 pub mod export;
 pub mod import;
 pub mod invariants;
@@ -26,6 +27,8 @@ pub mod selector;
 pub mod spatial;
 pub mod uv;
 
+pub use dfm::{check_printability, parse_bed_mm, DfmIssue, PrintCheckConfig, PrintCheckReport};
+pub use export::LengthUnit;
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};
 pub use scene::{Observation, Scene, SceneError};

@@ -455,6 +455,13 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
             "undo" => {
                 scene.undo().map_err(|e| format!("line {line}: {e}"))?;
             }
+            "unit" | "units" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line}: {cmd} requires unit (mm|cm|m|in)"));
+                }
+                scene.unit = forma_core::LengthUnit::parse(tokens[1])
+                    .map_err(|e| format!("line {line}: {e}"))?;
+            }
             // Allow omitting 'new' shorthand: `box ID sx sy sz`
             other if is_prim_kw(other) => {
                 if tokens.len() < 2 {

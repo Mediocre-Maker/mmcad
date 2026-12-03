@@ -5,7 +5,7 @@
 //!   forma spec [--dialect pipe|compact]
 //!   forma version
 
-use forma_core::Scene;
+use forma_core::{check_printability, parse_bed_mm, LengthUnit, PrintCheckConfig, Scene};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -16,14 +16,14 @@ fn print_help() {
         "forma 0.4.1 — ultra-fast, headless, watertight, LLM-native 3D modeling engine\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--json] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--draw blueprint.svg] [file|-]\n\
            forma render [--size 512] --out preview.png [file|-]\n\
            forma draw --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--gbnf]\n\
            forma --help\n\
          \n\
          Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+         optionally enforces 3D-printing DFM checks (--print-check), and exports unit-accurate CAD/meshes."
     );
 }
 
@@ -133,6 +133,11 @@ fn main() {
     let mut strict = true;
     let mut as_json = false;
     let mut export_scene = false;
+    let mut cli_unit: Option<LengthUnit> = None;
+    let mut print_check = false;
+    let mut min_wall_mm: f64 = 0.8;
+    let mut max_overhang_deg: f64 = 45.0;
+    let mut bed_mm: Option<[f64; 3]> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
@@ -151,6 +156,56 @@ fn main() {
                     eprintln!("ERR: {e}");
                     process::exit(2);
                 });
+                i += 2;
+            }
+            "--unit" | "-u" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --unit requires value (mm|cm|m|in)");
+                    process::exit(2);
+                }
+                cli_unit = Some(LengthUnit::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                }));
+                i += 2;
+            }
+            "--print-check" => {
+                print_check = true;
+                i += 1;
+            }
+            "--min-wall" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --min-wall requires thickness in mm");
+                    process::exit(2);
+                }
+                min_wall_mm = args[i + 1].parse().unwrap_or(f64::NAN);
+                if !min_wall_mm.is_finite() || min_wall_mm <= 0.0 {
+                    eprintln!("ERR: --min-wall must be a finite positive number (mm)");
+                    process::exit(2);
+                }
+                i += 2;
+            }
+            "--max-overhang" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --max-overhang requires angle in degrees (0..90)");
+                    process::exit(2);
+                }
+                max_overhang_deg = args[i + 1].parse().unwrap_or(f64::NAN);
+                if !max_overhang_deg.is_finite() || max_overhang_deg <= 0.0 || max_overhang_deg >= 90.0 {
+                    eprintln!("ERR: --max-overhang must be between 0 and 90 degrees");
+                    process::exit(2);
+                }
+                i += 2;
+            }
+            "--bed" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --bed requires WxDxH in mm");
+                    process::exit(2);
+                }
+                bed_mm = Some(parse_bed_mm(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                }));
                 i += 2;
             }
             "--out" | "-o" => {
@@ -234,9 +289,19 @@ fn main() {
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
+    scene.unit = cli_unit.unwrap_or(LengthUnit::Mm);
 
     match eval_script(&mut scene, dialect, &src) {
-        Ok(obs) => {
+        Ok(mut obs) => {
+            if let Some(u) = cli_unit {
+                if obs.unit != u {
+                    let old_tok = format!("unit={}", obs.unit);
+                    let new_tok = format!("unit={u}");
+                    obs.text = obs.text.replacen(&old_tok, &new_tok, 1);
+                    scene.unit = u;
+                    obs.unit = u;
+                }
+            }
             if let Some(ref out) = out_path {
                 if export_scene {
                     match scene.export_scene_glb_bytes(true) {
@@ -268,13 +333,60 @@ fn main() {
                     process::exit(1);
                 }
             }
+
+            let dfm_report = if print_check {
+                let mesh_res = if export_scene {
+                    scene.all_parts_merged()
+                } else {
+                    scene.merged_mesh(None)
+                };
+                let mesh = match mesh_res {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if as_json {
+                            println!("{}", serde_json::json!({ "ok": false, "error": e.to_string() }));
+                        } else {
+                            eprintln!("ERR: {e}");
+                        }
+                        process::exit(1);
+                    }
+                };
+                let cfg = PrintCheckConfig {
+                    unit: scene.unit,
+                    min_wall_mm,
+                    max_overhang_deg,
+                    bed_mm,
+                };
+                Some(check_printability(&mesh, &cfg))
+            } else {
+                None
+            };
+
             if as_json {
-                println!("{}", serde_json::to_string(&obs).unwrap());
+                if let Some(ref dfm) = dfm_report {
+                    let mut val = serde_json::to_value(&obs).unwrap();
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("ok".into(), serde_json::json!(obs.ok && dfm.pass));
+                        obj.insert("print_check".into(), serde_json::to_value(dfm).unwrap());
+                    }
+                    println!("{}", serde_json::to_string(&val).unwrap());
+                } else {
+                    println!("{}", serde_json::to_string(&obs).unwrap());
+                }
             } else {
                 println!("{}", obs.text);
+                if let Some(ref dfm) = dfm_report {
+                    println!("{}", dfm.summary_text());
+                }
             }
+
             if strict && !obs.ok {
                 process::exit(3);
+            }
+            if let Some(ref dfm) = dfm_report {
+                if !dfm.pass {
+                    process::exit(4);
+                }
             }
         }
         Err(e) => {

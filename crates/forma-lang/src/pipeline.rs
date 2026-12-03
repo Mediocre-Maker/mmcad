@@ -294,6 +294,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
         "section" => &["part", "z"],
+        "units" | "unit" => &["unit", "name"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
@@ -572,6 +573,10 @@ impl<'a> Parser<'a> {
                                 | "center"
                                 | "mid"
                                 | "max"
+                                | "mm"
+                                | "cm"
+                                | "m"
+                                | "in"
                         ) {
                             Ok(Val::Str(id))
                         } else {
@@ -704,6 +709,17 @@ impl<'a> Parser<'a> {
                 let target = pos.first().or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing part name"))?.as_str(&ctx)?;
                 self.scene.remove_part(target).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
+            }
+            "units" | "unit" => {
+                let raw = pos
+                    .first()
+                    .or_else(|| kw.get("unit"))
+                    .or_else(|| kw.get("name"))
+                    .ok_or(format!("{ctx}: missing unit (mm|cm|m|in)"))?
+                    .as_str(&ctx)?;
+                let u = forma_core::LengthUnit::parse(raw).map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.unit = u;
+                return Ok(Val::Str(u.as_str().to_string()));
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), bevel(nut, top_rim, 0.1)
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"

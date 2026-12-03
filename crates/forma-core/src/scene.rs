@@ -2,7 +2,8 @@
 //! automatic topological invariant checks, and a compact (~100-token) LLM observation channel.
 
 use crate::boolean::{boolean_op, BoolOp};
-use crate::export::export_mesh;
+use crate::dfm::{check_printability, PrintCheckConfig, PrintCheckReport};
+use crate::export::{export_mesh_with_unit, LengthUnit};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -35,12 +36,15 @@ pub enum SceneError {
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PolyMesh>>,
     op_counter: u32,
+    unit: LengthUnit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Observation {
     pub ok: bool,
     pub elapsed_ms: f64,
+    #[serde(default)]
+    pub unit: LengthUnit,
     pub parts: BTreeMap<String, MeshInvariants>,
     pub diff: String,
     pub warnings: Vec<String>,
@@ -54,6 +58,7 @@ pub struct Scene {
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
     op_counter: u32,
+    pub unit: LengthUnit,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
     pub max_faces_per_part: usize,
@@ -77,6 +82,7 @@ impl Scene {
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
             op_counter: 0,
+            unit: LengthUnit::Mm,
             strict_manifold: false,
             allow_fs_import: true,
             max_faces_per_part: 200_000,
@@ -158,14 +164,20 @@ impl Scene {
         crate::render::write_blueprint_svg(&mesh, title, path).map_err(SceneError::OpFailed)
     }
 
-    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
-    pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
+    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
+    /// scaled from `unit` into meters.
+    pub fn export_scene_glb_bytes_with_unit(&self, yup: bool, unit: LengthUnit) -> Result<Vec<u8>, SceneError> {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
             .parts
             .iter()
             .map(|(name, mesh)| (name.as_str(), mesh, [0.0, 0.0, 0.0]))
             .collect();
-        crate::export::write_scene_glb_bytes(&nodes, yup).map_err(SceneError::OpFailed)
+        crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, unit).map_err(SceneError::OpFailed)
+    }
+
+    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
+    pub fn export_scene_glb_bytes(&self, yup: bool) -> Result<Vec<u8>, SceneError> {
+        self.export_scene_glb_bytes_with_unit(yup, self.unit)
     }
 
     pub fn part_names(&self) -> Vec<String> {
@@ -190,6 +202,7 @@ impl Scene {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
             op_counter: self.op_counter,
+            unit: self.unit,
         });
         if self.undo_stack.len() > 64 {
             self.undo_stack.remove(0);
@@ -207,6 +220,7 @@ impl Scene {
             SceneSnapshot {
                 parts: self.parts.clone(),
                 op_counter: self.op_counter,
+                unit: self.unit,
             },
         );
     }
@@ -220,6 +234,7 @@ impl Scene {
         self.push_undo();
         self.parts = snap.parts;
         self.op_counter = snap.op_counter;
+        self.unit = snap.unit;
         Ok(())
     }
 
@@ -227,6 +242,7 @@ impl Scene {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
         self.op_counter = snap.op_counter;
+        self.unit = snap.unit;
         Ok(())
     }
 
@@ -527,10 +543,33 @@ impl Scene {
         Ok(out)
     }
 
-    pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
+    /// Merge all named parts in the scene into one PolyMesh (used by multi-part printability checks).
+    pub fn all_parts_merged(&self) -> Result<PolyMesh, SceneError> {
+        if self.parts.is_empty() {
+            return Err(SceneError::EmptyScene);
+        }
+        let mut iter = self.parts.values();
+        let mut out = (**iter.next().unwrap()).clone();
+        for p in iter {
+            out.append_mesh(p);
+        }
+        Ok(out)
+    }
+
+    pub fn export_with_unit(&self, path: &Path, part_opt: Option<&str>, unit: LengthUnit) -> Result<MeshInvariants, SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
-        export_mesh(&mesh, path).map_err(SceneError::OpFailed)?;
+        export_mesh_with_unit(&mesh, path, unit).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
+    }
+
+    pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
+        self.export_with_unit(path, part_opt, self.unit)
+    }
+
+    /// Run 3D-printing DFM checks on the specified part or latest scene part.
+    pub fn check_printability(&self, part_opt: Option<&str>, config: &PrintCheckConfig) -> Result<PrintCheckReport, SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        Ok(check_printability(&mesh, config))
     }
 
     /// Build a compact (~80-150 token) spatial & topological observation of the scene.
@@ -538,7 +577,7 @@ impl Scene {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
         let mut lines = Vec::new();
-        lines.push(format!("OK [{elapsed_ms:.2}ms] parts={}", self.parts.len()));
+        lines.push(format!("OK [{elapsed_ms:.2}ms] parts={} unit={}", self.parts.len(), self.unit));
 
         let mut all_manifold = true;
         for (name, mesh) in &self.parts {
@@ -597,6 +636,7 @@ impl Scene {
         Observation {
             ok: all_manifold,
             elapsed_ms,
+            unit: self.unit,
             parts: invs,
             diff,
             warnings,

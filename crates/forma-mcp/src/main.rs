@@ -7,7 +7,7 @@
 //!   3. `tx`       — Instant copy-on-write snapshot/rollback/undo/reset (`checkpoint`, `rollback`, `undo`, `reset`)
 //!   4. `export`   — Export scene or single part to `.glb`, `.obj`, `.stl` (or `.blend` via bridge)
 
-use forma_core::Scene;
+use forma_core::{parse_bed_mm, LengthUnit, PrintCheckConfig, Scene};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -29,11 +29,12 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Scene invariants/tags, or domain spec if topic set.",
+            "description": "Scene invariants/tags, DFM print_check, or spec topic.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "topic": { "type": "string" }
+                    "topic": { "type": "string" },
+                    "print_check": { "type": "boolean" }
                 }
             }
         },
@@ -57,6 +58,7 @@ fn tools_schema() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "part": { "type": "string" },
+                    "unit": { "type": "string" },
                     "scene": { "type": "boolean" },
                     "size": { "type": "integer" }
                 },
@@ -64,6 +66,26 @@ fn tools_schema() -> Value {
             }
         }
     ])
+}
+
+fn parse_mcp_bed(val: &Value) -> Result<[f64; 3], String> {
+    if let Some(s) = val.as_str() {
+        return parse_bed_mm(s);
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.len() == 3 {
+            let mut dims = [0.0f64; 3];
+            for (i, v) in arr.iter().enumerate() {
+                let x = v.as_f64().ok_or("bed dimensions must be numbers")?;
+                if !x.is_finite() || x <= 0.0 {
+                    return Err("bed dimensions must be finite and positive".into());
+                }
+                dims[i] = x;
+            }
+            return Ok(dims);
+        }
+    }
+    Err("bed must be 'WxDxH' string or [W, D, H] mm array".into())
 }
 
 fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, String) {
@@ -82,6 +104,40 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             if let Some(topic) = args.get("topic").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                 match spec_topic(topic) {
                     Ok(s) => (false, s.to_string()),
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else if args.get("print_check").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let part = args.get("part").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+                let unit = match args.get("unit").and_then(|v| v.as_str()) {
+                    Some(u) => match LengthUnit::parse(u) {
+                        Ok(parsed) => parsed,
+                        Err(e) => return (true, format!("ERR: {e}")),
+                    },
+                    None => scene.unit,
+                };
+                let min_wall_mm = args.get("min_wall").and_then(|v| v.as_f64()).unwrap_or(0.8);
+                if !min_wall_mm.is_finite() || min_wall_mm <= 0.0 {
+                    return (true, "ERR: min_wall must be finite and positive".into());
+                }
+                let max_overhang_deg = args.get("max_overhang").and_then(|v| v.as_f64()).unwrap_or(45.0);
+                if !max_overhang_deg.is_finite() || max_overhang_deg <= 0.0 || max_overhang_deg >= 90.0 {
+                    return (true, "ERR: max_overhang must be between 0 and 90 degrees".into());
+                }
+                let bed_mm = match args.get("bed") {
+                    Some(b) if !b.is_null() => match parse_mcp_bed(b) {
+                        Ok(dims) => Some(dims),
+                        Err(e) => return (true, format!("ERR: {e}")),
+                    },
+                    _ => None,
+                };
+                let cfg = PrintCheckConfig {
+                    unit,
+                    min_wall_mm,
+                    max_overhang_deg,
+                    bed_mm,
+                };
+                match scene.check_printability(part, &cfg) {
+                    Ok(report) => (false, report.summary_text()),
                     Err(e) => (true, format!("ERR: {e}")),
                 }
             } else {
@@ -120,6 +176,13 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 return (true, "ERR: missing 'path'".into());
             };
             let part = args.get("part").and_then(|v| v.as_str());
+            let unit = match args.get("unit").and_then(|v| v.as_str()) {
+                Some(u) => match LengthUnit::parse(u) {
+                    Ok(parsed) => parsed,
+                    Err(e) => return (true, format!("ERR: {e}")),
+                },
+                None => scene.unit,
+            };
             let path = PathBuf::from(p);
             let is_png = path
                 .extension()
@@ -127,9 +190,9 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 .map_or(false, |s| s.eq_ignore_ascii_case("png"));
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
             if is_scene {
-                match scene.export_scene_glb_bytes(true) {
+                match scene.export_scene_glb_bytes_with_unit(true, unit) {
                     Ok(bytes) => match std::fs::write(&path, &bytes) {
-                        Ok(()) => (false, format!("OK exported multi-node scene '{p}' ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
+                        Ok(()) => (false, format!("OK exported multi-node scene '{p}' unit={unit} ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
                         Err(e) => (true, format!("ERR: {e}")),
                     },
                     Err(e) => (true, format!("ERR: {e}")),
@@ -145,11 +208,11 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                     Err(e) => (true, format!("ERR: {e}")),
                 }
             } else {
-                match scene.export(&path, part) {
+                match scene.export_with_unit(&path, part, unit) {
                     Ok(inv) => (
                         false,
                         format!(
-                            "OK exported '{p}' V={} F={} WT={} NM={} vol={:.3}",
+                            "OK exported '{p}' unit={unit} V={} F={} WT={} NM={} vol={:.3}",
                             inv.verts, inv.faces, inv.watertight, inv.non_manifold_edges, inv.volume
                         ),
                     ),

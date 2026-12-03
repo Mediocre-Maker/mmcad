@@ -28,12 +28,18 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Compact bbox, volume, manifold invariants, and semantic face tags.",
-      inputSchema: { type: "object", properties: {} },
+      description: "Scene invariants/tags, DFM print_check, or spec topic.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          topic: { type: "string" },
+          print_check: { type: "boolean" },
+        },
+      },
     },
     {
       name: "tx",
-      description: "CoW snapshot control: checkpoint|rollback|undo|reset.",
+      description: "CoW snapshot: checkpoint|rollback|undo|reset.",
       inputSchema: {
         type: "object",
         properties: {
@@ -45,12 +51,13 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export to .glb/.step/.3mf/.stl/.obj/.svg or 2x2 studio preview .png.",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg or 4-view .png.",
       inputSchema: {
         type: "object",
         properties: {
           path: { type: "string" },
           part: { type: "string" },
+          unit: { type: "string" },
           size: { type: "integer" },
         },
         required: ["path"],
@@ -73,6 +80,23 @@ async function handleToolCall(session, name, args) {
       return [false, text];
     }
     if (name === "inspect") {
+      if (args?.print_check) {
+        const part = typeof args.part === "string" ? args.part : "";
+        const minWall = typeof args.min_wall === "number" ? args.min_wall : 0.8;
+        const maxOverhang = typeof args.max_overhang === "number" ? args.max_overhang : 45.0;
+        const bed = args.bed ?? null;
+        let prevUnit = null;
+        if (typeof args.unit === "string") {
+          prevUnit = session.inspect().unit || "mm";
+          session.setUnit(args.unit);
+        }
+        try {
+          const rep = session.printCheck({ part, minWall, maxOverhang, bed });
+          return [false, rep.summary || JSON.stringify(rep)];
+        } finally {
+          if (prevUnit) session.setUnit(prevUnit);
+        }
+      }
       const obs = session.inspect();
       return [false, obs.text];
     }
@@ -91,7 +115,18 @@ async function handleToolCall(session, name, args) {
       const ext = extname(p).replace(/^\./, "").toLowerCase();
       const size = Number.isInteger(args.size) ? args.size : 512;
       const t0 = performance.now();
-      const bytes = session.exportBytes(ext, { part, size });
+      let prevUnit = null;
+      let activeUnit = session.inspect().unit || "mm";
+      if (typeof args.unit === "string") {
+        prevUnit = activeUnit;
+        activeUnit = session.setUnit(args.unit);
+      }
+      let bytes;
+      try {
+        bytes = session.exportBytes(ext, { part, size });
+      } finally {
+        if (prevUnit) session.setUnit(prevUnit);
+      }
       await writeFile(p, bytes);
       const ms = performance.now() - t0;
       if (ext === "png") {
@@ -103,7 +138,7 @@ async function handleToolCall(session, name, args) {
       const inv = session.invariants(part);
       return [
         false,
-        `OK exported '${p}' V=${inv.verts} F=${inv.faces} WT=${inv.watertight} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
+        `OK exported '${p}' unit=${activeUnit} V=${inv.verts} F=${inv.faces} WT=${inv.watertight} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`,
       ];
     }
     return [true, `ERR: unknown tool '${name}'`];

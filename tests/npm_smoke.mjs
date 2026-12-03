@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadForma, evalPipe, exportMesh, renderPng, drawSvg, getSpec } from "../lib/index.mjs";
+import { loadForma, evalPipe, exportMesh, printCheck, renderPng, drawSvg, getSpec } from "../lib/index.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(__dirname, "..");
@@ -32,6 +32,21 @@ section(flange, 0.0)
     const bytes = await exportMesh(flangeCode, fmt, { strict: true });
     assert.ok(bytes instanceof Uint8Array && bytes.length > 100, `export ${fmt} non-empty`);
   }
+  const tmfMm = Buffer.from(await exportMesh("b = box(20, 10, 5)", "3mf")).toString("utf8");
+  assert.ok(tmfMm.includes('unit="millimeter"'), "WASM 3MF defaults to millimeter");
+  const stepMm = Buffer.from(await exportMesh("b = box(20, 10, 5)", "step")).toString("utf8");
+  assert.ok(stepMm.includes("SI_UNIT(.MILLI.,.METRE.)"), "WASM STEP defaults to millimeter");
+  const tmfIn = Buffer.from(await exportMesh("b = box(2, 1, 0.5)", "3mf", { unit: "in" })).toString("utf8");
+  assert.ok(tmfIn.includes('unit="inch"'), "WASM 3MF unit override inch");
+  const stepIn = Buffer.from(await exportMesh("b = box(2, 1, 0.5)", "step", { unit: "in" })).toString("utf8");
+  assert.ok(stepIn.includes("CONVERSION_BASED_UNIT('INCH'"), "WASM STEP unit override inch");
+
+  const dfmOk = await printCheck("b = box(20, 20, 10, z0=0)", { bed: "256x256x256" });
+  assert.equal(dfmOk.pass, true);
+  assert.equal(dfmOk.bed_fit, true);
+  const dfmThin = await printCheck("b = box(20, 20, 0.5, z0=0)");
+  assert.equal(dfmThin.pass, false);
+  assert.equal(dfmThin.min_wall_ok, false);
   const png = await renderPng(flangeCode, 256, { strict: true });
   assert.equal(png[0], 0x89);
   assert.equal(png[1], 0x50); // PNG signature
@@ -64,7 +79,17 @@ section(flange, 0.0)
   );
   assert.ok(cliOut.includes("WT=ok") && cliOut.includes("NM=0"), cliOut);
   assert.ok(statSync(cliGlb).size > 500 && statSync(cliPng).size > 1000 && statSync(cliSvg).size > 500);
-  console.log("PASS 2/4: CLI bin/forma.mjs (eval --strict + .glb/.png/.svg)");
+
+  const cliDfmOut = execFileSync(
+    process.execPath,
+    [cli, "eval", "--strict", "--print-check", "--bed", "256x256x256", "--json"],
+    { input: "enc = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)", encoding: "utf-8" }
+  );
+  const cliDfmJson = JSON.parse(cliDfmOut);
+  assert.equal(cliDfmJson.ok, true);
+  assert.equal(cliDfmJson.print_check.pass, true);
+  assert.equal(cliDfmJson.print_check.bed_fit, true);
+  console.log("PASS 2/4: CLI bin/forma.mjs (eval --strict --print-check + .glb/.png/.svg)");
 
   // 3. Test every recipe inside SKILL.md via npm WASM CLI
   const skillMd = readFileSync(join(ROOT, "SKILL.md"), "utf-8");
@@ -82,13 +107,16 @@ section(flange, 0.0)
   // 4. MCP stdio server bin/forma-mcp.mjs
   const mcpGlb = join(tmp, "mcp.glb");
   const mcpPng = join(tmp, "mcp.png");
+  const mcpStep = join(tmp, "mcp.step");
   const requests = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(2,2,1) | bevel(vertical, 0.2)", strict: true } } },
-    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
-    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
-    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(20,20,10, z0=0) | bevel(vertical, 2)", strict: true } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "inspect", arguments: { print_check: true } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "tx", arguments: { action: "checkpoint", tag: "base" } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: mcpStep, unit: "cm" } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], {
@@ -107,12 +135,14 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 6);
+  assert.equal(mcpResponses.length, 8);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[2].result.isError, false);
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
+  assert.ok(mcpResponses[3].result.content[0].text.includes("DFM [PASS"));
+  assert.ok(readFileSync(mcpStep, "utf-8").includes("SI_UNIT(.CENTI.,.METRE.)"));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + .glb/.png export)");
+  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + DFM + .glb/.step/.png)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

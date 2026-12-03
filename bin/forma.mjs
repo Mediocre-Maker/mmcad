@@ -15,7 +15,7 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--strict] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
       `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
       `  forma-3d draw --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--gbnf]\n` +
@@ -74,6 +74,11 @@ async function main() {
   let dialect = "pipe";
   let strict = true;
   let asJson = false;
+  let cliUnit = null;
+  let printCheckFlag = false;
+  let minWall = 0.8;
+  let maxOverhang = 45.0;
+  let bedSpec = null;
   let outPath = null;
   let renderPath = null;
   let drawPath = null;
@@ -84,6 +89,32 @@ async function main() {
     const a = args[i];
     if (a === "--dialect" || a === "-d") {
       dialect = args[++i];
+    } else if (a === "--unit" || a === "-u") {
+      cliUnit = args[++i];
+      if (!cliUnit) {
+        process.stderr.write("ERR: --unit requires value (mm|cm|m|in)\n");
+        process.exit(2);
+      }
+    } else if (a === "--print-check") {
+      printCheckFlag = true;
+    } else if (a === "--min-wall") {
+      minWall = Number(args[++i]);
+      if (!Number.isFinite(minWall) || minWall <= 0) {
+        process.stderr.write("ERR: --min-wall must be a finite positive number (mm)\n");
+        process.exit(2);
+      }
+    } else if (a === "--max-overhang") {
+      maxOverhang = Number(args[++i]);
+      if (!Number.isFinite(maxOverhang) || maxOverhang <= 0 || maxOverhang >= 90) {
+        process.stderr.write("ERR: --max-overhang must be between 0 and 90 degrees\n");
+        process.exit(2);
+      }
+    } else if (a === "--bed") {
+      bedSpec = args[++i];
+      if (!bedSpec) {
+        process.stderr.write("ERR: --bed requires WxDxH in mm\n");
+        process.exit(2);
+      }
     } else if (a === "--out" || a === "-o") {
       const p = args[++i];
       if (cmd === "render") renderPath = p;
@@ -110,7 +141,17 @@ async function main() {
   const session = engine.createSession();
   const t0 = performance.now();
   try {
+    if (cliUnit) {
+      session.setUnit(cliUnit);
+    }
     const obs = session.eval(src, { dialect, strict });
+    if (cliUnit) {
+      const normalized = session.setUnit(cliUnit);
+      if (obs.unit && obs.unit !== normalized) {
+        obs.text = obs.text.replace(`unit=${obs.unit}`, `unit=${normalized}`);
+        obs.unit = normalized;
+      }
+    }
     const ms = performance.now() - t0;
     obs.elapsed_ms = Number(ms.toFixed(2));
     obs.text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
@@ -129,13 +170,34 @@ async function main() {
       await writeFile(drawPath, bytes);
     }
 
+    let dfmReport = null;
+    let dfmSummary = null;
+    if (printCheckFlag) {
+      const rawDfm = session.printCheck({ minWall, maxOverhang, bed: bedSpec });
+      const { summary, ...rest } = rawDfm;
+      dfmReport = rest;
+      dfmSummary = summary;
+    }
+
     if (asJson) {
-      process.stdout.write(JSON.stringify(obs) + "\n");
+      if (dfmReport) {
+        process.stdout.write(
+          JSON.stringify({ ...obs, ok: obs.ok && dfmReport.pass, print_check: dfmReport }) + "\n"
+        );
+      } else {
+        process.stdout.write(JSON.stringify(obs) + "\n");
+      }
     } else {
       process.stdout.write(obs.text + "\n");
+      if (dfmSummary) {
+        process.stdout.write(dfmSummary + "\n");
+      }
     }
     if (strict && !obs.ok) {
       process.exit(3);
+    }
+    if (dfmReport && !dfmReport.pass) {
+      process.exit(4);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

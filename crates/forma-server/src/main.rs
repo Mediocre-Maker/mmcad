@@ -10,7 +10,7 @@
 //!   POST /v1/eval         -> Evaluate Forma-Pipe with optional base64 in-memory `assets`
 //!   POST /v1/process      -> Direct asset processor (import -> decimate/scale/center_z0 -> export)
 
-use forma_core::{MeshInvariants, Scene};
+use forma_core::{LengthUnit, MeshInvariants, Scene};
 use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -182,11 +182,21 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         .to_lowercase();
     let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
     let part = req.get("part").and_then(|v| v.as_str());
+    let req_unit = match req.get("unit").and_then(|v| v.as_str()) {
+        Some(u) => match LengthUnit::parse(u) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+        },
+        None => None,
+    };
 
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
     scene.allow_fs_import = false; // Zero host filesystem access in multi-tenant server!
     scene.max_statements = 1_024;
+    if let Some(u) = req_unit {
+        scene.unit = u;
+    }
 
     // Attach any uploaded in-memory base64 assets (for `load("item.glb")` inside scripts)
     if let Some(assets) = req.get("assets").and_then(|v| v.as_object()) {
@@ -206,15 +216,25 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
         }
     }
 
-    let obs = match eval_script(&mut scene, dialect, code) {
+    let mut obs = match eval_script(&mut scene, dialect, code) {
         Ok(o) => o,
         Err(e) => return HttpResponse::json(422, "Unprocessable Entity", json!({ "ok": false, "error": e })),
     };
+    if let Some(u) = req_unit {
+        if obs.unit != u {
+            let old_tok = format!("unit={}", obs.unit);
+            let new_tok = format!("unit={u}");
+            obs.text = obs.text.replacen(&old_tok, &new_tok, 1);
+            scene.unit = u;
+            obs.unit = u;
+        }
+    }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if format == "json" || format == "text" {
         let mut resp = HttpResponse::json(200, "OK", json!({
             "ok": obs.ok,
+            "unit": obs.unit,
             "elapsed_ms": (ms * 100.0).round() / 100.0,
             "text": obs.text,
             "parts": obs.parts,
@@ -231,7 +251,7 @@ fn handle_eval(body: &[u8]) -> HttpResponse {
     let out_bytes = match format.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => forma_core::render::render_blueprint_svg_string(&mesh, part.unwrap_or("FORMA PART")).map(|s| s.into_bytes()),
-        other => forma_core::export::export_mesh_bytes(&mesh, other),
+        other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {
@@ -268,6 +288,13 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         .trim_start_matches('.')
         .to_lowercase();
     let size = req.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+    let out_unit = match req.get("unit").and_then(|v| v.as_str()) {
+        Some(u) => match LengthUnit::parse(u) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return HttpResponse::json(400, "Bad Request", json!({ "ok": false, "error": e })),
+        },
+        None => None,
+    };
 
     let raw = match base64_decode(b64) {
         Ok(b) => b,
@@ -304,7 +331,10 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     let out_bytes = match out_fmt.as_str() {
         "png" => forma_core::render::render_quad_png_bytes(&mesh, size),
         "svg" => forma_core::render::render_blueprint_svg_string(&mesh, "PROCESSED ITEM").map(|s| s.into_bytes()),
-        other => forma_core::export::export_mesh_bytes(&mesh, other),
+        other => match out_unit {
+            Some(u) => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, u),
+            None => forma_core::export::export_mesh_bytes(&mesh, other),
+        },
     };
     match out_bytes {
         Ok(bytes) => HttpResponse {

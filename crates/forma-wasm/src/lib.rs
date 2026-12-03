@@ -2,7 +2,7 @@
 //! Build with:
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/forma-wasm/Cargo.toml
 
-use forma_core::{MeshInvariants, Scene};
+use forma_core::{LengthUnit, MeshInvariants, PrintCheckConfig, Scene};
 use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
@@ -254,11 +254,87 @@ pub extern "C" fn forma_session_export(
                 forma_core::render::render_blueprint_svg_string(&mesh, title)
                     .map(|svg| svg.into_bytes())
             }
-            other => forma_core::export::export_mesh_bytes(&mesh, other),
+            other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
         };
         match bytes_res {
             Ok(bytes) => s.set_ok_bytes(bytes),
             Err(e) => s.set_err(e),
+        }
+    })
+}
+
+/// Set the scene's modeling length unit (`mm`, `cm`, `m`, `in`).
+#[no_mangle]
+pub extern "C" fn forma_session_set_unit(id: u32, unit_ptr: *const u8, unit_len: usize) -> u32 {
+    let unit_str = match unsafe { read_utf8(unit_ptr, unit_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let unit = match LengthUnit::parse(&unit_str) {
+        Ok(u) => u,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get_mut(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.unit = unit;
+        s.set_ok_str(unit.as_str())
+    })
+}
+
+/// Run 3D-printing DFM checks on the current (or named) part and return JSON PrintCheckReport
+/// (with `summary` string included). Non-positive bed dimensions disable the build-volume check.
+#[no_mangle]
+pub extern "C" fn forma_session_print_check(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    min_wall_mm: f64,
+    max_overhang_deg: f64,
+    bed_w: f64,
+    bed_d: f64,
+    bed_h: f64,
+) -> u32 {
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    if !min_wall_mm.is_finite() || min_wall_mm <= 0.0 {
+        return STATE.with(|st| st.borrow_mut().set_err("min_wall must be finite and positive"));
+    }
+    if !max_overhang_deg.is_finite() || max_overhang_deg <= 0.0 || max_overhang_deg >= 90.0 {
+        return STATE.with(|st| st.borrow_mut().set_err("max_overhang must be between 0 and 90 degrees"));
+    }
+    let bed_mm = if bed_w == 0.0 && bed_d == 0.0 && bed_h == 0.0 {
+        None
+    } else if bed_w.is_finite() && bed_d.is_finite() && bed_h.is_finite() && bed_w > 0.0 && bed_d > 0.0 && bed_h > 0.0 {
+        Some([bed_w, bed_d, bed_h])
+    } else {
+        return STATE.with(|st| st.borrow_mut().set_err("bed dimensions must all be positive (or all 0 to disable)"));
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let cfg = PrintCheckConfig {
+            unit: scene.unit,
+            min_wall_mm,
+            max_overhang_deg,
+            bed_mm,
+        };
+        match scene.check_printability(part_opt.as_deref(), &cfg) {
+            Ok(report) => {
+                let mut val = serde_json::to_value(&report).unwrap_or_else(|e| json!({ "pass": false, "error": e.to_string() }));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("summary".into(), serde_json::Value::String(report.summary_text()));
+                }
+                s.set_ok_str(val.to_string())
+            }
+            Err(e) => s.set_err(e.to_string()),
         }
     })
 }
