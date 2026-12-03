@@ -2,7 +2,8 @@
 name = "forma-wasm"
 version = "0.4.1"
 edition = "2021"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
 description = "Zero-dependency WebAssembly core for Forma (Node.js, Deno, Bun, and browsers)"
 
 [lib]

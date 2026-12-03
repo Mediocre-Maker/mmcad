@@ -1,14 +1,16 @@
-# Forma
+# mmcad
 
-**A ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, WASM, and MCP server.**
+**Mediocre Maker's ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine for AI agents, parametric CAD workflows, and 3D asset generation — CLI, WASM, and MCP server.**
 
 <p align="center">
-  <img src="assets/readme_hero.png" alt="Forma — Pure-Rust Rewrite of Headless Blender for AI Agents" width="100%" />
+  <img src="assets/readme_hero.png" alt="mmcad — Pure-Rust Headless 3D Polyhedral Modeling Engine for AI Agents" width="100%" />
 </p>
 
-Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents with a single pure-Rust binary—trading the 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
+`Mediocre-Maker/mmcad` is derived from `wrong-nebula/forma` `v0.4.1` (MIT) and replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents and automated CAD pipelines with a single pure-Rust binary—trading a 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
 
-| Metric | Stock Headless Blender 5.3 (`bpy`) | **Forma** | Improvement |
+> **Phase 1 Naming & Compatibility Note:** To preserve full stability and drop-in compatibility with existing `v0.4.1` scripts, WASM builds, and MCP integrations, Phase 1 intentionally keeps the internal Rust crate names (`crates/forma-*`), CLI/MCP binary names (`forma`, `forma-mcp`), and declarative DSL name (`Forma-Pipe`) unchanged.
+
+| Metric | Stock Headless Blender 5.3 (`bpy`) | **mmcad (`Forma-Pipe` v0.4.1 baseline)** | Improvement |
 |---|---:|---:|---:|
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **16.9 ms** (`5.4 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
@@ -19,23 +21,43 @@ Forma replaces headless Blender's 3D mesh modeling, boolean, and studio-preview 
 
 ---
 
-## Features
+## Mediocre Maker Ecosystem
 
+`mmcad` serves as the parametric 3D geometry kernel and mesh/CAD verification engine across Mediocre Maker's open-source projects:
+
+- **[`Mediocre-Maker/mmgadget`](https://github.com/Mediocre-Maker/mmgadget)** — Physical gadgets, parametric CAD, tolerance/assembly verification, and 3D printing workflows exported as `.3mf`, `.stl`, and `.step`.
+- **[`Mediocre-Maker/mmsim`](https://github.com/Mediocre-Maker/mmsim)** — Physics/system simulation and digital twin verification consuming `.glb` 3D assets generated from CAD models.
+- **[mediocremaker.org](https://mediocremaker.org) & Mediocre Maker YouTube** — Interactive browser demos, design/simulation walkthroughs, and real-world fabrication content.
+
+---
+
+## Features & Honest Kernel Specification
+
+- **Double-Precision Watertight Polyhedral Mesh Kernel:** Built on a pure-Rust double-precision polyhedral mesh kernel (watertight manifold polygons/triangles) with BVH-localized booleans, automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
+- **Honest CAD / STEP Specification:** Pure-Rust `.glb` (glTF 2.0 Y-up, PBR + LSCM/triplanar UVs), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender bridge) exporters, plus `.glb`/`.obj`/`.stl` importers (`load("item.glb")`) and QEM mesh decimation (`| decimate(0.5)`). The `.step` exporter writes **faceted ISO 10303-21 planar-face solids** (watertight planar-face B-rep representation of the polyhedral mesh, **not** analytic cylinders or NURBS B-rep).
 - **Declarative `Forma-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`)—zero fragile integer vertex indices.
-- **Fast, Watertight Pure-Rust Kernel:** Double-precision polyhedral mesh kernel (watertight manifold polygons/triangles), BVH-localized booleans with automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Spatial Constraints & Queries:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), exact 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, and Euler genus (`g`) diagnostics.
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
-- **Universal Import, Decimation & Export:** Pure-Rust `.glb` (glTF 2.0 Y-up), `.obj`, and `.stl` importers (`load("item.glb")`), topology-preserving QEM mesh decimation (`| decimate(0.5)`), native `.glb` (PBR + LSCM/triplanar UVs), faceted ISO 10303-21 `.step` (watertight planar-face solid; no analytic cylinders/NURBS), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender bridge).
-- **Optional Headless Server (`forma-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p forma-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `forma` CLI, `forma-mcp`, or `forma-3d` npm/WASM bundle.
+- **Optional Headless Server (`forma-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p forma-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `forma` CLI, `forma-mcp`, or local Node/WASM bundle.
 
 ---
 
 ## Quickstart
 
-### Option 1 — Zero-Install via npm (Cross-Platform WASM)
+### Option 1 — Build & Test Native Rust Binaries (~1.7–1.8 MB)
 
 ```bash
-npx -y forma-3d eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
+git clone https://github.com/Mediocre-Maker/mmcad.git
+cd mmcad
+
+# Run the Rust test suite
+cargo test
+
+# Build release native CLI (`forma`) and MCP server (`forma-mcp`)
+cargo build --release
+
+# Evaluate a script, check watertightness, and export GLB + 4-view PNG + SVG blueprint
+./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
   | cut(cyl(0.5, 1))
@@ -44,13 +66,30 @@ section(flange, 0.0)
 EOF
 ```
 
-### Option 2 — Build Native Rust Binary (~1.7–1.8 MB)
+### Option 2 — Local Node.js / WASM Engine & Smoke Tests
+
+`mmcad` includes a prebuilt zero-dependency WebAssembly core (`wasm/forma.wasm`), Node.js ESM wrapper (`lib/index.mjs`), CLI (`bin/forma.mjs`), and stdio MCP server (`bin/forma-mcp.mjs`):
 
 ```bash
-git clone https://github.com/wrong-nebula/forma.git
-cd forma
-cargo build --release
-./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg script.forma
+# Run the 4-part Node/WASM/CLI/MCP smoke test suite
+npm test
+
+# Run the local WASM CLI directly
+node bin/forma.mjs eval --strict --out part.glb script.forma
+
+# Run the local WASM stdio MCP server
+node bin/forma-mcp.mjs
+
+# Rebuild wasm/forma.wasm from Rust source (requires wasm32-unknown-unknown target)
+npm run build:wasm
+```
+
+```js
+import { evalPipe, exportMesh, renderPng } from "./lib/index.mjs";
+
+const obs = await evalPipe(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, { strict: true });
+const glb = await exportMesh(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, "glb");
+const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 ```
 
 <p align="center">
@@ -61,29 +100,29 @@ cargo build --release
 
 ## For AI Agents
 
-Forma is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, or **GBNF constrained decoding**:
+`mmcad` is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, or **GBNF constrained decoding**:
 
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
-### MCP Server Setup (`forma-mcp` / `npx -p forma-3d forma-3d-mcp`)
+### MCP Server Setup (`forma-mcp`)
 
-Add Forma's MCP server (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
+Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
 
 ```json
 {
   "mcpServers": {
-    "forma": {
-      "command": "npx",
-      "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
+    "mmcad": {
+      "command": "./target/release/forma-mcp"
     }
   }
 }
 ```
 
-Or invoke directly from any shell-capable agent:
+Or run the bundled WASM MCP server via Node.js (`node bin/forma-mcp.mjs`), or invoke the CLI directly from any shell-capable agent:
+
 ```bash
 forma spec                                       # ~355-token language reference
 forma eval --strict --out out.glb script.forma   # transactional eval + ~100-tok spatial diff
@@ -93,34 +132,12 @@ forma draw --out blueprint.svg script.forma      # dimensioned vector engineerin
 
 ---
 
-## npm Package (`forma-3d`)
+## Benchmarks (`v0.4.1` Baseline)
 
-[![npm version](https://img.shields.io/npm/v/forma-3d?color=7ae08c&label=npm%20forma-3d)](https://www.npmjs.com/package/forma-3d)
-
-Install or run Forma's zero-dependency WebAssembly engine directly from npm ([**npmjs.com/package/forma-3d**](https://www.npmjs.com/package/forma-3d)) on macOS, Linux, Windows, or in JavaScript/TypeScript:
-
-```bash
-npm install forma-3d          # JS/TS ESM + WASM library + CLI + MCP server
-npx -y forma-3d eval --strict --out part.glb script.forma
-npx -y -p forma-3d forma-3d-mcp  # stdio MCP server
-```
-
-```js
-import { evalPipe, exportMesh, renderPng } from "forma-3d";
-
-const obs = await evalPipe(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, { strict: true });
-const glb = await exportMesh(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, "glb");
-const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
-```
-
----
-
-## Benchmarks
-
-All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs **Forma (`Forma-Pipe`)** across 6 cross-category exact-dimension tasks (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), verified independently with `trimesh` + `scipy` (Chamfer distance, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks, and 16-layer planar sliceability).
+All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs **`Forma-Pipe`** across 6 cross-category exact-dimension tasks (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), verified independently with `trimesh` + `scipy` (Chamfer distance, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks, and 16-layer planar sliceability).
 
 <p align="center">
-  <img src="assets/readme_benchmarks.png" alt="12-Model Benchmark Results: Forma vs Stock Blender 5.3" width="100%" />
+  <img src="assets/readme_benchmarks.png" alt="12-Model Benchmark Results: Forma-Pipe vs Stock Blender 5.3" width="100%" />
 </p>
 
 ### 1. Cross-Lab Results — 12 Models Across 10 Labs (`low` reasoning)
@@ -164,6 +181,21 @@ All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)
 | **Fuzz & Determinism** | — | **11,000 ops in `2.46 s` (`0.22 ms/op`)** | **0 panics · 0 NaNs · byte-identical `.glb`** |
 
 Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_BENCHMARK_REPORT.md) · [`docs/VERIFICATION_REPORT.md`](docs/VERIFICATION_REPORT.md).
+
+---
+
+## Upstream Attribution & License Boundary
+
+`Mediocre-Maker/mmcad` is an independent repository forked from **`wrong-nebula/forma`** at **`v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`)**—the final commit released under the **MIT License**.
+
+All upstream changes from **`v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`)** onward are intentionally excluded. New development in `mmcad` is performed independently under a strict MIT clean-room policy (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+
+---
+
+## Contributing
+
+Bug reports, feature requests, and feedback are welcome via **GitHub Issues**.
+To preserve repository focus and license cleanliness, **external Pull Requests are not accepted**. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
 
 ---
 

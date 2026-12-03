@@ -3,7 +3,7 @@
   "version": "0.4.1",
   "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~0.8 MB WASM library, and MCP server.",
   "license": "MIT",
-  "author": "wrong-nebula",
+  "author": "Mediocre Maker (derived from Forma v0.4.1 by wrong-nebula)",
   "type": "module",
   "main": "./lib/index.mjs",
   "types": "./lib/index.d.ts",
@@ -53,11 +53,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wrong-nebula/forma.git"
+    "url": "git+https://github.com/Mediocre-Maker/mmcad.git"
   },
-  "homepage": "https://github.com/wrong-nebula/forma#readme",
+  "homepage": "https://github.com/Mediocre-Maker/mmcad#readme",
   "bugs": {
-    "url": "https://github.com/wrong-nebula/forma/issues"
+    "url": "https://github.com/Mediocre-Maker/mmcad/issues"
   },
   "engines": {
     "node": ">=18.0.0"
