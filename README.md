@@ -1,6 +1,6 @@
 # mmcad
 
-**Mediocre Maker's ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine for AI agents, parametric CAD workflows, and 3D asset generation — CLI, WASM, and MCP server.**
+**Mediocre Maker's ~2.1 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine for AI agents, parametric CAD workflows, and 3D-printable asset generation — CLI, WASM, and MCP server.**
 
 <p align="center">
   <img src="assets/readme_hero.png" alt="mmcad — Pure-Rust Headless 3D Polyhedral Modeling Engine for AI Agents" width="100%" />
@@ -10,14 +10,19 @@
 
 > **Phase 1 Naming & Compatibility Note:** To preserve full stability and drop-in compatibility with existing `v0.4.1` scripts, WASM builds, and MCP integrations, Phase 1 intentionally keeps the internal Rust crate names (`crates/forma-*`), CLI/MCP binary names (`forma`, `forma-mcp`), and declarative DSL name (`Forma-Pipe`) unchanged.
 
+### Core Pillars
+
+1. **True Permissive Open Source:** Strictly **MIT clean-room** codebase derived from Forma `v0.4.1` (`53bfeb4e4d`), using permissive dependencies only (**14 external crates** in `Cargo.lock`, zero GPL or source-available taint).
+2. **Extreme Lightweightness:** Pure Rust, **~2.1 MB** native binary / **~0.8 MB** WASM bundle, **sub-millisecond** evaluation and 3D-printing DFM checks, and a compact MCP tool schema (**~2.26 KB** JSON across 4 tools).
+
 | Metric | Stock Headless Blender 5.3 (`bpy`) | **mmcad (`Forma-Pipe` v0.4.1 baseline)** | Improvement |
 |---|---:|---:|---:|
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **16.9 ms** (`5.4 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
 | **Pass Rate (12 models / 10 labs)** | 79.1% (`bpy`) | **95.5% – 100%** | **+16.4 pp** |
-| **Binary / Install Footprint** | 953 MB | **~1.7–1.8 MB** native (**~0.8 MB** WASM) | **~530× smaller** |
+| **Binary / Install Footprint** | 953 MB | **~2.1 MB** native (**~0.8 MB** WASM) | **~450× smaller** |
 | **Peak Memory RSS** | 223 MB | **~6–14 MB** (`6.1 MB` macOS / `13.5 MB` Linux) | **~16×–36× less RAM** |
-| **MCP Tool Schema Budget** | — | **789 `o200k` tokens** (4 tools) | Strictly `< 800` |
+| **MCP Tool Schema Budget** | — | **~2.26 KB JSON** (4 tools) | Compact `< 2.5 KB` |
 
 ---
 
@@ -35,6 +40,7 @@
 
 - **Double-Precision Watertight Polyhedral Mesh Kernel:** Built on a pure-Rust double-precision polyhedral mesh kernel (watertight manifold polygons/triangles) with BVH-localized booleans, automatic batch chunking & fallback for multi-hole patterns, Link-Condition coplanar mesh simplification, ring-preserving bevels, shell/solidify, crease-aware Catmull-Clark subsurf, `pipe`, `loft` (`segs` 8..128), helical `thread`, `sweep`, `text3d`, and `pattern_linear`/`pattern_radial`.
 - **Honest CAD / STEP Specification:** Pure-Rust `.glb` (glTF 2.0 Y-up, PBR + LSCM/triplanar UVs), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender bridge) exporters, plus `.glb`/`.obj`/`.stl` importers (`load("item.glb")`) and QEM mesh decimation (`| decimate(0.5)`). The `.step` exporter writes **faceted ISO 10303-21 planar-face solids** (watertight planar-face B-rep representation of the polyhedral mesh, **not** analytic cylinders or NURBS B-rep).
+- **Unit-Accurate CAD/Print Export & 3D-Printing DFM Gate:** Tracks explicit modeling length units (`mm` default, plus `cm`, `m`, `in`) across `.3mf`, `.step`, and `.glb` exports, and runs a pure-Rust, BVH-accelerated pre-slicer printability gate (`--print-check`) across native CLI, WASM CLI, Node ESM, and MCP.
 - **Declarative `Forma-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`)—zero fragile integer vertex indices.
 - **Spatial Constraints & Queries:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), exact 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, and Euler genus (`g`) diagnostics.
 - **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
@@ -42,9 +48,65 @@
 
 ---
 
+## Length Units & 3D-Printing DFM Gate
+
+### Length Units (`mm` / `cm` / `m` / `in`, default `mm`)
+
+`mmcad` tracks an explicit scene length unit (defaulting to millimeters) so exported CAD and slicer files preserve exact physical scale with zero 1000× import surprises:
+
+- **`Forma-Pipe` / `Forma-DSL`:** Set the scene unit with `units(mm)` or `unit("cm")` in `Forma-Pipe` (accepts bare tokens `mm`, `cm`, `m`, `in` or quoted names/aliases such as `"millimeter"` or `"inch"`), or `unit mm|cm|m|in` in compact `Forma-DSL`.
+- **Native & WASM CLI (`forma` / `node bin/forma.mjs`):** Pass `--unit mm|cm|m|in` (or `-u`) to override the script/default scene unit.
+- **MCP (`forma-mcp` / `node bin/forma-mcp.mjs`):** Preserves `units(...)` set in `eval`; both `export(path, unit=...)` and `inspect(print_check=true, unit=...)` accept an optional per-call `unit` override.
+- **WASM / Node ESM (`lib/index.mjs` / `forma-wasm`):** Call `session.setUnit("mm" | "cm" | "m" | "in")` (`forma_session_set_unit`) or pass `{ unit }` to `evalPipe`, `exportMesh`, and `printCheck`.
+
+Physical-scale guarantees by format:
+- **`.3mf`:** Writes explicit `<model unit="millimeter|centimeter|meter|inch">` matching vertex coordinates.
+- **`.step` / `.stp`:** Writes ISO 10303-21 `SI_UNIT(.MILLI.,.METRE.)` (`mm`), `SI_UNIT(.CENTI.,.METRE.)` (`cm`), `SI_UNIT($,.METRE.)` (`m`), or `CONVERSION_BASED_UNIT('INCH', ...)` (`in`, `25.4 mm`) on faceted planar-face solids.
+- **`.glb` (glTF 2.0 Y-up):** Scales coordinates into metric meters per the glTF 2.0 specification (`×0.001` for `mm`, `×0.01` for `cm`, `×1.0` for `m`, `×0.0254` for `in`) for both single-part and multi-node `--scene` exports.
+
+### Pure-Rust 3D-Printing DFM Gate
+
+The built-in pre-slicer DFM gate runs purely in Rust (zero external geometry crates) and checks: (1) watertight/manifold health (`WT`, `NM=0`, `B=0`, outward winding, finite vertices, positive volume), (2) physical bounding box in mm plus optional build-volume fit, (3) BVH-accelerated inward-normal minimum wall thickness, (4) overhang angle risk against vertical (excluding bed-contact faces), and (5) multi-shell overlap and floating-part gaps above the build plane.
+
+- **CLI flags (`forma eval` & `node bin/forma.mjs eval`):**
+  - `--print-check`: run the 3D-printing DFM gate (exits `4` on DFM failure; `3` on `--strict` manifold failure)
+  - `--min-wall MM`: minimum wall thickness threshold in mm (default `0.8`)
+  - `--max-overhang DEG`: overhang angle warning threshold from vertical in degrees, `0 < deg < 90` (default `45`)
+  - `--bed WxDxH`: optional printer build volume in mm (e.g., `256x256x256`)
+  - `--json`: output combined JSON (`ok = obs.ok && print_check.pass`) with the structured `print_check` report
+- **MCP & WASM parity:**
+  - **MCP (`forma-mcp` / `node bin/forma-mcp.mjs`):** Call `inspect` with `{ "print_check": true }` plus optional `part`, `unit`, `min_wall`, `max_overhang`, and `bed` (`"WxDxH"` string or `[W, D, H]` mm array); use `inspect(topic="print")` for the on-demand spec.
+  - **WASM / Node ESM (`lib/index.mjs` / `forma-wasm`):** Call `session.printCheck({ part, minWall, maxOverhang, bed })` (`forma_session_print_check`) or the one-shot `printCheck(code, { unit, minWall, maxOverhang, bed, strict })`.
+
+Example CLI run:
+
+```bash
+./target/release/forma eval --strict --unit mm --print-check --min-wall 0.8 --max-overhang 45 --bed 256x256x256 <<'EOF'
+units(mm)
+enclosure = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)
+EOF
+```
+
+Verified output:
+
+```text
+OK [0.14ms] parts=1 unit=mm
+- enclosure: V=16 F=28 WT=ok NM=0 B=0 g=0 vol=5832.000 bbox=[-20.00,-15.00,0.00]..[20.00,15.00,15.00] size=[40.00,30.00,15.00]
+  tags: back(4) bool:cavity(10) bottom(4) front(4) left(4) right(4) top(8)
+diff: +enclosure (vol=5832.000)
+DFM [PASS | 0.06ms] unit=mm size=[40.00, 30.00, 15.00]mm vol=5832.00mm^3
+  manifold: WT=true NM=0 B=0 CW=true finite=true pos_vol=true
+  bed: FIT (40.00x30.00x15.00mm vs limit 256.00x256.00x256.00mm)
+  wall: min=2.000mm (threshold 0.800mm, 0 thin/364 samples) -> OK
+  overhang: max=0.0deg (threshold 45.0deg) area=0.00mm^2 (0.0%, 0 faces) -> OK
+  shells: total=1 solid=1 overlapping=false floating=0 (max_gap=0.00mm)
+```
+
+---
+
 ## Quickstart
 
-### Option 1 — Build & Test Native Rust Binaries (~1.7–1.8 MB)
+### Option 1 — Build & Test Native Rust Binaries (~2.1 MB)
 
 ```bash
 git clone https://github.com/Mediocre-Maker/mmcad.git
@@ -85,9 +147,10 @@ npm run build:wasm
 ```
 
 ```js
-import { evalPipe, exportMesh, renderPng } from "./lib/index.mjs";
+import { evalPipe, exportMesh, printCheck, renderPng } from "./lib/index.mjs";
 
-const obs = await evalPipe(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, { strict: true });
+const obs = await evalPipe(`enclosure = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)`, { strict: true, unit: "mm" });
+const dfm = await printCheck(`enclosure = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)`, { bed: "256x256x256" });
 const glb = await exportMesh(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, "glb");
 const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 ```
@@ -109,7 +172,7 @@ const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 
 ### MCP Server Setup (`forma-mcp`)
 
-Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **789 `o200k` tokens** total) to any MCP client:
+Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:
 
 ```json
 {
@@ -124,10 +187,11 @@ Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `e
 Or run the bundled WASM MCP server via Node.js (`node bin/forma-mcp.mjs`), or invoke the CLI directly from any shell-capable agent:
 
 ```bash
-forma spec                                       # ~355-token language reference
-forma eval --strict --out out.glb script.forma   # transactional eval + ~100-tok spatial diff
-forma render --out preview.png script.forma      # 4-view studio PNG (~4 ms, zero GPU)
-forma draw --out blueprint.svg script.forma      # dimensioned vector engineering blueprint
+forma spec                                                                   # ~355-token language reference
+forma eval --strict --out out.glb script.forma                               # transactional eval + spatial diff
+forma eval --strict --unit mm --print-check --bed 256x256x256 --out part.3mf script.forma
+forma render --out preview.png script.forma                                  # 4-view studio PNG (~4 ms, zero GPU)
+forma draw --out blueprint.svg script.forma                                  # dimensioned vector engineering blueprint
 ```
 
 ---
