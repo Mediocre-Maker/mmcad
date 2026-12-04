@@ -1,12 +1,18 @@
 use forma_core::boolean::BoolOp;
 use forma_core::export::{
-    write_3mf_bytes_with_unit, write_glb_bytes_with_unit, write_scene_glb_bytes_with_unit,
-    write_step_bytes_with_unit, LengthUnit,
+    write_3mf_bytes_with_unit, write_glb_bytes_with_unit, write_obj_bytes,
+    write_scene_glb_bytes_with_unit, write_step_bytes_with_unit, write_stl_binary_bytes,
+    LengthUnit,
+};
+use forma_core::import::{
+    import_mesh_bytes_with_meta, read_3mf_bytes, read_3mf_bytes_with_unit,
 };
 use forma_core::math::Vec3;
 use forma_core::primitives::{make_box, make_cone, make_cylinder};
 use forma_core::selector::EdgeSelector;
-use forma_core::{check_printability, parse_bed_mm, PolyMesh, PrintCheckConfig, Scene};
+use forma_core::{
+    check_printability, parse_bed_mm, MeshInvariants, PolyMesh, PrintCheckConfig, Scene,
+};
 use std::sync::Arc;
 
 fn extract_3mf_model_xml(zip_bytes: &[u8]) -> String {
@@ -474,4 +480,197 @@ fn test_dfm_invalid_topology_nan_bed_and_non_mm_units() {
     // Confirm empty mesh returns cleanly
     let empty = PolyMesh::new();
     assert!(!check_printability(&empty, &PrintCheckConfig::default()).pass);
+}
+
+fn build_zip_archive(entries: &[(&str, u16, &[u8], u32, usize)]) -> Vec<u8> {
+    let mut zip = Vec::new();
+    let mut central = Vec::new();
+    for &(name, method, payload, crc, uncomp_len) in entries {
+        let off = zip.len() as u32;
+        let nb = name.as_bytes();
+        let comp_len = payload.len() as u32;
+        zip.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&method.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc.to_le_bytes());
+        zip.extend_from_slice(&comp_len.to_le_bytes());
+        zip.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+        zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(nb);
+        zip.extend_from_slice(payload);
+
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&comp_len.to_le_bytes());
+        central.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+        central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(nb);
+    }
+    let cd_off = zip.len() as u32;
+    let cd_len = central.len() as u32;
+    zip.extend_from_slice(&central);
+    zip.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    zip.extend_from_slice(&cd_len.to_le_bytes());
+    zip.extend_from_slice(&cd_off.to_le_bytes());
+    zip.extend_from_slice(&0u16.to_le_bytes());
+    zip
+}
+
+#[test]
+fn test_3mf_roundtrip_deflate_components_and_metadata() {
+    // 1. Roundtrip all 4 length units through export -> pure-Rust 3MF reader
+    for (unit, dims) in [
+        (LengthUnit::Mm, [20.0, 10.0, 5.0]),
+        (LengthUnit::Cm, [2.0, 1.0, 0.5]),
+        (LengthUnit::M, [0.02, 0.01, 0.005]),
+        (LengthUnit::In, [1.0, 0.5, 0.25]),
+    ] {
+        let m = make_box(dims[0], dims[1], dims[2], 1);
+        let bytes = write_3mf_bytes_with_unit(&m, unit).unwrap();
+        let (imported, parsed_unit) = read_3mf_bytes_with_unit(&bytes).unwrap();
+        assert_eq!(parsed_unit, unit);
+        let inv = MeshInvariants::compute(&imported);
+        assert!(inv.is_valid_solid());
+        assert_eq!(inv.verts, 8);
+        assert_eq!(inv.tris, 12);
+        for k in 0..3 {
+            assert!((inv.size[k] - dims[k]).abs() < 1e-4);
+        }
+    }
+
+    // 2. Deflate BTYPE=00 (stored block inside method 8 ZIP)
+    let stored_model = br#"<model unit="millimeter"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="4" y="0" z="0"/><vertex x="4" y="3" z="0"/><vertex x="0" y="3" z="0"/><vertex x="0" y="0" z="2"/><vertex x="4" y="0" z="2"/><vertex x="4" y="3" z="2"/><vertex x="0" y="3" z="2"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/><triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/><triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/><triangle v1="0" v2="4" v3="7"/><triangle v1="0" v2="7" v3="3"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
+    let mut btype0 = Vec::with_capacity(5 + stored_model.len());
+    let l = stored_model.len() as u16;
+    btype0.push(0x01); // BFINAL=1, BTYPE=00
+    btype0.extend_from_slice(&l.to_le_bytes());
+    btype0.extend_from_slice(&(!l).to_le_bytes());
+    btype0.extend_from_slice(stored_model);
+    let zip0 = build_zip_archive(&[("3D/3dmodel.model", 8, &btype0, 0, stored_model.len())]);
+    let (m0, u0) = read_3mf_bytes_with_unit(&zip0).unwrap();
+    assert_eq!(u0, LengthUnit::Mm);
+    let inv0 = MeshInvariants::compute(&m0);
+    assert!(inv0.is_valid_solid());
+    assert!((inv0.volume - 24.0).abs() < 1e-4);
+
+    // 3. Deflate BTYPE=01 (Fixed Huffman) 3MF archive
+    const FIXED_3MF: &[u8] = &[
+        179, 201, 205, 79, 73, 205, 81, 40, 205, 203, 44, 177, 85, 202, 205, 204, 201, 201, 204,
+        77, 45, 73, 45, 82, 178, 179, 41, 74, 45, 206, 47, 45, 74, 78, 45, 182, 179, 201, 79, 202,
+        74, 77, 46, 81, 200, 76, 177, 85, 50, 4, 202, 228, 166, 22, 103, 216, 217, 148, 165, 22,
+        149, 100, 130, 165, 65, 172, 212, 10, 133, 10, 91, 37, 3, 37, 133, 74, 48, 89, 5, 34, 245,
+        145, 165, 12, 9, 203, 25, 98, 149, 36, 44, 7, 145, 50, 197, 99, 31, 118, 57, 67, 172, 146,
+        152, 114, 250, 8, 175, 150, 20, 101, 38, 230, 165, 231, 32, 51, 21, 202, 12, 193, 154,
+        202, 140, 108, 149, 140, 128, 148, 49, 40, 144, 244, 177, 203, 27, 67, 228, 141, 48, 228,
+        77, 32, 242, 166, 16, 121, 51, 92, 242, 102, 16, 121, 115, 92, 230, 27, 66, 228, 77, 113,
+        201, 67, 205, 55, 193, 144, 55, 66, 113, 31, 166, 249, 80, 121, 115, 92, 238, 131, 154,
+        111, 66, 192, 125, 80, 253, 198, 24, 242, 134, 40, 225, 135, 105, 190, 33, 138, 255, 33,
+        177, 130, 20, 23, 250, 144, 36, 169, 15, 73, 168, 64, 6, 82, 226, 77, 42, 205, 204, 73,
+        177, 179, 201, 44, 73, 205, 85, 128, 200, 67, 210, 49, 200, 8, 168, 156, 62, 56, 19, 216,
+        1, 0,
+    ];
+    let zip1 = build_zip_archive(&[("3D/3dmodel.model", 8, FIXED_3MF, 0x061bcc58, 780)]);
+    let (m1, u1) = read_3mf_bytes_with_unit(&zip1).unwrap();
+    assert_eq!(u1, LengthUnit::Mm);
+    let inv1 = MeshInvariants::compute(&m1);
+    assert!(inv1.is_valid_solid());
+    assert!((inv1.volume - 500.0).abs() < 1e-4);
+
+    // 4. Deflate BTYPE=10 (Dynamic Huffman) 3MF archive with scale transform & centimeter unit
+    const DYN_3MF: &[u8] = &[
+        141, 147, 81, 110, 131, 48, 12, 134, 175, 18, 249, 189, 132, 64, 161, 211, 68, 232, 219,
+        78, 176, 29, 128, 6, 183, 205, 68, 146, 42, 9, 85, 187, 211, 47, 37, 116, 163, 234, 232,
+        42, 30, 108, 233, 179, 253, 255, 73, 76, 181, 62, 169, 142, 28, 209, 58, 105, 52, 7, 150,
+        164, 64, 80, 11, 211, 74, 189, 227, 240, 241, 254, 182, 120, 129, 117, 93, 41, 211, 98,
+        71, 122, 45, 61, 7, 129, 218, 75, 133, 30, 45, 144, 208, 172, 29, 135, 189, 247, 135, 87,
+        74, 157, 216, 163, 106, 92, 162, 164, 176, 198, 153, 173, 79, 132, 81, 52, 111, 85, 163,
+        251, 109, 35, 124, 111, 195, 84, 42, 140, 69, 154, 165, 172, 160, 105, 6, 117, 101, 209,
+        153, 222, 10, 116, 117, 101, 54, 159, 40, 60, 145, 109, 48, 2, 196, 159, 15, 200, 97, 80,
+        14, 101, 10, 221, 190, 174, 130, 81, 47, 135, 218, 75, 134, 39, 114, 226, 176, 8, 181, 231,
+        16, 210, 164, 0, 242, 197, 33, 5, 58, 197, 207, 208, 25, 184, 120, 134, 254, 76, 102, 15,
+        117, 217, 35, 93, 246, 80, 119, 160, 244, 247, 232, 222, 202, 70, 239, 186, 105, 74, 142,
+        236, 226, 143, 28, 51, 14, 89, 8, 249, 216, 245, 23, 207, 35, 207, 238, 248, 50, 242, 34,
+        242, 114, 142, 151, 145, 175, 230, 230, 179, 200, 139, 57, 62, 206, 95, 222, 241, 236,
+        198, 223, 106, 142, 175, 230, 252, 141, 243, 151, 255, 248, 27, 251, 243, 59, 206, 110,
+        238, 175, 156, 227, 229, 228, 124, 116, 242, 22, 52, 174, 40, 141, 91, 28, 146, 201, 102,
+        111, 122, 217, 181, 117, 37, 61, 42, 18, 249, 117, 201, 109, 163, 221, 214, 88, 21, 116,
+        73, 58, 124, 215, 200, 98, 28, 100, 198, 126, 58, 252, 13, 245, 55,
+    ];
+    let zip2 = build_zip_archive(&[("3D/3dmodel.model", 8, DYN_3MF, 0x09d4ba78, 949)]);
+    let (m2, u2) = read_3mf_bytes_with_unit(&zip2).unwrap();
+    assert_eq!(u2, LengthUnit::Cm);
+    let inv2 = MeshInvariants::compute(&m2);
+    assert!(inv2.is_valid_solid());
+    assert!((inv2.size[0] - 4.0).abs() < 1e-4);
+    assert!((inv2.size[1] - 2.0).abs() < 1e-4);
+    assert!((inv2.size[2] - 1.0).abs() < 1e-4);
+
+    // 5. External-part <components p:path="/3D/Objects/box.model"> + reflection matrix flips winding cleanly
+    let rels = br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Target="/3D/root.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>"#;
+    let sub_model = br#"<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="10" type="model"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/><vertex x="10" y="10" z="0"/><vertex x="0" y="10" z="0"/><vertex x="0" y="0" z="10"/><vertex x="10" y="0" z="10"/><vertex x="10" y="10" z="10"/><vertex x="0" y="10" z="10"/></vertices><triangles><triangle v1="0" v2="2" v3="1"/><triangle v1="0" v2="3" v3="2"/><triangle v1="4" v2="5" v3="6"/><triangle v1="4" v2="6" v3="7"/><triangle v1="0" v2="1" v3="5"/><triangle v1="0" v2="5" v3="4"/><triangle v1="2" v2="3" v3="7"/><triangle v1="2" v2="7" v3="6"/><triangle v1="0" v2="4" v3="7"/><triangle v1="0" v2="7" v3="3"/><triangle v1="1" v2="2" v3="6"/><triangle v1="1" v2="6" v3="5"/></triangles></mesh></object></resources></model>"#;
+    let root_model = br#"<model unit="inch" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06"><resources><object id="1" type="model"><components><component p:path="/3D/Objects/box.model" objectid="10" transform="-1 0 0 0 1 0 0 0 1 0 0 0"/></components></object></resources><build><item objectid="1" transform="1 0 0 0 1 0 0 0 1 5 0 0"/></build></model>"#;
+    let zip_comp = build_zip_archive(&[
+        ("_rels/.rels", 0, rels, 0, rels.len()),
+        ("3D/Objects/box.model", 0, sub_model, 0, sub_model.len()),
+        ("3D/root.model", 0, root_model, 0, root_model.len()),
+    ]);
+    let (mc, uc) = read_3mf_bytes_with_unit(&zip_comp).unwrap();
+    assert_eq!(uc, LengthUnit::In);
+    let invc = MeshInvariants::compute(&mc);
+    assert!(invc.is_valid_solid());
+    assert!(invc.signed_volume > 0.0);
+    assert!((invc.bbox_min[0] - (-5.0)).abs() < 1e-4);
+    assert!((invc.bbox_max[0] - 5.0).abs() < 1e-4);
+
+    // 6. import_mesh_bytes_with_meta returns expected unit metadata across all 4 formats
+    let sample = make_box(20.0, 10.0, 5.0, 1);
+    assert_eq!(
+        import_mesh_bytes_with_meta(&write_glb_bytes_with_unit(&sample, true, LengthUnit::Mm).unwrap(), "glb", None)
+            .unwrap()
+            .1,
+        Some(LengthUnit::M)
+    );
+    assert_eq!(
+        import_mesh_bytes_with_meta(&write_3mf_bytes_with_unit(&sample, LengthUnit::In).unwrap(), "3mf", None)
+            .unwrap()
+            .1,
+        Some(LengthUnit::In)
+    );
+    assert_eq!(
+        import_mesh_bytes_with_meta(&write_stl_binary_bytes(&sample).unwrap(), "stl", None)
+            .unwrap()
+            .1,
+        None
+    );
+    assert_eq!(
+        import_mesh_bytes_with_meta(&write_obj_bytes(&sample).unwrap(), "obj", None)
+            .unwrap()
+            .1,
+        None
+    );
+
+    // 7. Malformed ZIP and truncated deflate fail cleanly with Err (no panics)
+    assert!(read_3mf_bytes(b"not a zip file").is_err());
+    let bad_deflate = build_zip_archive(&[("3D/3dmodel.model", 8, &[0xFF, 0xFF], 0, 10)]);
+    assert!(read_3mf_bytes(&bad_deflate).is_err());
 }

@@ -1,6 +1,7 @@
-//! Pure-Rust, zero-external-crate 3D asset importers (`.glb`, `.obj`, `.stl`).
+//! Pure-Rust, zero-external-crate 3D asset importers (`.glb`, `.3mf`, `.obj`, `.stl`).
 //! Designed for fast, deterministic headless server item processing & CAD round-tripping.
 
+use crate::export::LengthUnit;
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use serde_json::Value;
@@ -532,32 +533,940 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
     Ok(out)
 }
 
-/// Import mesh bytes by format extension (`glb`, `obj`, `stl`) with optional `yup` override for `.glb`.
-pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
-    match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => read_glb_bytes_with_opts(bytes, yup),
-        "obj" => read_obj_bytes(bytes),
-        "stl" => read_stl_bytes(bytes),
-        other => Err(format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)")),
+// --- Pure-Rust RFC 1951 DEFLATE + ZIP + 3MF XML importer (0 external crates) ---
+
+struct DeflateBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> DeflateBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, buf: 0, bits: 0 }
+    }
+
+    #[inline]
+    fn ensure(&mut self, n: u32) -> Result<(), String> {
+        while self.bits < n && self.pos < self.data.len() {
+            self.buf |= (self.data[self.pos] as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        if self.bits < n {
+            return Err("3MF deflate stream truncated".into());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Result<u32, String> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ensure(n)?;
+        let val = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.bits -= n;
+        Ok(val)
+    }
+
+    #[inline]
+    fn read_bit(&mut self) -> Result<u32, String> {
+        self.read_bits(1)
+    }
+
+    fn align_byte(&mut self) {
+        self.pos -= (self.bits / 8) as usize;
+        self.buf = 0;
+        self.bits = 0;
+    }
+
+    fn read_u16_le(&mut self) -> Result<u16, String> {
+        if self.pos + 2 > self.data.len() {
+            return Err("3MF deflate stored block header truncated".into());
+        }
+        let v = u16::from_le_bytes([self.data[self.pos], self.data[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(len).ok_or("3MF deflate block length overflow")?;
+        if end > self.data.len() {
+            return Err("3MF deflate stored block truncated".into());
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
     }
 }
 
-/// Import mesh bytes by format extension (`glb`, `obj`, `stl`).
+struct HuffTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, String> {
+        const MAX_BITS: usize = 15;
+        let mut counts = [0u16; MAX_BITS + 1];
+        for &len in lengths {
+            if (len as usize) > MAX_BITS {
+                return Err("3MF deflate Huffman code length exceeds 15 bits".into());
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let mut left = 1i32;
+        for &c in &counts[1..=MAX_BITS] {
+            left <<= 1;
+            left -= c as i32;
+            if left < 0 {
+                return Err("3MF deflate oversubscribed Huffman tree".into());
+            }
+        }
+        let mut offsets = [0u16; MAX_BITS + 1];
+        for len in 1..MAX_BITS {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let total = (offsets[MAX_BITS] + counts[MAX_BITS]) as usize;
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let l = len as usize;
+                symbols[offsets[l] as usize] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn decode(&self, br: &mut DeflateBitReader) -> Result<u16, String> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=15 {
+            code |= br.read_bit()? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err("3MF deflate invalid Huffman code".into())
+    }
+}
+
+fn fixed_huff_tables() -> Result<(HuffTable, HuffTable), String> {
+    let mut lit_lens = [0u8; 288];
+    lit_lens[..=143].fill(8);
+    lit_lens[144..=255].fill(9);
+    lit_lens[256..=279].fill(7);
+    lit_lens[280..=287].fill(8);
+    let dist_lens = [5u8; 32];
+    Ok((HuffTable::from_lengths(&lit_lens)?, HuffTable::from_lengths(&dist_lens)?))
+}
+
+fn dynamic_huff_tables(br: &mut DeflateBitReader) -> Result<(HuffTable, HuffTable), String> {
+    const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 286 || hdist > 32 {
+        return Err("3MF deflate dynamic Huffman header out of range".into());
+    }
+    let mut cl_lens = [0u8; 19];
+    for &idx in CL_ORDER.iter().take(hclen) {
+        cl_lens[idx] = br.read_bits(3)? as u8;
+    }
+    let cl_table = HuffTable::from_lengths(&cl_lens)?;
+    let total = hlit + hdist;
+    let mut lens = Vec::with_capacity(total);
+    while lens.len() < total {
+        let sym = cl_table.decode(br)?;
+        match sym {
+            0..=15 => lens.push(sym as u8),
+            16 => {
+                let prev = *lens.last().ok_or("3MF deflate invalid repeat code 16")?;
+                let rep = br.read_bits(2)? as usize + 3;
+                lens.resize(lens.len() + rep, prev);
+            }
+            17 => {
+                let rep = br.read_bits(3)? as usize + 3;
+                lens.resize(lens.len() + rep, 0);
+            }
+            18 => {
+                let rep = br.read_bits(7)? as usize + 11;
+                lens.resize(lens.len() + rep, 0);
+            }
+            _ => return Err("3MF deflate invalid code-length symbol".into()),
+        }
+        if lens.len() > total {
+            return Err("3MF deflate dynamic Huffman lengths overflow".into());
+        }
+    }
+    if lens[256] == 0 {
+        return Err("3MF deflate missing end-of-block code".into());
+    }
+    Ok((
+        HuffTable::from_lengths(&lens[..hlit])?,
+        HuffTable::from_lengths(&lens[hlit..])?,
+    ))
+}
+
+fn inflate_raw(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    const LEN_BASE: [u16; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u8; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [u16; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u8; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    let mut br = DeflateBitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = br.read_bit()?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_u16_le()?;
+                let nlen = br.read_u16_le()?;
+                if len != !nlen {
+                    return Err("3MF deflate stored block length mismatch".into());
+                }
+                if out.len().saturating_add(len as usize) > max_out {
+                    return Err(format!("3MF decompressed entry exceeds max size ({max_out} bytes)"));
+                }
+                out.extend_from_slice(br.read_bytes(len as usize)?);
+            }
+            1 | 2 => {
+                let (lit_table, dist_table) = if btype == 1 {
+                    fixed_huff_tables()?
+                } else {
+                    dynamic_huff_tables(&mut br)?
+                };
+                loop {
+                    let sym = lit_table.decode(&mut br)?;
+                    if sym < 256 {
+                        if out.len() >= max_out {
+                            return Err(format!("3MF decompressed entry exceeds max size ({max_out} bytes)"));
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let li = (sym - 257) as usize;
+                        if li >= LEN_BASE.len() {
+                            return Err("3MF deflate invalid length symbol".into());
+                        }
+                        let len = LEN_BASE[li] as usize + br.read_bits(LEN_EXTRA[li] as u32)? as usize;
+                        let dsym = dist_table.decode(&mut br)? as usize;
+                        if dsym >= DIST_BASE.len() {
+                            return Err("3MF deflate invalid distance symbol".into());
+                        }
+                        let dist = DIST_BASE[dsym] as usize + br.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return Err("3MF deflate back-reference out of bounds".into());
+                        }
+                        if out.len().saturating_add(len) > max_out {
+                            return Err(format!("3MF decompressed entry exceeds max size ({max_out} bytes)"));
+                        }
+                        for _ in 0..len {
+                            let b = out[out.len() - dist];
+                            out.push(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err("3MF deflate invalid block type 3".into()),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn le_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+struct ZipEntry {
+    name: String,
+    method: u16,
+    comp_size: usize,
+    local_off: usize,
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    raw.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+fn index_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
+    if bytes.len() < 30 {
+        return Err("3MF archive too short".into());
+    }
+    // Prefer Central Directory via EOCD (handles bit-3 data descriptors cleanly)
+    let min_eocd = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos: Option<usize> = None;
+    for pos in (min_eocd..=bytes.len() - 22).rev() {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = le_u16(bytes, pos + 20) as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    if let Some(ep) = eocd_pos {
+        let total_entries = le_u16(bytes, ep + 10) as usize;
+        let cd_size = le_u32(bytes, ep + 12) as usize;
+        let cd_off = le_u32(bytes, ep + 16) as usize;
+        if cd_off != usize::MAX && cd_off.checked_add(cd_size).is_some_and(|e| e <= ep) {
+            let mut entries = Vec::with_capacity(total_entries.min(4096));
+            let mut off = cd_off;
+            let cd_end = cd_off + cd_size;
+            while off + 46 <= cd_end && &bytes[off..off + 4] == b"PK\x01\x02" {
+                let method = le_u16(bytes, off + 10);
+                let comp_size = le_u32(bytes, off + 20) as usize;
+                let fname_len = le_u16(bytes, off + 28) as usize;
+                let extra_len = le_u16(bytes, off + 30) as usize;
+                let cmt_len = le_u16(bytes, off + 32) as usize;
+                let local_off = le_u32(bytes, off + 42) as usize;
+                let name_end = off + 46 + fname_len;
+                let next_off = name_end + extra_len + cmt_len;
+                if next_off > cd_end {
+                    return Err("3MF ZIP central directory entry out of bounds".into());
+                }
+                let name = std::str::from_utf8(&bytes[off + 46..name_end])
+                    .map_err(|_| "3MF ZIP entry name is invalid UTF-8".to_string())?;
+                entries.push(ZipEntry {
+                    name: normalize_zip_path(name),
+                    method,
+                    comp_size,
+                    local_off,
+                });
+                off = next_off;
+            }
+            if !entries.is_empty() {
+                return Ok(entries);
+            }
+        }
+    }
+
+    // Fallback: sequential Local File Header scan
+    let mut entries = Vec::new();
+    let mut off = 0usize;
+    while off + 30 <= bytes.len() && &bytes[off..off + 4] == b"PK\x03\x04" {
+        let method = le_u16(bytes, off + 8);
+        let comp_size = le_u32(bytes, off + 18) as usize;
+        let fname_len = le_u16(bytes, off + 26) as usize;
+        let extra_len = le_u16(bytes, off + 28) as usize;
+        let name_start = off + 30;
+        let name_end = name_start + fname_len;
+        let data_start = name_end + extra_len;
+        let data_end = data_start.checked_add(comp_size).ok_or("3MF ZIP entry overflow")?;
+        if data_end > bytes.len() {
+            return Err("3MF ZIP local entry out of bounds".into());
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| "3MF ZIP entry name is invalid UTF-8".to_string())?;
+        entries.push(ZipEntry {
+            name: normalize_zip_path(name),
+            method,
+            comp_size,
+            local_off: off,
+        });
+        off = data_end;
+    }
+    if entries.is_empty() {
+        return Err("3MF file is not a valid ZIP archive".into());
+    }
+    Ok(entries)
+}
+
+fn read_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
+    let off = entry.local_off;
+    if off + 30 > bytes.len() || &bytes[off..off + 4] != b"PK\x03\x04" {
+        return Err(format!("3MF ZIP local header invalid for '{}'", entry.name));
+    }
+    let fname_len = le_u16(bytes, off + 26) as usize;
+    let extra_len = le_u16(bytes, off + 28) as usize;
+    let data_start = off + 30 + fname_len + extra_len;
+    let data_end = data_start.checked_add(entry.comp_size).ok_or("3MF ZIP entry size overflow")?;
+    if data_end > bytes.len() {
+        return Err(format!("3MF ZIP entry '{}' truncated", entry.name));
+    }
+    let payload = &bytes[data_start..data_end];
+    match entry.method {
+        0 => {
+            if payload.len() > MAX_IMPORT_BYTES {
+                return Err(format!("3MF entry exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
+            }
+            Ok(payload.to_vec())
+        }
+        8 => inflate_raw(payload, MAX_IMPORT_BYTES),
+        other => Err(format!("3MF unsupported ZIP compression method {other} for '{}'", entry.name)),
+    }
+}
+
+enum XmlToken<'a> {
+    Start { name: &'a str, attrs: Vec<(&'a str, &'a str)>, self_closing: bool },
+    End { name: &'a str },
+}
+
+fn strip_xml_ns(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn parse_xml_tokens(xml: &str) -> Result<Vec<XmlToken<'_>>, String> {
+    let mut tokens = Vec::new();
+    let b = xml.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        let Some(lt_rel) = b[i..].iter().position(|&c| c == b'<') else { break };
+        i += lt_rel + 1;
+        if i >= b.len() {
+            return Err("3MF XML unexpected EOF after '<'".into());
+        }
+        if b[i] == b'?' {
+            let Some(end_rel) = xml[i..].find("?>") else {
+                return Err("3MF XML unterminated processing instruction".into());
+            };
+            i += end_rel + 2;
+            continue;
+        }
+        if xml[i..].starts_with("!--") {
+            let Some(end_rel) = xml[i..].find("-->") else {
+                return Err("3MF XML unterminated comment".into());
+            };
+            i += end_rel + 3;
+            continue;
+        }
+        if b[i] == b'!' {
+            let Some(end_rel) = b[i..].iter().position(|&c| c == b'>') else {
+                return Err("3MF XML unterminated declaration".into());
+            };
+            i += end_rel + 1;
+            continue;
+        }
+        // Scan until '>' outside quotes
+        let tag_start = i;
+        let mut quote: Option<u8> = None;
+        let mut tag_end: Option<usize> = None;
+        while i < b.len() {
+            let ch = b[i];
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                }
+            } else if ch == b'"' || ch == b'\'' {
+                quote = Some(ch);
+            } else if ch == b'>' {
+                tag_end = Some(i);
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        let end = tag_end.ok_or("3MF XML unterminated tag")?;
+        let mut inner = xml[tag_start..end].trim();
+        if let Some(rest) = inner.strip_prefix('/') {
+            let name = strip_xml_ns(rest.trim());
+            tokens.push(XmlToken::End { name });
+            continue;
+        }
+        let self_closing = if let Some(stripped) = inner.strip_suffix('/') {
+            inner = stripped.trim_end();
+            true
+        } else {
+            false
+        };
+        let ib = inner.as_bytes();
+        let name_end = ib
+            .iter()
+            .position(|c| c.is_ascii_whitespace())
+            .unwrap_or(ib.len());
+        let name = strip_xml_ns(&inner[..name_end]);
+        let mut attrs = Vec::new();
+        let mut p = name_end;
+        while p < ib.len() {
+            while p < ib.len() && ib[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= ib.len() {
+                break;
+            }
+            let k_start = p;
+            while p < ib.len() && !ib[p].is_ascii_whitespace() && ib[p] != b'=' {
+                p += 1;
+            }
+            let key = strip_xml_ns(&inner[k_start..p]);
+            while p < ib.len() && ib[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p < ib.len() && ib[p] == b'=' {
+                p += 1;
+                while p < ib.len() && ib[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p < ib.len() && (ib[p] == b'"' || ib[p] == b'\'') {
+                    let q = ib[p];
+                    p += 1;
+                    let v_start = p;
+                    while p < ib.len() && ib[p] != q {
+                        p += 1;
+                    }
+                    let val = &inner[v_start..p];
+                    if p < ib.len() {
+                        p += 1;
+                    }
+                    attrs.push((key, val));
+                }
+            }
+        }
+        tokens.push(XmlToken::Start { name, attrs, self_closing });
+    }
+    Ok(tokens)
+}
+
+fn xml_attr<'a>(attrs: &[(&'a str, &'a str)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| *v)
+}
+
+fn parse_3mf_unit_attr(raw: Option<&str>) -> Result<(LengthUnit, f64), String> {
+    match raw.unwrap_or("millimeter").trim().to_ascii_lowercase().as_str() {
+        "millimeter" | "millimetre" | "mm" | "" => Ok((LengthUnit::Mm, 1.0)),
+        "centimeter" | "centimetre" | "cm" => Ok((LengthUnit::Cm, 1.0)),
+        "meter" | "metre" | "m" => Ok((LengthUnit::M, 1.0)),
+        "inch" | "in" => Ok((LengthUnit::In, 1.0)),
+        "micron" | "micrometer" | "micrometre" => Ok((LengthUnit::Mm, 0.001)),
+        "foot" | "feet" | "ft" => Ok((LengthUnit::Mm, 304.8)),
+        other => Err(format!("3MF unsupported unit '{other}'")),
+    }
+}
+
+fn parse_3mf_transform(raw: Option<&str>) -> Result<[[f64; 4]; 4], String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(mat4_identity());
+    };
+    let nums: Vec<f64> = s
+        .split_whitespace()
+        .map(|tok| tok.parse::<f64>().map_err(|_| format!("3MF invalid transform value '{tok}'")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if nums.len() != 12 || nums.iter().any(|v| !v.is_finite()) {
+        return Err("3MF transform must contain 12 finite numbers".into());
+    }
+    // 3MF row-vector affine matrix [m00 m01 m02  m10 m11 m12  m20 m21 m22  m30 m31 m32]
+    Ok([
+        [nums[0], nums[3], nums[6], nums[9]],
+        [nums[1], nums[4], nums[7], nums[10]],
+        [nums[2], nums[5], nums[8], nums[11]],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+}
+
+#[derive(Clone)]
+struct ThreeMfComponent {
+    object_id: String,
+    path: Option<String>,
+    transform: [[f64; 4]; 4],
+}
+
+#[derive(Default)]
+struct ThreeMfObject {
+    verts: Vec<Vec3>,
+    tris: Vec<[usize; 3]>,
+    components: Vec<ThreeMfComponent>,
+}
+
+struct ThreeMfModel {
+    unit: LengthUnit,
+    coord_scale: f64,
+    objects: HashMap<String, ThreeMfObject>,
+    object_order: Vec<String>,
+    build_items: Vec<ThreeMfComponent>,
+}
+
+fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, String> {
+    let tokens = parse_xml_tokens(xml)?;
+    let mut unit = LengthUnit::Mm;
+    let mut coord_scale = 1.0;
+    let mut objects: HashMap<String, ThreeMfObject> = HashMap::new();
+    let mut object_order: Vec<String> = Vec::new();
+    let mut build_items: Vec<ThreeMfComponent> = Vec::new();
+    let mut cur_obj: Option<(String, ThreeMfObject)> = None;
+
+    for tok in tokens {
+        match tok {
+            XmlToken::Start { name, attrs, self_closing } => {
+                if name.eq_ignore_ascii_case("model") {
+                    let (u, sc) = parse_3mf_unit_attr(xml_attr(&attrs, "unit"))?;
+                    unit = u;
+                    coord_scale = sc;
+                } else if name.eq_ignore_ascii_case("object") {
+                    let id = xml_attr(&attrs, "id")
+                        .ok_or("3MF <object> missing id")?
+                        .to_string();
+                    let obj = ThreeMfObject::default();
+                    if self_closing {
+                        if !objects.contains_key(&id) {
+                            object_order.push(id.clone());
+                        }
+                        objects.insert(id, obj);
+                    } else {
+                        cur_obj = Some((id, obj));
+                    }
+                } else if name.eq_ignore_ascii_case("vertex") {
+                    if let Some((_, ref mut obj)) = cur_obj {
+                        let x: f64 = xml_attr(&attrs, "x")
+                            .ok_or("3MF <vertex> missing x")?
+                            .parse()
+                            .map_err(|e| format!("3MF vertex x: {e}"))?;
+                        let y: f64 = xml_attr(&attrs, "y")
+                            .ok_or("3MF <vertex> missing y")?
+                            .parse()
+                            .map_err(|e| format!("3MF vertex y: {e}"))?;
+                        let z: f64 = xml_attr(&attrs, "z")
+                            .ok_or("3MF <vertex> missing z")?
+                            .parse()
+                            .map_err(|e| format!("3MF vertex z: {e}"))?;
+                        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                            return Err("3MF contains non-finite vertex coordinate".into());
+                        }
+                        obj.verts.push(Vec3::new(x, y, z));
+                    }
+                } else if name.eq_ignore_ascii_case("triangle") {
+                    if let Some((_, ref mut obj)) = cur_obj {
+                        if obj.tris.len() >= MAX_IMPORT_FACES {
+                            return Err(format!("3MF exceeds max face budget ({MAX_IMPORT_FACES})"));
+                        }
+                        let v1: usize = xml_attr(&attrs, "v1")
+                            .ok_or("3MF <triangle> missing v1")?
+                            .parse()
+                            .map_err(|e| format!("3MF triangle v1: {e}"))?;
+                        let v2: usize = xml_attr(&attrs, "v2")
+                            .ok_or("3MF <triangle> missing v2")?
+                            .parse()
+                            .map_err(|e| format!("3MF triangle v2: {e}"))?;
+                        let v3: usize = xml_attr(&attrs, "v3")
+                            .ok_or("3MF <triangle> missing v3")?
+                            .parse()
+                            .map_err(|e| format!("3MF triangle v3: {e}"))?;
+                        obj.tris.push([v1, v2, v3]);
+                    }
+                } else if name.eq_ignore_ascii_case("component") {
+                    if let Some((_, ref mut obj)) = cur_obj {
+                        let oid = xml_attr(&attrs, "objectid")
+                            .ok_or("3MF <component> missing objectid")?
+                            .to_string();
+                        let path = xml_attr(&attrs, "path").map(normalize_zip_path);
+                        let transform = parse_3mf_transform(xml_attr(&attrs, "transform"))?;
+                        obj.components.push(ThreeMfComponent {
+                            object_id: oid,
+                            path,
+                            transform,
+                        });
+                    }
+                } else if name.eq_ignore_ascii_case("item") {
+                    let oid = xml_attr(&attrs, "objectid")
+                        .ok_or("3MF <item> missing objectid")?
+                        .to_string();
+                    let path = xml_attr(&attrs, "path").map(normalize_zip_path);
+                    let transform = parse_3mf_transform(xml_attr(&attrs, "transform"))?;
+                    build_items.push(ThreeMfComponent {
+                        object_id: oid,
+                        path,
+                        transform,
+                    });
+                }
+            }
+            XmlToken::End { name } => {
+                if name.eq_ignore_ascii_case("object") {
+                    if let Some((id, obj)) = cur_obj.take() {
+                        if !objects.contains_key(&id) {
+                            object_order.push(id.clone());
+                        }
+                        objects.insert(id, obj);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ThreeMfModel {
+        unit,
+        coord_scale,
+        objects,
+        object_order,
+        build_items,
+    })
+}
+
+fn find_3mf_root_model_path(entries: &[ZipEntry], zip_bytes: &[u8]) -> Result<String, String> {
+    if let Some(rels_entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("_rels/.rels")) {
+        if let Ok(rels_raw) = read_zip_entry(zip_bytes, rels_entry) {
+            if let Ok(rels_xml) = std::str::from_utf8(&rels_raw) {
+                if let Ok(tokens) = parse_xml_tokens(rels_xml) {
+                    for tok in tokens {
+                        if let XmlToken::Start { name, attrs, .. } = tok {
+                            if name.eq_ignore_ascii_case("Relationship") {
+                                let rel_type = xml_attr(&attrs, "Type").unwrap_or("");
+                                if rel_type.ends_with("/3dmodel") {
+                                    if let Some(target) = xml_attr(&attrs, "Target") {
+                                        let norm = normalize_zip_path(target);
+                                        if !norm.is_empty() {
+                                            return Ok(norm);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("3D/3dmodel.model")) {
+        return Ok(entry.name.clone());
+    }
+    entries
+        .iter()
+        .find(|e| e.name.to_ascii_lowercase().ends_with(".model"))
+        .map(|e| e.name.clone())
+        .ok_or_else(|| "3MF archive missing .model entry".to_string())
+}
+
+fn load_3mf_model<'a>(
+    path: &str,
+    entries: &[ZipEntry],
+    zip_bytes: &[u8],
+    models: &'a mut HashMap<String, ThreeMfModel>,
+) -> Result<&'a ThreeMfModel, String> {
+    let key = normalize_zip_path(path).to_ascii_lowercase();
+    if !models.contains_key(&key) {
+        let entry = entries
+            .iter()
+            .find(|e| e.name.to_ascii_lowercase() == key)
+            .ok_or_else(|| format!("3MF archive missing referenced model '{path}'"))?;
+        let raw = read_zip_entry(zip_bytes, entry)?;
+        let xml = std::str::from_utf8(&raw).map_err(|e| format!("3MF model invalid UTF-8: {e}"))?;
+        let model = parse_3mf_model(xml)?;
+        models.insert(key.clone(), model);
+    }
+    Ok(models.get(&key).unwrap())
+}
+
+fn emit_3mf_object(
+    model_key: &str,
+    object_id: &str,
+    world_m: [[f64; 4]; 4],
+    unit_scale: f64,
+    depth: usize,
+    entries: &[ZipEntry],
+    zip_bytes: &[u8],
+    models: &mut HashMap<String, ThreeMfModel>,
+    out: &mut PolyMesh,
+    weld: &mut HashMap<(i64, i64, i64), usize>,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("3MF component recursion exceeds depth limit".into());
+    }
+    let (verts, tris, components) = {
+        let model = models
+            .get(model_key)
+            .ok_or_else(|| format!("3MF model '{model_key}' not loaded"))?;
+        let obj = model
+            .objects
+            .get(object_id)
+            .ok_or_else(|| format!("3MF unknown object id '{object_id}'"))?;
+        (obj.verts.clone(), obj.tris.clone(), obj.components.clone())
+    };
+
+    if !tris.is_empty() {
+        let flip_winding = mat4_det3(&world_m) < 0.0;
+        let mut local_v = Vec::with_capacity(verts.len());
+        for &v in &verts {
+            let p = mat4_transform_pt(&world_m, v) * unit_scale;
+            let vi = *weld.entry(weld_key(p)).or_insert_with(|| out.add_vert(p));
+            local_v.push(vi);
+        }
+        for [i0, i1, i2] in tris {
+            if out.faces.len() >= MAX_IMPORT_FACES {
+                return Err(format!("3MF exceeds max face budget ({MAX_IMPORT_FACES})"));
+            }
+            if i0 >= local_v.len() || i1 >= local_v.len() || i2 >= local_v.len() {
+                return Err("3MF triangle vertex index out of bounds".into());
+            }
+            let a = local_v[i0];
+            let b = local_v[i1];
+            let c = local_v[i2];
+            if a != b && b != c && c != a {
+                let ordered = if flip_winding { [a, c, b] } else { [a, b, c] };
+                out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
+            }
+        }
+    }
+
+    for comp in components {
+        let next_key = if let Some(ref p) = comp.path {
+            let _ = load_3mf_model(p, entries, zip_bytes, models)?;
+            normalize_zip_path(p).to_ascii_lowercase()
+        } else {
+            model_key.to_string()
+        };
+        let next_m = mat4_mul(&world_m, &comp.transform);
+        emit_3mf_object(
+            &next_key,
+            &comp.object_id,
+            next_m,
+            unit_scale,
+            depth + 1,
+            entries,
+            zip_bytes,
+            models,
+            out,
+            weld,
+        )?;
+    }
+    Ok(())
+}
+
+/// Import a `.3mf` archive from bytes, returning the merged `PolyMesh` and its declared `LengthUnit`.
+pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), String> {
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(format!("3MF exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
+    }
+    let entries = index_zip_entries(bytes)?;
+    let root_path = find_3mf_root_model_path(&entries, bytes)?;
+    let root_key = normalize_zip_path(&root_path).to_ascii_lowercase();
+
+    let mut models: HashMap<String, ThreeMfModel> = HashMap::new();
+    let (unit, coord_scale, build_items, object_order) = {
+        let m = load_3mf_model(&root_path, &entries, bytes, &mut models)?;
+        (m.unit, m.coord_scale, m.build_items.clone(), m.object_order.clone())
+    };
+
+    let mut out = PolyMesh::new();
+    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+
+    if build_items.is_empty() {
+        for oid in &object_order {
+            emit_3mf_object(
+                &root_key,
+                oid,
+                mat4_identity(),
+                coord_scale,
+                0,
+                &entries,
+                bytes,
+                &mut models,
+                &mut out,
+                &mut weld,
+            )?;
+        }
+    } else {
+        for item in build_items {
+            let item_key = if let Some(ref p) = item.path {
+                let _ = load_3mf_model(p, &entries, bytes, &mut models)?;
+                normalize_zip_path(p).to_ascii_lowercase()
+            } else {
+                root_key.clone()
+            };
+            emit_3mf_object(
+                &item_key,
+                &item.object_id,
+                item.transform,
+                coord_scale,
+                0,
+                &entries,
+                bytes,
+                &mut models,
+                &mut out,
+                &mut weld,
+            )?;
+        }
+    }
+
+    if out.faces.is_empty() {
+        return Err("3MF contained no valid triangle meshes".into());
+    }
+    ensure_outward_winding_if_closed(&mut out);
+    Ok((out, unit))
+}
+
+/// Import a `.3mf` archive from bytes.
+pub fn read_3mf_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
+    read_3mf_bytes_with_unit(bytes).map(|(mesh, _)| mesh)
+}
+
+/// Import mesh bytes by format extension (`glb`, `3mf`, `obj`, `stl`) with optional `yup` override for `.glb`
+/// and optional detected `LengthUnit` metadata (`.3mf` header or `.glb` meter convention).
+pub fn import_mesh_bytes_with_meta(
+    bytes: &[u8],
+    ext: &str,
+    yup: Option<bool>,
+) -> Result<(PolyMesh, Option<LengthUnit>), String> {
+    match ext.trim_start_matches('.').to_lowercase().as_str() {
+        "glb" => read_glb_bytes_with_opts(bytes, yup).map(|m| (m, Some(LengthUnit::M))),
+        "3mf" => read_3mf_bytes_with_unit(bytes).map(|(m, u)| (m, Some(u))),
+        "obj" => read_obj_bytes(bytes).map(|m| (m, None)),
+        "stl" => read_stl_bytes(bytes).map(|m| (m, None)),
+        other => Err(format!(
+            "unsupported import extension '.{other}' (supported: .glb, .3mf, .obj, .stl)"
+        )),
+    }
+}
+
+/// Import mesh bytes by format extension (`glb`, `3mf`, `obj`, `stl`) with optional `yup` override for `.glb`.
+pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
+    import_mesh_bytes_with_meta(bytes, ext, yup).map(|(mesh, _)| mesh)
+}
+
+/// Import mesh bytes by format extension (`glb`, `3mf`, `obj`, `stl`).
 pub fn import_mesh_bytes(bytes: &[u8], ext: &str) -> Result<PolyMesh, String> {
     import_mesh_bytes_with_opts(bytes, ext, None)
 }
 
-/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`) with optional `yup` override for `.glb`.
-pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
+/// Import mesh file from disk by extension (`.glb`, `.3mf`, `.obj`, `.stl`) with optional `yup` override for `.glb`
+/// and optional detected `LengthUnit` metadata.
+pub fn import_mesh_with_meta(path: &Path, yup: Option<bool>) -> Result<(PolyMesh, Option<LengthUnit>), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
     let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    import_mesh_bytes_with_opts(&bytes, ext, yup)
+    import_mesh_bytes_with_meta(&bytes, ext, yup)
 }
 
-/// Import mesh file from disk by extension (`.glb`, `.obj`, `.stl`).
+/// Import mesh file from disk by extension (`.glb`, `.3mf`, `.obj`, `.stl`) with optional `yup` override for `.glb`.
+pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh, String> {
+    import_mesh_with_meta(path, yup).map(|(mesh, _)| mesh)
+}
+
+/// Import mesh file from disk by extension (`.glb`, `.3mf`, `.obj`, `.stl`).
 pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
     import_mesh_with_opts(path, None)
 }

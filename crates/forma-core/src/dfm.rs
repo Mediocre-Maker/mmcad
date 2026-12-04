@@ -329,6 +329,14 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
     }
 }
 
+/// Count disconnected solid shell components (positive signed volume) in a mesh.
+pub fn count_solid_shells(mesh: &PolyMesh) -> usize {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() || mesh.verts.iter().any(|v| !v.is_finite()) {
+        return 0;
+    }
+    summarize_component_shells(mesh, 1.0, 1.0).solid_shells
+}
+
 /// Inspect a `PolyMesh` against 3D-printing manufacturability rules in pure Rust.
 pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCheckReport {
     #[cfg(not(target_arch = "wasm32"))]

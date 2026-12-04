@@ -87,6 +87,7 @@ fn test_cli_print_check_gates_and_json_output() {
     assert_eq!(pass_out.status.code(), Some(0), "stdout={}", String::from_utf8_lossy(&pass_out.stdout));
     let pj: serde_json::Value = serde_json::from_slice(&pass_out.stdout).unwrap();
     assert_eq!(pj["ok"].as_bool(), Some(true));
+    assert_eq!(pj["exit_code"].as_i64(), Some(0));
     assert_eq!(pj["print_check"]["pass"].as_bool(), Some(true));
 
     // Human-readable output includes DFM [PASS
@@ -94,26 +95,29 @@ fn test_cli_print_check_gates_and_json_output() {
     assert_eq!(text_out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&text_out.stdout).contains("DFM [PASS"));
 
-    // 2. Thin wall (< 0.8 mm) fails with exit 4
+    // 2. Thin wall (< 0.8 mm) fails with exit 2
     let thin_out = run_forma(&["eval", "--print-check", "--json"], "w = box(20, 20, 0.5, z0=0)");
-    assert_eq!(thin_out.status.code(), Some(4));
+    assert_eq!(thin_out.status.code(), Some(2));
     let tj: serde_json::Value = serde_json::from_slice(&thin_out.stdout).unwrap();
     assert_eq!(tj["ok"].as_bool(), Some(false));
+    assert_eq!(tj["exit_code"].as_i64(), Some(2));
     assert_eq!(tj["print_check"]["pass"].as_bool(), Some(false));
     assert_eq!(tj["print_check"]["min_wall_ok"].as_bool(), Some(false));
 
-    // 3. Floating shell fails with exit 4
+    // 3. Floating shell fails with exit 2
     let float_script = "a = box(20, 20, 10, z0=0) | add(box(10, 10, 10, z0=25))";
     let float_out = run_forma(&["eval", "--print-check", "--json"], float_script);
-    assert_eq!(float_out.status.code(), Some(4));
+    assert_eq!(float_out.status.code(), Some(2));
     let fj: serde_json::Value = serde_json::from_slice(&float_out.stdout).unwrap();
+    assert_eq!(fj["exit_code"].as_i64(), Some(2));
     assert_eq!(fj["print_check"]["floating_shells"].as_u64(), Some(1));
 
-    // 4. Overlapping shells under --no-strict still blocked by --print-check (exit 4)
+    // 4. Overlapping shells under --no-strict still blocked by --print-check (exit 2)
     let overlap_script = "b = box(10, 10, 10, z0=0) | array(2, (5, 0, 0), union=false)";
     let ov_out = run_forma(&["eval", "--no-strict", "--print-check", "--json"], overlap_script);
-    assert_eq!(ov_out.status.code(), Some(4));
+    assert_eq!(ov_out.status.code(), Some(2));
     let oj: serde_json::Value = serde_json::from_slice(&ov_out.stdout).unwrap();
+    assert_eq!(oj["exit_code"].as_i64(), Some(2));
     assert_eq!(oj["print_check"]["overlapping_shells"].as_bool(), Some(true));
 
     // 5. Overhang emits warning while keeping exit 0
@@ -129,8 +133,9 @@ fn test_cli_print_check_gates_and_json_output() {
         &["eval", "--print-check", "--bed", "256x256x256", "--json"],
         "big = box(300, 50, 20, z0=0)",
     );
-    assert_eq!(bed_fail.status.code(), Some(4));
+    assert_eq!(bed_fail.status.code(), Some(2));
     let bfj: serde_json::Value = serde_json::from_slice(&bed_fail.stdout).unwrap();
+    assert_eq!(bfj["exit_code"].as_i64(), Some(2));
     assert_eq!(bfj["print_check"]["bed_fit"].as_bool(), Some(false));
 
     let bed_ok = run_forma(
@@ -139,5 +144,6 @@ fn test_cli_print_check_gates_and_json_output() {
     );
     assert_eq!(bed_ok.status.code(), Some(0));
     let boj: serde_json::Value = serde_json::from_slice(&bed_ok.stdout).unwrap();
+    assert_eq!(boj["exit_code"].as_i64(), Some(0));
     assert_eq!(boj["print_check"]["bed_fit"].as_bool(), Some(true));
 }

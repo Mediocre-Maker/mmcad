@@ -1,5 +1,7 @@
 # mmcad
 
+> **Language:** **English** · [한국어 (Korean)](README.ko.md)
+
 **Mediocre Maker's ~2.1 MB native / ~0.8 MB WASM pure-Rust headless 3D polyhedral modeling engine for AI agents, parametric CAD workflows, and 3D-printable asset generation — CLI, WASM, and MCP server.**
 
 <p align="center">
@@ -8,7 +10,7 @@
 
 `Mediocre-Maker/mmcad` is derived from `wrong-nebula/forma` `v0.4.1` (MIT) and replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents and automated CAD pipelines with a single pure-Rust binary—trading a 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
 
-> **Phase 1 Naming & Compatibility Note:** To preserve full stability and drop-in compatibility with existing `v0.4.1` scripts, WASM builds, and MCP integrations, Phase 1 intentionally keeps the internal Rust crate names (`crates/forma-*`), CLI/MCP binary names (`forma`, `forma-mcp`), and declarative DSL name (`Forma-Pipe`) unchanged.
+> **Phase 1 Naming & Compatibility Note:** `mmcad` ships dual CLI entrypoints (`mmcad` alongside backward-compatible `forma`) while keeping internal Rust crate names (`crates/forma-*`), the MCP server binary (`forma-mcp`), and the declarative DSL name (`Forma-Pipe`) unchanged for drop-in `v0.4.1` script, WASM, and MCP compatibility.
 
 ### Core Pillars
 
@@ -69,7 +71,7 @@ Physical-scale guarantees by format:
 The built-in pre-slicer DFM gate runs purely in Rust (zero external geometry crates) and checks: (1) watertight/manifold health (`WT`, `NM=0`, `B=0`, outward winding, finite vertices, positive volume), (2) physical bounding box in mm plus optional build-volume fit, (3) BVH-accelerated inward-normal minimum wall thickness, (4) overhang angle risk against vertical (excluding bed-contact faces), and (5) multi-shell overlap and floating-part gaps above the build plane.
 
 - **CLI flags (`forma eval` & `node bin/forma.mjs eval`):**
-  - `--print-check`: run the 3D-printing DFM gate (exits `4` on DFM failure; `3` on `--strict` manifold failure)
+  - `--print-check`: run the 3D-printing DFM gate (exits `2` on DFM or `--strict` manifold failure; `1` on usage, I/O, or parse/runtime error; `0` on pass)
   - `--min-wall MM`: minimum wall thickness threshold in mm (default `0.8`)
   - `--max-overhang DEG`: overhang angle warning threshold from vertical in degrees, `0 < deg < 90` (default `45`)
   - `--bed WxDxH`: optional printer build volume in mm (e.g., `256x256x256`)
@@ -170,6 +172,28 @@ const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
 - **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
 
+### Agent-First CLI (`mmcad`)
+
+Build both `mmcad` and `forma` binaries cleanly (`cargo build --release --bin mmcad --bin forma --bin forma-mcp`). Every subcommand enforces deterministic exit codes and a strict single-JSON-object `stdout` contract under `--json`:
+
+| Exit Code | Meaning |
+|---:|---|
+| **`0`** | Success / all requested geometry and DFM checks passed |
+| **`1`** | Usage/CLI argument error, file I/O error, or parse/evaluation runtime error |
+| **`2`** | Geometry invariant (`--strict`) or 3D-printing DFM gate (`--print-check` / `check` / `inspect --print-check`) failure |
+
+```bash
+mmcad schema --json                                                          # self-describing commands, flags, units, exit codes
+mmcad eval -e "b = box(20, 20, 10, z0=0)" --out part.3mf --json              # inline eval + export
+mmcad check -e "enc = box(40, 30, 15, z0=0) | shell(2.0)" --bed 256x256x256 --json  # strict + DFM gate
+mmcad inspect part.3mf --print-check --json                                  # inspect .glb/.3mf/.stl/.obj in mm (+ optional DFM)
+mmcad render -e "b = box(20, 20, 10)" --out preview.png --json               # 4-view studio PNG (~4 ms, zero GPU)
+mmcad draw -e "b = box(20, 20, 10)" --out blueprint.svg --json               # dimensioned vector SVG blueprint
+mmcad spec --json && mmcad version --json                                    # language spec & version metadata
+```
+
+Under `--json`, `mmcad` always emits **exactly one valid JSON object to `stdout`**—including on exit codes `1` and `2` (with `"ok": false`, `"exit_code": 1|2`, `"error"`, and structured `"violations"` / `"dfm"` fields). All existing `forma` commands remain supported on the shared binary.
+
 ### MCP Server Setup (`forma-mcp`)
 
 Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:
@@ -184,15 +208,7 @@ Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `e
 }
 ```
 
-Or run the bundled WASM MCP server via Node.js (`node bin/forma-mcp.mjs`), or invoke the CLI directly from any shell-capable agent:
-
-```bash
-forma spec                                                                   # ~355-token language reference
-forma eval --strict --out out.glb script.forma                               # transactional eval + spatial diff
-forma eval --strict --unit mm --print-check --bed 256x256x256 --out part.3mf script.forma
-forma render --out preview.png script.forma                                  # 4-view studio PNG (~4 ms, zero GPU)
-forma draw --out blueprint.svg script.forma                                  # dimensioned vector engineering blueprint
-```
+Or run the bundled WASM MCP server via Node.js (`node bin/forma-mcp.mjs`), or invoke `mmcad` / `forma` directly from any shell-capable agent.
 
 ---
 

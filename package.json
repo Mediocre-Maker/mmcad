@@ -14,6 +14,7 @@
     }
   },
   "bin": {
+    "mmcad": "bin/forma.mjs",
     "forma": "bin/forma.mjs",
     "forma-3d": "bin/forma.mjs",
     "forma-mcp": "bin/forma-mcp.mjs",

@@ -6,6 +6,10 @@ license.workspace = true
 repository.workspace = true
 
 [[bin]]
+name = "mmcad"
+path = "src/mmcad.rs"
+
+[[bin]]
 name = "forma"
 path = "src/main.rs"
 
