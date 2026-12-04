@@ -1,34 +1,49 @@
 # mmcad
 
-Mediocre Maker의 Pure-Rust 헤드리스 3D 다각형 메쉬(polyhedral mesh) 모델링 엔진 저장소(`Mediocre-Maker/mmcad`).
-`wrong-nebula/forma`의 마지막 MIT 커밋인 `v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`)을 베이스로 한 독립 저장소이며, 1단계에서는 기존 호환성·안정성을 위해 내부 Rust 크레이트명(`crates/forma-*`), 바이너리명(`forma`, `forma-mcp`), DSL명(`Forma-Pipe`)을 그대로 유지한다.
+Mediocre Maker's pure-Rust headless 3D polyhedral mesh modeling engine (`Mediocre-Maker/mmcad`), derived independently from `wrong-nebula/forma` `v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`), its final MIT-licensed commit.
 
-## 커널 정체성 (정직한 스펙 유지)
-- **엔진 성격**: 이중 정밀도(double-precision) watertight 다각형 메쉬(polyhedral mesh) 기반 모델링·CSG 불린·검증 엔진이다.
-- **STEP 출력 범위**: `.step` 내보내기는 평면 패싯 기반 ISO 10303-21 솔리드 출력이며, 해석적 원통(analytic cylinder)이나 NURBS B-rep 커널이 아님을 문서와 진단에서 항상 정직하게 유지한다.
+To preserve drop-in compatibility and stability during Phase 1, internal Rust crate names (`crates/forma-*`), CLI/MCP binary names (`forma`, `forma-mcp`), and the declarative DSL name (`Forma-Pipe`) remain unchanged.
 
-## Mediocre Maker 공개 생태계 연동
-- **`mmcad` (`Mediocre-Maker/mmcad`)**: 파라메트릭 3D 지오메트리 생성, watertight/비다양체(`WT=ok NM=0`)/공차(`clearance`)/단면(`section`) 검증 및 `.3mf`/`.stl`/`.step`/`.glb`/`.svg`/`.png` 산출물 생성을 담당한다.
-- **`mmgadget` (`Mediocre-Maker/mmgadget`)**: 물리 기구 설계, 공차·조립 검증 및 3D 프린팅(`.3mf`/`.stl`/`.step`) 워크플로와 연동한다.
-- **`mmsim` (`Mediocre-Maker/mmsim`)**: 물리·시스템 시뮬레이션 및 디지털 트윈 환경에서 `mmcad`로 생성한 `.glb` 3D 에셋을 활용한다.
-- **공개 채널**: 브라우저 데모는 `mediocremaker.org`, 제작·시뮬레이션 검증 과정은 Mediocre Maker YouTube 채널로 공유한다.
+## Core Pillars
 
-## MIT / GPL 클린룸 규칙 (AI 에이전트 필수 준수)
-1. **업스트림 GPL 코드 유입 엄금**: `wrong-nebula/forma` `v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`) 이후 커밋·PR·코드는 **절대** `fetch`, `cherry-pick`, 복사, 번역, 포팅하거나 참고해 구현하지 않는다.
-2. **독립 구현 원칙**: 모든 버그 수정, 성능 개선, 신규 기능은 `v0.4.1` MIT 코드베이스 위에서 독립적으로 직접 설계·구현한다.
-3. **허용 의존성 라이선스**: 새로 추가하는 Rust/Node 의존성은 `MIT`, `Apache-2.0`, `BSD`, `ISC`, `Zlib`, `Unlicense` 등 permissive 라이선스만 허용하며 copyleft 계열 의존성 추가를 금지한다.
-4. **MIT 출처 이력 보존**: `2ea700bd13..53bfeb4e4d` 베이스라인 커밋 이력은 MIT 라이선스 출처 입증을 위해 절대 스쿼시·리라이트하지 않는다.
+1. **True Permissive Open Source** — Strictly MIT clean-room codebase derived from `v0.4.1` (`53bfeb4e4d`), using permissive dependencies only (**14 external crates** in `Cargo.lock`, zero copyleft or source-available taint).
+2. **Extreme Lightweightness** — Pure Rust with a **~2.1 MB** native binary and **~0.8 MB** WASM bundle, millisecond-scale evaluation and DFM checks, and a compact MCP tool schema (**~2.26 KB** JSON across 4 tools: `eval`, `inspect`, `tx`, `export`).
 
-## 공개 저장소 위생 및 기여 정책
-- **기여 정책**: MIT 공개 저장소이며 외부 Pull Request는 받지 않고 GitHub Issues로만 버그 제보·아이디어·피드백을 접수한다(`CONTRIBUTING.md` 참조).
-- **공개 저장소 위생**: 코드·문서·커밋 메시지에 비공개 저장소명, 로컬 절대경로, 머신 호스트명, 개인 실명·개인 이메일, 계정·토큰·인증 운영 규칙을 절대 기재하지 않는다.
-- **커밋 위생**: `Co-Authored-By` 트레일러나 내부 세션 식별자를 커밋 메시지에 넣지 않으며, `target/` 등 빌드 산출물을 추적 파일에 커밋하지 않는다.
+## Kernel Identity & Honest Specification
 
-## 빌드 및 검증 명령
+- **Polyhedral Mesh Kernel:** Double-precision watertight polyhedral mesh modeling, CSG boolean, and spatial verification engine (`WT=ok NM=0 B=0`, `clearance`, `section`, Euler genus `g`).
+- **Honest Faceted `.step` Export:** `.step` / `.stp` export emits **faceted ISO 10303-21 planar-face solids** derived from the polyhedral mesh — never claim analytic cylinders or a NURBS B-rep kernel in documentation or diagnostics.
+- **Unit-Accurate Export & 3D-Printing DFM Gate:** Explicit scene length units (`mm` default, plus `cm`, `m`, `in`) are preserved across `.3mf` (`<model unit=...>`), `.step` (ISO 10303-21 SI/inch unit entities), and `.glb` (metric meter scaling per glTF 2.0), paired with a pure-Rust BVH-accelerated pre-slicer printability gate (`--print-check`) across native CLI, WASM CLI, Node ESM, and MCP.
+- **Manifold & Geometry Hardening:** Enforces `--strict` manifold invariants with transactional rollback, holed `shell`/`bevel` robustness, uniform `inset`, and BVH-accelerated overlap detection.
+
+## Mediocre Maker Public Ecosystem
+
+- **`mmcad` (`Mediocre-Maker/mmcad`):** Parametric 3D geometry kernel, watertight/non-manifold verification, 3D-printing DFM gate, and `.3mf` / `.stl` / `.step` / `.glb` / `.svg` / `.png` output.
+- **[`Mediocre-Maker/mmgadget`](https://github.com/Mediocre-Maker/mmgadget):** Physical gadgets, parametric CAD, tolerance/assembly verification, and 3D-printing workflows consuming `.3mf`, `.stl`, and `.step` artifacts.
+- **[`Mediocre-Maker/mmsim`](https://github.com/Mediocre-Maker/mmsim):** Physics/system simulation and digital-twin workflows consuming `.glb` 3D assets.
+- **Public Channels:** Interactive browser demos on `mediocremaker.org` and build/simulation walkthroughs on the Mediocre Maker YouTube channel.
+
+## MIT / GPL Clean-Room Rules (Mandatory for AI Agents)
+
+1. **Zero Upstream GPL Ingestion:** Never `fetch`, `cherry-pick`, copy, translate, port, or consult code, commits, or PRs from `wrong-nebula/forma` `v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`) or any subsequent upstream revision.
+2. **Independent Implementation:** All bug fixes, performance work, and new features must be designed and implemented independently on top of the `v0.4.1` MIT codebase.
+3. **Permissive Dependencies Only:** Any new Rust or Node dependency must use a permissive license (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `Zlib`, `Unlicense`, etc.). Copyleft dependencies are strictly forbidden.
+4. **Preserve MIT Provenance History:** Never squash or rewrite the `2ea700bd13..53bfeb4e4d` baseline commit history that establishes MIT provenance.
+
+## Documentation, Contribution & Public Hygiene Policy
+
+- **Documentation Language Policy:** **English primary** across all public docs, with supplementary Korean (`README.ko.md`, English-first bilingual `CONTRIBUTING.md`) where helpful.
+- **Contribution Policy:** Public MIT repository welcoming **GitHub Issues** (bug reports, ideas, feedback); **external Pull Requests are not accepted** (see `CONTRIBUTING.md`).
+- **Public Repository Hygiene:** Never include private repository names, local absolute paths, machine hostnames, personal real names/emails, or account/token/authentication operational details in code, documentation, or commit messages.
+- **Commit Hygiene:** Do not add `Co-Authored-By` trailers or internal session identifiers to commit messages, and never commit build artifacts such as `target/`.
+
+## Build & Verification Commands
+
 ```sh
-cargo test
-cargo build --release
+cargo test --release --locked
 npm test
 ```
-- 선택 HTTP 워커 빌드: `cargo build --release -p forma-server`
-- WASM 바이너리 재빌드(`wasm32-unknown-unknown` 필요): `npm run build:wasm`
+
+- Release native binaries (`forma`, `forma-mcp`): `cargo build --release`
+- Optional HTTP worker binary: `cargo build --release -p forma-server`
+- Rebuild WASM bundle (requires `wasm32-unknown-unknown` target): `npm run build:wasm`

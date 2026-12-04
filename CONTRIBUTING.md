@@ -1,4 +1,34 @@
-# 기여 안내 (Contributing)
+# Contributing
+
+Thank you for your interest in `Mediocre-Maker/mmcad`.
+This repository is an open-source project published under the **MIT License**.
+
+## GitHub Issues Welcome
+
+We welcome the following via **GitHub Issues**:
+
+- Bug reports (including a minimal `Forma-Pipe` reproduction script, your environment details, and expected vs. actual behavior is very helpful)
+- Feature suggestions, parametric CAD / export (`.glb`, `.step`, `.3mf`, `.stl`, `.svg`) improvement ideas, and usage feedback
+- Documentation typos or clarification requests
+
+## No External Pull Requests
+
+To keep maintenance scope clear and license consistency strict, **we do not accept external Pull Requests (PRs)**.
+
+- External PRs may be politely closed without merging.
+- If you have improvement ideas or bug-fix proposals, please share them via **GitHub Issues** instead of opening a PR.
+- If you want to modify or extend the codebase for your own use, you are free to fork this repository under the [MIT License](./LICENSE).
+
+## License Clean-Room Policy
+
+This repository is maintained and developed independently strictly from `wrong-nebula/forma` up to its final MIT commit, `v0.4.1` (`53bfeb4e4d`, MIT).
+
+- Commits, PRs, or patches from upstream `v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`) and any subsequent upstream changes must **never** be copied, ported, referenced, or submitted (including in Issue code snippets or patch proposals).
+- All fixes and new features are designed and implemented independently on top of the `v0.4.1` MIT codebase, and external dependencies are strictly limited to permissive licenses (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `Zlib`, `Unlicense`, etc.).
+
+---
+
+# 기여 안내 (한국어)
 
 `Mediocre-Maker/mmcad`에 관심을 가져 주셔서 감사합니다.
 이 저장소는 **MIT 라이선스** 아래 공개된 오픈소스 프로젝트입니다.
@@ -25,13 +55,3 @@
 
 - 업스트림이 `GPL-3.0-or-later`로 전환된 `v0.4.2` (`2d6fa78ad0`) 이후 커밋·PR·패치 코드는 **절대 복사, 포팅, 참고 또는 제출하지 않습니다** (Issue 내 코드 스니펫·패치 제안 포함).
 - 모든 수정과 신규 기능은 `v0.4.1` MIT 코드베이스 위에서 독립적으로 설계·구현하며, 외부 의존성 역시 permissive 라이선스(`MIT`, `Apache-2.0`, `BSD`, `ISC`, `Zlib`, `Unlicense` 등)만 허용합니다.
-
----
-
-## Contributing (English)
-
-Thank you for your interest in `Mediocre-Maker/mmcad`. This repository is open source under the **MIT License**.
-
-- **GitHub Issues are welcome**: Bug reports (with minimal `Forma-Pipe` repro steps and environment details), feature suggestions, and documentation feedback are always welcome via GitHub Issues.
-- **No external Pull Requests**: To keep maintenance scope and license hygiene consistent, **we do not accept external Pull Requests**. Unsolicited PRs will be closed without merging. If you wish to modify or extend this software, please feel free to fork it under the [MIT License](./LICENSE).
-- **License Clean-Room Policy**: `mmcad` is derived strictly from `wrong-nebula/forma` up to `v0.4.1` (`53bfeb4e4d`, MIT). Code from `v0.4.2` (`2d6fa78ad0`, GPL-3.0-or-later) or any subsequent upstream commits/PRs must **never** be copied, ported, referenced, or submitted (including in Issue snippets or patches).
