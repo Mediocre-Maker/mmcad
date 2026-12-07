@@ -54,7 +54,11 @@ EOF
 
 ## 3. Forma-Pipe Language Reference
 
-- **Syntax:** `name = expr | op | op` (multi-line `|` supported; math `+ - * / sqrt sin cos asin acos abs pi`).
+- **Syntax:** `name = expr | op | op` (multi-line `|` supported; `_`-prefixed bindings like `_tmp = ...` stay local to evaluation and are excluded from `scene.parts` and `--scene` exports; if a script contains only `_` bindings and no public part or trailing bare solid expression, `scene.parts` remains empty).
+- **Parametric Macros & Comprehensions:**
+  - `def name(p1, p2=default) = expr` — lexically scoped reusable macros supporting positional/keyword/default arguments, multi-line `|` pipelines, `part | my_macro(...)` piping, and bounded recursion guards.
+  - `[expr for i in range(n | start, stop | start, stop, step)]` — lexically scoped list comprehensions for bolt circles, grids, profiles, and solid arrays (`union([...])`, `| cut([...])`).
+- **Math & Trig (radians for trig):** `+ - * / %`, `pi`, `sqrt`, `abs`, `min(a, b, ...)`, `max(a, b, ...)`, `clamp(x, lo, hi)`, `pow(base, exp)`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `deg`, `rad`.
 - **Common primitive kwargs:** `at=(x,y,z)` or `at=[(x,y,z), ...]` (batch), `z0=Z`, `rot=(rx,ry,rz)`.
 
 ### Primitives
@@ -66,6 +70,7 @@ EOF
 | `sphere(r)` | UV sphere |
 | `torus(R, r)` | Major radius `R`, tube radius `r` |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube |
+| `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` | Watertight involute spur gear (`bore` diameter, pitch-circle `backlash` thinning, centered in Z) |
 | `extrude2d([(x,y), ...], z0, z1)` | Extrude closed 2D polygon |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z (auto-closes at `r=0`) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
@@ -126,6 +131,14 @@ body = cyl(0.5, 1.0, segs=32, z0=0) | shell(0.08, open_top=true)
 handle = arc_tube(center=(0.48, 0, 0.5), rx=0.26, rz=0.28, start=-85, end=85, r=0.065)
 mug = body | add(handle)
   | mat("terracotta", color=(0.72, 0.36, 0.24), metallic=0.0, roughness=0.72)
+```
+
+### Parametric Involute Spur Gear with Bolt-Circle Lightening Holes
+```forma
+def bolt_circle(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]
+_pin = cyl(2.0, 12.0)
+drive_gear = gear(24, module=2.0, h=6.0, pressure_angle=20, bore=8.0, backlash=0.08, z0=0)
+  | cut(_pin, at=bolt_circle(6, 13.0, z=3.0))
 ```
 
 ---

@@ -92,21 +92,14 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf");
 
-/// Concise system prompt spec for Candidate A (Forma-Pipe), ~355 o200k tokens.
-/// Keeps core MCP schema strictly <800 tokens; advanced Tier-1 domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in), watertight 3D):
-`name = expr | op | op` (multi-line `|`, math `+ - * / sqrt sin cos pi`, last assigned part exports).
-Primitives (`at=(x,y,z)` or `[(x,y,z),...]`; `z0=Z` sets bottom):
-- `box(sx,sy,sz, at=, z0=)` | `cyl(r,h, segs=32, axis=z, at=, z0=)` (`segs=6`: verts k*60deg)
-- `cone(r0,r1,h)` | `sphere(r)` | `torus(R,r)` | `revolve([(r,z),...], segs=32)` (auto-closes r=0)
-- `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | `tube([(x,y,z),...], r=0.08)`
-- `extrude2d([(x,y),...], z0, z1, holes=)` | `pipe(ro,ri,h)` | `loft([(z,[(x,y),...]),...])` | `thread(r0,r1,pitch,turns)`
-Ops (`|` or `op(m,...)`; `add`/`cut` take `at=(x,y,z)` or `[...]`):
-- `add(b, at=)` | `cut(b, at=)` | `intersect(b)` | `mirror(x|y|z)` | `array(n,step)` | `radial(n,r=,axis=z)` | `shell(t, open_top=true)` | `subsurf(levels=1, crease=false)`
-- `bevel(edges, w, segs=1)` (vertical|top_rim|bottom_rim|outer_rim|sharp|all) | `extrude(faces, d)` | `inset(faces, amt, depth=0)`
-- `move(x,y,z)` | `rot(rx,ry,rz)` | `scale(sx,sy,sz)` | `align(x|y|z, min|center|max, val)` | `on(base)` | `align_z0(z)`
-- `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` | `clearance(a,b)` | `section(p,z)`
-More: `inspect(topic="deform|curves|uv|remesh|scene|print")`"#;
+/// Concise system prompt spec for Candidate A (Forma-Pipe).
+/// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local, last part exports):
+name = expr | op ; def f(a,b=1) = expr ; [expr for i in range(n|a,b|a,b,s)]
+Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad
+Prims (at=(x,y,z)|[...], z0=Z): box(sx,sy,sz,at=,z0=) | cyl(r,h,segs=32,axis=z,at=,z0=) (segs=6: k*60deg) | cone(r0,r1,h) | sphere(r) | torus(R,r) | pipe(ro,ri,h) | thread(r0,r1,pitch,turns) | gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0) | extrude2d([(x,y),...],z0,z1,holes=) | revolve([(r,z),...],segs=32) | loft([(z,pts2),...]) | arc_tube(center=,rx=,rz=,start=-90,end=90,r=0.08) | tube(pts3,r=0.08)
+Ops (add/cut/union: [...] or at=[...]): add(b,at=) | cut(b,at=) | intersect(b) | mirror(x|y|z) | array(n,step) | radial(n,r=,axis=z) | shell(t,open_top=true) | subsurf(1,crease=false) | bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1) | extrude(faces,d) | inset(faces,amt,depth=0) | move(x,y,z) | rot(rx,ry,rz) | scale(sx,sy,sz) | align(x|y|z,min|center|max,val) | on(base) | align_z0(z) | mat(name,color=(r,g,b),metallic=0.1,roughness=0.5) | color(r,g,b) | clearance(a,b) | section(p,z)
+More: inspect(topic='deform|curves|uv|remesh|scene|print')"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -329,5 +322,352 @@ mod tests {
         )
         .unwrap();
         assert!(obs.ok);
+    }
+
+    #[test]
+    fn test_def_macros_lexical_scope_kwargs_pipelines_and_guards() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+
+        // Positional, keyword, dependent default args, multi-line `|`, nested macros, pipe-into-macro,
+        // and true lexical scoping (caller's `thickness` parameter must NOT shadow module `thickness` in `washer`)
+        let script = r#"
+thickness = 4.0
+def washer(ro, ri=ro * 0.5, h=thickness) =
+  pipe(ro, ri, h, z0=0)
+  | bevel(top_rim, 0.3)
+
+def drill_center(part, bore_r=1.5) = part | cut(cyl(bore_r, 40))
+
+def outer_assembly(thickness, span=24) =
+  washer(8)
+  | add(box(span, 6, thickness, z0=0) | drill_center(bore_r=1.2))
+
+part_a = outer_assembly(2.0)
+part_b = washer(10, ri=3, h=5)
+"#;
+        let obs = eval_script(&mut s, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        // Only part_a and part_b exist in scene.parts (zero macro parameter/local leaks)
+        assert_eq!(s.part_names(), vec!["part_a".to_string(), "part_b".to_string()]);
+        // In outer_assembly(2.0), washer(8) used module `thickness=4.0` (top Z = 4.0), NOT caller's `thickness=2.0`!
+        let pa_inv = &obs.parts["part_a"];
+        assert!((pa_inv.size[2] - 4.0).abs() < 1e-3, "lexical scope failed: {:?}", pa_inv.size);
+
+        // Macro parameters do not leak into caller scope
+        let leak_err = eval_script(&mut s, Dialect::Pipe, "def m(secret_p) = box(secret_p, 2, 2)\nx = m(4)\ny = box(secret_p, 2, 2)").unwrap_err();
+        assert!(leak_err.contains("unknown identifier 'secret_p'"), "err={leak_err}");
+
+        // Deterministic argument validation errors
+        for (bad_code, expected_msg) in [
+            ("def f(a, b=2) = box(a, b, 1)\np = f()", "missing required argument 'a'"),
+            ("def f(a, b=2) = box(a, b, 1)\np = f(3, bogus=4)", "unknown keyword argument 'bogus'"),
+            ("def f(a, bore=2) = box(a, bore, 1)\np = f(3, boer=4)", "did you mean 'bore'"),
+            ("def f(a, b=2) = box(a, b, 1)\np = f(3, a=4)", "duplicate argument for 'a'"),
+            ("def f(a, b=2) = box(a, b, 1)\np = f(a=3, a=4)", "duplicate keyword argument 'a'"),
+            ("def f(a, b=2) = box(a, b, 1)\np = f(a=3, 4)", "positional argument cannot follow keyword argument"),
+            ("def f(a, b=2) = box(a, b, 1)\np = f(1, 2, 3)", "expected at most 2 arguments, got 3"),
+            ("def f(a, a=1) = box(a, 1, 1)", "duplicate parameter 'a'"),
+            ("def box(a) = cyl(a, 1)", "cannot redefine"),
+            ("def rec(x) = rec(x + 1)\np = rec(1)", "maximum macro call depth"),
+            ("def a(x) = b(x)\ndef b(x) = a(x)\np = a(1)", "maximum macro call depth"),
+        ] {
+            let mut sc = Scene::new();
+            sc.strict_manifold = true;
+            let err = eval_script(&mut sc, Dialect::Pipe, bad_code).unwrap_err();
+            assert!(
+                err.contains(expected_msg),
+                "for `{bad_code}`, expected `{expected_msg}`, got `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_list_comprehensions_range_isolation_and_solid_arrays() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+
+        // 1-, 2-, and 3-arg range(), loop-var lexical isolation (outer `i` preserved), bolt circle, and union([...])
+        let script = r#"
+i = 10
+bolt_flange = cyl(20, 4, z0=0)
+  | cut(cyl(4, 12))
+  | cut(cyl(2, 12), at=[(13 * cos(2 * pi * i / 6), 13 * sin(2 * pi * i / 6), 2) for i in range(6)])
+
+bars = union([box(3, 12, 3, at=(k * 2.5, 0, 0)) for k in range(1, 5)])
+stepped = box(30, 10, 4, z0=0)
+  | cut([cyl(1.5, 12, at=(x, 0, 2)) for x in range(-10, 11, 5)])
+check_outer_i = box(i, 4, 2)
+"#;
+        let obs = eval_script(&mut s, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(obs.parts["bolt_flange"].genus, 7); // 1 center bore + 6 bolt circle holes
+        assert_eq!(obs.parts["stepped"].genus, 5); // -10, -5, 0, 5, 10 -> 5 holes
+        assert!((obs.parts["check_outer_i"].size[0] - 10.0).abs() < 1e-6);
+        assert!(!obs.parts.contains_key("k") && !obs.parts.contains_key("x"));
+
+        // Loop variable never leaks into outer scope when previously undefined
+        let mut s2 = Scene::new();
+        let err = eval_script(
+            &mut s2,
+            Dialect::Pipe,
+            "_pts = [(idx, 0, 0) for idx in range(4)]\np = box(idx, 1, 1)",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown identifier 'idx'"), "err={err}");
+
+        // Negative step and empty range
+        let mut s3 = Scene::new();
+        s3.strict_manifold = true;
+        let obs3 = eval_script(
+            &mut s3,
+            Dialect::Pipe,
+            "_rev = [k for k in range(6, 0, -2)]\n_empty = [k for k in range(0)]\np = box(max(_rev), min(_rev), 2)",
+        )
+        .unwrap();
+        assert!(obs3.ok);
+        assert!((obs3.parts["p"].size[0] - 6.0).abs() < 1e-6);
+        assert!((obs3.parts["p"].size[1] - 2.0).abs() < 1e-6);
+
+        // Guards: step == 0, non-integer range, iteration cap
+        for (bad_code, expected) in [
+            ("_x = [i for i in range(0, 10, 0)]", "step must not be zero"),
+            ("_x = [i for i in range(5, 5, 0)]", "step must not be zero"),
+            ("_x = [i for i in range(2.5)]", "integer"),
+            ("_x = [i for i in range(10000)]", "exceeds maximum iteration limit"),
+            ("_x = [(i, j) for i in range(100) for j in range(100)]", "exceeds maximum iteration limit"),
+        ] {
+            let mut sc = Scene::new();
+            let err = eval_script(&mut sc, Dialect::Pipe, bad_code).unwrap_err();
+            assert!(err.contains(expected), "for `{bad_code}`, got `{err}`");
+        }
+    }
+
+    #[test]
+    fn test_local_underscore_bindings_and_edge_cases() {
+        // 1. `_` bindings stay in scope for booleans/queries, excluded from scene.parts & --scene GLB
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let obs = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "_bore = cyl(3, 20)\n_pin = cyl(1.5, 20)\nbracket = box(24, 14, 4, z0=0) | cut(_bore) | cut(_pin, at=[(-8, 0, 0), (8, 0, 0)])\n_after = box(5, 5, 5, at=(50, 0, 0))\nclearance(bracket, _after)",
+        )
+        .unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(s.part_names(), vec!["bracket".to_string()]);
+        assert_eq!(s.last_part_name(), Some("bracket"));
+        assert_eq!(obs.parts.len(), 1);
+        assert_eq!(obs.parts["bracket"].genus, 3);
+        let scene_glb = s.export_scene_glb_bytes(true).unwrap();
+        let jlen = u32::from_le_bytes([scene_glb[12], scene_glb[13], scene_glb[14], scene_glb[15]]) as usize;
+        let gltf: serde_json::Value = serde_json::from_slice(&scene_glb[20..20 + jlen]).unwrap();
+        let nodes = gltf["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["name"].as_str(), Some("bracket"));
+
+        // 2. Trailing bare solid expression after `_` bindings becomes "result"
+        let mut s_bare = Scene::new();
+        s_bare.strict_manifold = true;
+        let obs_bare = eval_script(
+            &mut s_bare,
+            Dialect::Pipe,
+            "_cut = cyl(2, 10)\nbox(12, 12, 4) | cut(_cut)",
+        )
+        .unwrap();
+        assert!(obs_bare.ok);
+        assert_eq!(s_bare.part_names(), vec!["result".to_string()]);
+
+        // 3. Script with ONLY `_` bindings keeps scene.parts empty and fails export cleanly
+        let mut s_only = Scene::new();
+        s_only.strict_manifold = true;
+        let obs_only = eval_script(&mut s_only, Dialect::Pipe, "_tmp = box(10, 10, 10)").unwrap();
+        assert!(obs_only.ok);
+        assert!(s_only.part_names().is_empty());
+        assert!(s_only.merged_mesh(None).is_err());
+        assert!(s_only.export_scene_glb_bytes(true).is_err());
+    }
+
+    #[test]
+    fn test_math_trig_helpers_and_modulo_operator() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let script = r#"
+_sx = 10 + 7 % 4 * 2                  # 10 + 3 * 2 = 16 (% matches * / precedence)
+_sy = round(tan(pi / 4) * 10)         # 10
+_a1 = deg(atan(1.0))                  # 45
+_a2 = deg(atan2(1.0, -1.0))           # 135
+_sz = clamp(_a2 / _a1 + floor(2.9) + ceil(1.1), 1, 8)  # clamp(3 + 2 + 2, 1, 8) = 7
+_m1 = min(9, 4, 12, 3)                # 3
+_m2 = max(2, 5, pow(2, 3), 6)         # 8
+b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
+"#;
+        let obs = eval_script(&mut s, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok);
+        let sz = obs.parts["b"].size;
+        assert!((sz[0] - 16.0).abs() < 1e-6, "sz={sz:?}");
+        assert!((sz[1] - 13.0).abs() < 1e-6, "sz={sz:?}");
+        assert!((sz[2] - 10.0).abs() < 1e-6, "sz={sz:?}");
+
+        for (bad_expr, expected) in [
+            ("b = box(10 % 0, 2, 2)", "modulo by zero"),
+            ("b = box(10 / 0, 2, 2)", "division by zero"),
+            ("b = box(clamp(5, 10, 2), 2, 2)", "lo <= hi"),
+            ("b = box(pow(-1, 0.5), 2, 2)", "non-finite"),
+            ("b = box(min(5), 2, 2)", "at least 2"),
+            ("b = box(max([]), 2, 2)", "must not be empty"),
+        ] {
+            let mut sc = Scene::new();
+            let err = eval_script(&mut sc, Dialect::Pipe, bad_expr).unwrap_err();
+            assert!(err.contains(expected), "for `{bad_expr}`, got `{err}`");
+        }
+    }
+
+    #[test]
+    fn test_spec_pipe_and_gbnf_grammar_validation() {
+        for required in [
+            "def ", "for ", "range(", "_tmp", "%", "tan", "atan", "atan2",
+            "floor", "ceil", "round", "min", "max", "clamp", "pow", "gear(",
+        ] {
+            assert!(
+                SPEC_PIPE.contains(required),
+                "SPEC_PIPE missing '{required}':\n{SPEC_PIPE}"
+            );
+        }
+
+        // Validate formal GBNF grammar structure: balanced delimiters, defined rules, zero dangling refs
+        let mut defined = std::collections::HashSet::new();
+        let mut rhses = Vec::new();
+        for (ln_idx, raw_line) in SPEC_PIPE_GBNF.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((lhs, rhs)) = line.split_once("::=") {
+                let rule = lhs.trim();
+                assert!(!rule.is_empty(), "empty rule on line {}", ln_idx + 1);
+                defined.insert(rule.to_string());
+                rhses.push((ln_idx + 1, rhs.to_string()));
+            } else if let Some(last) = rhses.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line);
+            } else {
+                panic!("GBNF orphan line {}: {line}", ln_idx + 1);
+            }
+        }
+        assert!(defined.contains("root"), "GBNF must define 'root'");
+        assert!(defined.contains("def-stmt"), "GBNF must define 'def-stmt'");
+        assert!(defined.contains("list-comp"), "GBNF must define 'list-comp'");
+
+        for (ln, rhs) in &rhses {
+            // Strip string literals and character classes while verifying balanced delimiters
+            let chars: Vec<char> = rhs.chars().collect();
+            let mut i = 0usize;
+            let mut paren = 0i32;
+            let mut stripped = String::new();
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            if chars[i] == '\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                        assert!(i < chars.len(), "unclosed quote in GBNF near line {ln}");
+                        stripped.push(' ');
+                    }
+                    '[' => {
+                        i += 1;
+                        while i < chars.len() && chars[i] != ']' {
+                            if chars[i] == '\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                        assert!(i < chars.len(), "unclosed '[' in GBNF near line {ln}");
+                        stripped.push(' ');
+                    }
+                    '(' => {
+                        paren += 1;
+                        stripped.push(' ');
+                    }
+                    ')' => {
+                        paren -= 1;
+                        assert!(paren >= 0, "unmatched ')' in GBNF near line {ln}");
+                        stripped.push(' ');
+                    }
+                    '|' | '*' | '+' | '?' => stripped.push(' '),
+                    c => stripped.push(c),
+                }
+                i += 1;
+            }
+            assert_eq!(paren, 0, "unclosed '(' in GBNF near line {ln}");
+            for tok in stripped.split_whitespace() {
+                assert!(
+                    defined.contains(tok),
+                    "GBNF references undefined non-terminal '{tok}' near line {ln}"
+                );
+            }
+        }
+
+        for kw in [
+            "\"def\"", "\"for\"", "\"in\"", "\"range\"", "\"%\"", "\"gear\"",
+            "\"tan\"", "\"atan\"", "\"atan2\"", "\"floor\"", "\"ceil\"",
+            "\"round\"", "\"min\"", "\"max\"", "\"clamp\"", "\"pow\"", "\"backlash\"",
+        ] {
+            assert!(SPEC_PIPE_GBNF.contains(kw), "GBNF missing terminal {kw}");
+        }
+    }
+
+    #[test]
+    fn test_gear_pipe_dsl_meshing_and_invalid_params() {
+        let mut scene = Scene::new();
+        scene.strict_manifold = true;
+        let script = r#"
+g1 = gear(12, module=2.0, h=6, pressure_angle=20, bore=4, backlash=0.12, z0=0)
+g2 = gear(20, module=2.0, h=6, pressure_angle=20, bore=5, backlash=0.12, z0=0)
+  | rot(0, 0, 180 - 180 / 20)
+  | move(2.0 * (12 + 20) / 2, 0, 0)
+_gap = clearance(g1, g2)
+"#;
+        let obs = eval_script(&mut scene, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(obs.parts["g1"].genus, 1);
+        assert_eq!(obs.parts["g2"].genus, 1);
+        let rep = scene.clearance("g1", "g2").unwrap();
+        assert!(!rep.intersecting && rep.min_distance > 0.08, "rep={rep:?}");
+
+        let bad_scripts = [
+            ("g = gear(3)", "teeth"),
+            ("g = gear(0)", "teeth"),
+            ("g = gear(-8)", "teeth"),
+            ("g = gear(12.5)", "teeth"),
+            ("g = gear(600)", "teeth"),
+            ("g = gear(12, module=0)", "module"),
+            ("g = gear(12, module=-1.5)", "module"),
+            ("g = gear(12, h=0)", "h > 0"),
+            ("g = gear(12, h=-2)", "h > 0"),
+            ("g = gear(12, pressure_angle=0)", "pressure_angle"),
+            ("g = gear(12, pressure_angle=45)", "pressure_angle"),
+            ("g = gear(12, pressure_angle=-20)", "pressure_angle"),
+            ("g = gear(12, bore=-1)", "bore"),
+            ("g = gear(12, module=1, bore=9.5)", "bore"),
+            ("g = gear(12, module=1, bore=9.45)", "bore"),
+            ("g = gear(12, backlash=-0.05)", "backlash"),
+            ("g = gear(12, module=1, backlash=2.0)", "backlash"),
+            ("g = gear(8, module=1, pressure_angle=32, backlash=0.8)", "tip"),
+        ];
+        for (code, expected_sub) in bad_scripts {
+            let mut s = Scene::new();
+            s.strict_manifold = true;
+            let err = eval_script(&mut s, Dialect::Pipe, code)
+                .expect_err(&format!("expected error for `{code}`"));
+            assert!(
+                err.to_lowercase().contains(&expected_sub.to_lowercase()),
+                "for `{code}`, expected `{expected_sub}`, got `{err}`"
+            );
+        }
     }
 }

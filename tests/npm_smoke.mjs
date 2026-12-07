@@ -13,9 +13,20 @@ const tmp = mkdtempSync(join(tmpdir(), "forma-npm-test-"));
 try {
   // 1. JS / WASM ESM Library API
   const specPipe = await getSpec();
-  assert.ok(specPipe.includes("Forma-Pipe"), "specPipe contains Forma-Pipe");
+  assert.ok(specPipe.includes("Forma-Pipe") && specPipe.includes("gear(") && specPipe.includes("def "), "specPipe contains Forma-Pipe, def, and gear");
   const gbnf = await getSpec({ gbnf: true });
-  assert.ok(/root\s+::=/.test(gbnf), "gbnf contains root rule");
+  assert.ok(/root\s+::=/.test(gbnf) && gbnf.includes('"gear"') && gbnf.includes("def-stmt"), "gbnf contains root, def-stmt, and gear");
+
+  const gearDslCode = `
+def bolt_pts(n, r) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), 0) for i in range(n)]
+_cut = cyl(1.2, 12.0)
+g = gear(16, module=1.5, h=clamp(7 % 5 + 2, 1, 6), pressure_angle=20, bore=4.0, backlash=0.06, z0=0)
+  | cut(_cut, at=bolt_pts(4, 7.5))
+`;
+  const gearObs = await evalPipe(gearDslCode, { strict: true });
+  assert.equal(gearObs.ok, true);
+  assert.deepEqual(Object.keys(gearObs.parts), ["g"]);
+  assert.equal(gearObs.parts.g.genus, 5);
 
   const flangeCode = `
 flange = box(4, 2, 0.4)

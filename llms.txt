@@ -34,15 +34,20 @@ cargo build --release
 ./target/release/forma-mcp
 ```
 
-## Forma-Pipe Language Reference (Z-up, meters)
+## Forma-Pipe Language Reference (Z-up, mm default)
 
-- Assignment & chaining: `name = expr | op | op` (multi-line `|` supported, math `+ - * / sqrt sin cos asin acos abs pi`, last assigned part exports).
+- Assignment & chaining: `name = expr | op | op` (multi-line `|` supported; `_tmp = ...` bindings stay local and are excluded from `scene.parts` and `--scene` exports; last public part exports).
+- Parametric macros & comprehensions:
+  - `def name(p1, p2=default) = expr` (lexically scoped, positional/keyword/default args, multi-line `|` pipelines, bounded call depth)
+  - `[expr for i in range(n | start, stop | start, stop, step)]` (lexically scoped loop variable, bounded iteration cap)
+- Math & trig (radians): `+ - * / %`, `pi`, `sqrt`, `abs`, `min`, `max`, `clamp`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `deg`, `rad`.
 - Common placement kwargs on primitives: `at=(x,y,z)` or `at=[(x,y,z),...]`, `z0=Z` (rests bottom at Z), `rot=(rx,ry,rz)`.
 - Primitives:
   - `box(sx, sy, sz, at=, z0=)`
   - `cyl(r, h, segs=32, axis=z, at=, z0=)` (`segs=6` places vertices at `k*60deg`)
   - `cone(r0, r1, h, segs=32, axis=z)`
   - `pipe(r_out, r_in, h, segs=32, axis=z)`
+  - `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0, at=, z0=)` (watertight involute spur gear)
   - `sphere(r, segs=32)` | `torus(R, r, segs=32)`
   - `revolve([(r,z), ...], segs=32)` (around Z, auto-closes to `r=0`)
   - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` (XZ elliptical arc)
@@ -53,7 +58,7 @@ cargo build --release
   - `sweep([(x,y), ...], [(x,y,z), ...], closed=false)`
   - `text3d("TEXT", size=0.5, depth=0.1)`
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
-  - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)` (batch-accelerated when `at=[...]`)
+  - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)`, `union([...])` (batch-accelerated when `at=[...]` or given a solid list `[...]`)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
   - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)`

@@ -16,7 +16,7 @@ function buildToolsSchema(specPipe) {
   return [
     {
       name: "eval",
-      description: `Run transactional Forma-Pipe code (auto-rollback on error); returns compact bbox/vol/manifold diff.\n${specPipe}`,
+      description: `Eval Forma-Pipe; returns bbox/vol/WT diff.\n${specPipe}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -28,7 +28,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Scene invariants/tags, DFM print_check, or spec topic.",
+      description: "Scene invariants, DFM print_check, or spec topic.",
       inputSchema: {
         type: "object",
         properties: {
@@ -39,7 +39,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "tx",
-      description: "CoW snapshot: checkpoint|rollback|undo|reset.",
+      description: "Snapshot: checkpoint|rollback|undo|reset.",
       inputSchema: {
         type: "object",
         properties: {
@@ -51,7 +51,7 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "export",
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg or 4-view .png.",
+      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.png.",
       inputSchema: {
         type: "object",
         properties: {

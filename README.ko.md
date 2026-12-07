@@ -20,6 +20,7 @@
 ## 정직한 커널 스펙 · 길이 단위 내보내기 · 3D 프린팅 DFM 게이트
 
 - **이중 정밀도 Watertight 다각형 메쉬 커널:** BVH 국소화 CSG 불린, 다중 홀 배치 처리, 강화된 `--strict` 다양체 검증, `shell`/`bevel`/`inset`, `clearance(a, b)`, `section(part, z)` 단면 분석을 제공합니다.
+- **확장된 파라메트릭 `Forma-Pipe` DSL:** 렉시컬 스코프 `def` 매크로(`def name(p1, p2=default) = expr`), 리스트 컴프리헨션(`[expr for i in range(...)]`), `scene.parts` 및 `--scene` 내보내기에서 제외되는 `_` 로컬 바인딩(`_tmp = ...`), 확장 수학/삼각함수(`%`, `tan`, `atan`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `pow`), 그리고 백래시·보어를 지원하는 watertight 인볼류트 평기어 `gear()` 프리미티브를 지원합니다.
 - **정직한 `.step` 출력 범위:** `.step`/`.stp` 내보내기는 다각형 메쉬 기반의 **평면 패싯(faceted) ISO 10303-21 솔리드**를 생성하며, 해석적 원통(analytic cylinder)이나 NURBS B-rep 커널이 아닙니다.
 - **길이 단위 보장 (`mm` 기본, `cm` / `m` / `in`):** `Forma-Pipe`의 `units(mm)` 또는 CLI `--unit` 옵션으로 물리 스케일을 일관되게 유지합니다.
   - **`.3mf`:** `<model unit="millimeter|centimeter|meter|inch">` 명시 기록

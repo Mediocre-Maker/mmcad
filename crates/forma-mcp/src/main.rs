@@ -17,7 +17,7 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Run transactional Forma-Pipe code; returns bbox/vol/manifold diff.\n{SPEC_PIPE}"),
+            "description": format!("Eval Forma-Pipe; returns bbox/vol/WT diff.\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -29,7 +29,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Scene invariants/tags, DFM print_check, or spec topic.",
+            "description": "Scene invariants, DFM print_check, or spec topic.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -40,7 +40,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "tx",
-            "description": "CoW snapshot: checkpoint|rollback|undo|reset.",
+            "description": "Snapshot: checkpoint|rollback|undo|reset.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -52,7 +52,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg or 4-view .png.",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.png.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

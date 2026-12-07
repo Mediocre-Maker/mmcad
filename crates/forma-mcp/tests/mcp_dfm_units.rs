@@ -112,10 +112,11 @@ fn test_mcp_schema_compactness_units_and_print_check() {
     assert_eq!(tools.len(), 4);
     let schema_json = serde_json::to_string(tools).unwrap();
     assert!(
-        schema_json.len() < 2500,
+        schema_json.len() < 2250,
         "MCP tool schema bloated to {} bytes",
         schema_json.len()
     );
+    assert!(schema_json.contains("gear(") && schema_json.contains("def "));
 
     assert_eq!(lines[2]["result"]["isError"].as_bool(), Some(false));
     let dfm_pass_txt = lines[3]["result"]["content"][0]["text"].as_str().unwrap();

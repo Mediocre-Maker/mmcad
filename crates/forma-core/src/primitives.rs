@@ -929,3 +929,243 @@ fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
     let (s, c) = angle.sin_cos();
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
 }
+
+/// Watertight closed 2-manifold involute spur gear centered at origin (`z in [-h/2, +h/2]`).
+///
+/// Standard metric involute geometry:
+/// - Pitch radius `r_p = module * teeth / 2`, base radius `r_b = r_p * cos(alpha)`
+/// - Addendum `a = module`, dedendum `d = 1.25 * module`, tip `r_a = r_p + a`, root `r_f = max(r_p - d, 0.05 * module)`
+/// - Symmetric circumferential tooth thinning `backlash` along pitch circle (`backlash / r_p` radians)
+/// - Handles both `r_f < r_b` (radial root flank + involute) and `r_f >= r_b` (pure involute from root)
+/// - Optional central bore of diameter `bore` (`0` for solid hub, `g=0`; `bore > 0` for annular hub, `g=1`)
+pub fn make_gear(
+    teeth: usize,
+    module: f64,
+    height: f64,
+    pressure_angle_deg: f64,
+    bore: f64,
+    backlash: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !(4..=512).contains(&teeth) {
+        return Err(format!("gear requires teeth in 4..=512 (got {teeth})"));
+    }
+    if !module.is_finite() || module <= 1e-6 {
+        return Err(format!("gear requires module > 0 (got {module})"));
+    }
+    if !height.is_finite() || height <= 1e-6 {
+        return Err(format!("gear requires h > 0 (got {height})"));
+    }
+    if !pressure_angle_deg.is_finite() || !(5.0..=35.0).contains(&pressure_angle_deg) {
+        return Err(format!(
+            "gear requires pressure_angle in 5..=35 degrees (got {pressure_angle_deg})"
+        ));
+    }
+    if !bore.is_finite() || bore < 0.0 {
+        return Err(format!("gear requires bore >= 0 (got {bore})"));
+    }
+    if !backlash.is_finite() || backlash < 0.0 {
+        return Err(format!("gear requires backlash >= 0 (got {backlash})"));
+    }
+
+    let z_f = teeth as f64;
+    let alpha = pressure_angle_deg.to_radians();
+    let r_p = 0.5 * module * z_f;
+    let r_b = r_p * alpha.cos();
+    let r_a = r_p + module;
+    let r_f = (r_p - 1.25 * module).max(0.05 * module);
+
+    let inv_alpha = alpha.tan() - alpha;
+    let psi_p = PI / (2.0 * z_f) - backlash / (2.0 * r_p);
+    if psi_p <= 1e-4 {
+        return Err(format!(
+            "gear backlash ({backlash}) exceeds tooth thickness ({:.4})",
+            0.5 * PI * module
+        ));
+    }
+    let psi_b = psi_p + inv_alpha;
+    let has_radial_flank = r_b - r_f > 1e-5 * module;
+    let r_start = if has_radial_flank { r_b } else { r_f };
+    let phi_start = (r_b / r_start).clamp(0.0, 1.0).acos();
+    let phi_a = (r_b / r_a).clamp(0.0, 1.0).acos();
+    let psi_start = psi_b - (phi_start.tan() - phi_start);
+    let psi_tip = psi_b - (phi_a.tan() - phi_a);
+    if psi_tip <= 2e-3 {
+        return Err(format!(
+            "gear tooth tip self-intersects or vanishes (reduce backlash={backlash} or pressure_angle={pressure_angle_deg})"
+        ));
+    }
+    let psi_root = if has_radial_flank { psi_b } else { psi_start };
+    let pitch_ang = 2.0 * PI / z_f;
+    let theta_gap = pitch_ang - 2.0 * psi_root;
+    if theta_gap <= 2e-3 {
+        return Err("gear adjacent teeth overlap at root circle".into());
+    }
+
+    let has_bore = bore > 0.0;
+    let r_bore = 0.5 * bore;
+    if has_bore {
+        if bore <= 1e-6 * module {
+            return Err(format!("gear bore ({bore}) is too small; use bore=0 or > {:.2e}", 1e-6 * module));
+        }
+        let min_rim = (0.1 * module).max(1e-4 * r_f);
+        let max_r_bore = r_f * psi_root.cos() - min_rim;
+        if r_bore >= max_r_bore {
+            return Err(format!(
+                "gear bore ({bore}) exceeds safe root diameter ({:.4}, 2*r_f={:.4})",
+                2.0 * max_r_bore.max(0.0),
+                2.0 * r_f
+            ));
+        }
+    }
+
+    // Build symmetric radial levels (r, half_angle) for one tooth from root r_f to tip r_a
+    const INV_SEGS: usize = 7;
+    let mut levels: Vec<(f64, f64)> = Vec::with_capacity(INV_SEGS + 2);
+    if has_radial_flank {
+        levels.push((r_f, psi_b));
+        for s in 0..=INV_SEGS {
+            let phi = phi_start + (phi_a - phi_start) * (s as f64) / (INV_SEGS as f64);
+            levels.push((r_b / phi.cos(), psi_b - (phi.tan() - phi)));
+        }
+    } else {
+        for s in 0..=INV_SEGS {
+            let phi = phi_start + (phi_a - phi_start) * (s as f64) / (INV_SEGS as f64);
+            let r = if s == 0 { r_f } else { r_b / phi.cos() };
+            levels.push((r, psi_b - (phi.tan() - phi)));
+        }
+    }
+    let k_top = levels.len() - 1;
+    let root_segs = ((theta_gap / 0.16).ceil() as usize).clamp(3, 6);
+    let hz = 0.5 * height;
+
+    let mut m = PolyMesh::new();
+    let pts_per_tooth = 2 * levels.len() + 1 + (root_segs - 1);
+    let total_outer = teeth * pts_per_tooth;
+    let mut out_bot: Vec<usize> = Vec::with_capacity(total_outer);
+    let mut out_top: Vec<usize> = Vec::with_capacity(total_outer);
+    // Inner root-circle ring (L_0, U_0, R_1..R_{root_segs-1} per tooth) in strictly increasing angle
+    let mut ring_bot: Vec<usize> = Vec::with_capacity(teeth * (root_segs + 1));
+    let mut ring_top: Vec<usize> = Vec::with_capacity(teeth * (root_segs + 1));
+    let mut ring_angles: Vec<f64> = Vec::with_capacity(teeth * (root_segs + 1));
+    // Per-tooth index lookup for flank quads: (lower_bot, lower_top, tip_bot, tip_top, upper_bot, upper_top)
+    let mut tooth_lv: Vec<(Vec<usize>, Vec<usize>, usize, usize, Vec<usize>, Vec<usize>)> =
+        Vec::with_capacity(teeth);
+
+    let push_pair = |m: &mut PolyMesh, r: f64, ang: f64, ob: &mut Vec<usize>, ot: &mut Vec<usize>| -> (usize, usize) {
+        let (s, c) = ang.sin_cos();
+        let x = r * c;
+        let y = r * s;
+        let bi = m.add_vert(Vec3::new(x, y, -hz));
+        let ti = m.add_vert(Vec3::new(x, y, hz));
+        ob.push(bi);
+        ot.push(ti);
+        (bi, ti)
+    };
+
+    for ti in 0..teeth {
+        let th = pitch_ang * (ti as f64);
+        let mut lb = Vec::with_capacity(levels.len());
+        let mut lt = Vec::with_capacity(levels.len());
+        for (li, &(r, psi)) in levels.iter().enumerate() {
+            let ang = th - psi;
+            let (bi, tpi) = push_pair(&mut m, r, ang, &mut out_bot, &mut out_top);
+            lb.push(bi);
+            lt.push(tpi);
+            if li == 0 {
+                ring_bot.push(bi);
+                ring_top.push(tpi);
+                ring_angles.push(ang);
+            }
+        }
+        let (tip_b, tip_t) = push_pair(&mut m, r_a, th, &mut out_bot, &mut out_top);
+        let mut ub = vec![0usize; levels.len()];
+        let mut ut = vec![0usize; levels.len()];
+        for li in (0..levels.len()).rev() {
+            let (r, psi) = levels[li];
+            let ang = th + psi;
+            let (bi, tpi) = push_pair(&mut m, r, ang, &mut out_bot, &mut out_top);
+            ub[li] = bi;
+            ut[li] = tpi;
+            if li == 0 {
+                ring_bot.push(bi);
+                ring_top.push(tpi);
+                ring_angles.push(ang);
+            }
+        }
+        let a0 = th + psi_root;
+        for rs in 1..root_segs {
+            let ang = a0 + theta_gap * (rs as f64) / (root_segs as f64);
+            let (bi, tpi) = push_pair(&mut m, r_f, ang, &mut out_bot, &mut out_top);
+            ring_bot.push(bi);
+            ring_top.push(tpi);
+            ring_angles.push(ang);
+        }
+        tooth_lv.push((lb, lt, tip_b, tip_t, ub, ut));
+    }
+
+    // 1. Outer perimeter side walls
+    let n_out = out_bot.len();
+    for i in 0..n_out {
+        let ni = (i + 1) % n_out;
+        m.add_face(
+            smallvec![out_bot[i], out_bot[ni], out_top[ni], out_top[i]],
+            op_id,
+            Some("side"),
+        );
+    }
+
+    // 2. Tooth top (+Z) and bottom (-Z) cap strips above root circle r_f
+    for (lb, lt, tip_b, tip_t, ub, ut) in &tooth_lv {
+        for k in 1..=k_top {
+            m.add_face(smallvec![lt[k - 1], lt[k], ut[k], ut[k - 1]], op_id, Some("top"));
+            m.add_face(smallvec![ub[k - 1], ub[k], lb[k], lb[k - 1]], op_id, Some("bottom"));
+        }
+        m.add_face(smallvec![lt[k_top], *tip_t, ut[k_top]], op_id, Some("top"));
+        m.add_face(smallvec![ub[k_top], *tip_b, lb[k_top]], op_id, Some("bottom"));
+    }
+
+    // 3. Hub / bore core inside root circle r_f
+    let n_ring = ring_top.len();
+    if has_bore {
+        let mut bore_bot = Vec::with_capacity(n_ring);
+        let mut bore_top = Vec::with_capacity(n_ring);
+        for &ang in &ring_angles {
+            let (s, c) = ang.sin_cos();
+            bore_bot.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, -hz)));
+            bore_top.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, hz)));
+        }
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            // Inner bore wall (inward normal toward Z axis)
+            m.add_face(
+                smallvec![bore_bot[ni], bore_bot[i], bore_top[i], bore_top[ni]],
+                op_id,
+                Some("bore"),
+            );
+            // Top annulus (+Z)
+            m.add_face(
+                smallvec![bore_top[i], ring_top[i], ring_top[ni], bore_top[ni]],
+                op_id,
+                Some("top"),
+            );
+            // Bottom annulus (-Z)
+            m.add_face(
+                smallvec![bore_bot[ni], ring_bot[ni], ring_bot[i], bore_bot[i]],
+                op_id,
+                Some("bottom"),
+            );
+        }
+    } else {
+        let c_bot = m.add_vert(Vec3::new(0.0, 0.0, -hz));
+        let c_top = m.add_vert(Vec3::new(0.0, 0.0, hz));
+        for i in 0..n_ring {
+            let ni = (i + 1) % n_ring;
+            m.add_face(smallvec![c_top, ring_top[i], ring_top[ni]], op_id, Some("top"));
+            m.add_face(smallvec![c_bot, ring_bot[ni], ring_bot[i]], op_id, Some("bottom"));
+        }
+    }
+
+    m.ensure_outward_winding();
+    Ok(m)
+}

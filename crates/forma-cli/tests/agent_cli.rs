@@ -348,3 +348,87 @@ fn test_mmcad_inspect_across_glb_stl_obj_3mf() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mmcad_parametric_dsl_gear_and_underscore_scene_isolation() {
+    let dir = temp_dir("dsl_issue9");
+    let gear_3mf = dir.join("spur_gear.3mf");
+    let scene_glb = dir.join("assembly_scene.glb");
+
+    let script = "\
+def bolt_ring(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]\n\
+_hole_pin = cyl(1.6, 20.0)\n\
+pinion = gear(12, module=2.0, h=6.0, pressure_angle=20, bore=5.0, backlash=0.08, z0=0)\n\
+wheel = gear(24, module=2.0, h=6.0, pressure_angle=20, bore=8.0, backlash=0.08, z0=0) | cut(_hole_pin, at=bolt_ring(6, 14.0, z=3.0)) | rot(0, 0, 180 - 180 / 24) | move(36.0, 0, 0)\n";
+
+    // Export single latest part (wheel) to 3MF and inspect with --strict --print-check
+    let ev_3mf = run_bin(
+        mmcad_bin(),
+        &[
+            "eval",
+            "-e",
+            script,
+            "--out",
+            gear_3mf.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(ev_3mf.status.code(), Some(0));
+    let ej = parse_single_json_stdout(&ev_3mf);
+    assert_eq!(ej["ok"].as_bool(), Some(true));
+    let parts_obj = ej["parts"].as_object().unwrap();
+    assert_eq!(parts_obj.len(), 2);
+    assert!(parts_obj.contains_key("pinion") && parts_obj.contains_key("wheel"));
+    assert!(!parts_obj.contains_key("_hole_pin"));
+
+    let ins = run_bin(
+        mmcad_bin(),
+        &[
+            "inspect",
+            gear_3mf.to_str().unwrap(),
+            "--strict",
+            "--print-check",
+            "--json",
+        ],
+    );
+    assert_eq!(ins.status.code(), Some(0));
+    let ij = parse_single_json_stdout(&ins);
+    assert_eq!(ij["ok"].as_bool(), Some(true));
+    assert_eq!(ij["watertight"].as_bool(), Some(true));
+    assert_eq!(ij["manifold"].as_bool(), Some(true));
+    assert_eq!(ij["non_manifold_edges"].as_u64(), Some(0));
+    assert_eq!(ij["boundary_edges"].as_u64(), Some(0));
+    assert_eq!(ij["genus"].as_i64(), Some(7)); // 1 bore + 6 bolt holes
+
+    // Multi-node --scene export excludes `_hole_pin` without needing `del(...)`
+    let ev_scene = run_bin(
+        mmcad_bin(),
+        &[
+            "eval",
+            "-e",
+            script,
+            "--scene",
+            "--print-check",
+            "--out",
+            scene_glb.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(ev_scene.status.code(), Some(0));
+    let sj = parse_single_json_stdout(&ev_scene);
+    assert_eq!(sj["ok"].as_bool(), Some(true));
+    assert_eq!(sj["print_check"]["pass"].as_bool(), Some(true));
+
+    let glb_bytes = std::fs::read(&scene_glb).unwrap();
+    let jlen = u32::from_le_bytes([glb_bytes[12], glb_bytes[13], glb_bytes[14], glb_bytes[15]]) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&glb_bytes[20..20 + jlen]).unwrap();
+    let node_names: Vec<&str> = gltf["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(node_names, vec!["pinion", "wheel"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
