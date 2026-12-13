@@ -162,8 +162,39 @@ impl Scene {
     }
 
     pub fn render_preview(&self, path: &Path, part_opt: Option<&str>, size: usize) -> Result<(), SceneError> {
+        self.render_preview_view(path, part_opt, size, crate::render::RenderView::Quad)
+    }
+
+    pub fn render_preview_view(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        size: usize,
+        view: crate::render::RenderView,
+    ) -> Result<(), SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
-        crate::render::render_quad_png(&mesh, path, size).map_err(SceneError::OpFailed)
+        crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Render ALL live public scene parts composited together into PNG bytes.
+    pub fn render_scene_preview_bytes(
+        &self,
+        size: usize,
+        view: crate::render::RenderView,
+    ) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.all_parts_merged()?;
+        crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Render ALL live public scene parts composited together into a PNG file.
+    pub fn render_scene_preview(
+        &self,
+        path: &Path,
+        size: usize,
+        view: crate::render::RenderView,
+    ) -> Result<(), SceneError> {
+        let mesh = self.all_parts_merged()?;
+        crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
     }
 
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
@@ -172,15 +203,31 @@ impl Scene {
         crate::render::write_blueprint_svg(&mesh, title, path).map_err(SceneError::OpFailed)
     }
 
+    /// Export ALL live public scene parts composited together into a 1200x900 SVG blueprint.
+    pub fn export_scene_blueprint_svg(&self, path: &Path) -> Result<(), SceneError> {
+        let mesh = self.all_parts_merged()?;
+        crate::render::write_blueprint_svg(&mesh, "forma_scene", path).map_err(SceneError::OpFailed)
+    }
+
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
-    /// scaled from `unit` into meters.
-    pub fn export_scene_glb_bytes_with_unit(&self, yup: bool, unit: LengthUnit) -> Result<Vec<u8>, SceneError> {
+    /// scaled from `unit` into meters, returning any material disambiguation warnings.
+    pub fn export_scene_glb_with_warnings(
+        &self,
+        yup: bool,
+        unit: LengthUnit,
+    ) -> Result<(Vec<u8>, Vec<String>), SceneError> {
         let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
             .parts
             .iter()
             .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
             .collect();
-        crate::export::write_scene_glb_bytes_with_unit(&nodes, yup, unit).map_err(SceneError::OpFailed)
+        crate::export::write_scene_glb_bytes_with_warnings(&nodes, yup, unit).map_err(SceneError::OpFailed)
+    }
+
+    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
+    /// scaled from `unit` into meters.
+    pub fn export_scene_glb_bytes_with_unit(&self, yup: bool, unit: LengthUnit) -> Result<Vec<u8>, SceneError> {
+        self.export_scene_glb_with_warnings(yup, unit).map(|(bytes, _)| bytes)
     }
 
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing).
@@ -638,6 +685,14 @@ impl Scene {
             }
             lines.push(inv.summary_line(name));
             invs.insert(name.clone(), inv);
+        }
+
+        for mat_warn in crate::export::collect_scene_material_warnings(
+            self.parts.values().map(|entry| entry.mesh.as_ref()),
+        ) {
+            if !warnings.iter().any(|w| w == &mat_warn) {
+                warnings.push(mat_warn);
+            }
         }
 
         let mut diff_parts = Vec::new();

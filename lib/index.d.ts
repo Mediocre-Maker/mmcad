@@ -78,9 +78,13 @@ export interface EvalOptions {
   unit?: LengthUnit;
 }
 
+export type RenderView = "quad" | "iso" | "front" | "right" | "top" | "back" | "left" | "bottom";
+
 export interface ExportOptions extends EvalOptions {
   part?: string;
   size?: number;
+  scene?: boolean;
+  view?: RenderView;
 }
 
 export interface SpecOptions {
@@ -95,7 +99,7 @@ export class FormaSession {
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   exportBytes(
     format: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
-    opts?: { part?: string; size?: number }
+    opts?: { part?: string; size?: number; scene?: boolean; view?: RenderView }
   ): Uint8Array;
   printCheck(opts?: PrintCheckOptions): FormaPrintCheckReport;
   invariants(part?: string): FormaInvariants;

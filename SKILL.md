@@ -25,7 +25,7 @@ Exposed tools (4 tools, 789 `o200k` tokens total):
 - `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a ~100-token spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags).
 - `inspect` — Read current scene invariants and bounding boxes without mutating state.
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
-- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (4-view studio), or `.blend` (via optional Blender bridge).
+- `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (4-view studio or `--view iso`, with `scene: true` compositing all public parts), or `.blend` (via optional Blender bridge).
 
 ### Option B — CLI (single-shot Unix pipes)
 Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
@@ -48,7 +48,7 @@ EOF
 2. **Checkpoint before risky ops (MCP).** Call `tx(action="checkpoint", tag="base")` before complex cuts/bevels so you can roll back in O(1).
 3. **Write declarative `Forma-Pipe`.** Chain operations with `|`. Intermediate named parts still appear in the spatial diff (`parts=N`), while the **last assigned variable** is exported by default (or pass `part` in MCP `export` to pick a specific part).
 4. **Always evaluate with `--strict` / `strict: true`.** Verify the returned spatial diff reports `WT=ok` and `NM=0`, plus exact `bbox` / `size` / `section` / `clearance`.
-5. **Visually inspect & export.** Render a 4-view `.png` (`--render preview.png`) to confirm proportions visually, then export `.glb` (PBR + triplanar UVs), `.step`, `.3mf`, `.stl`, `.obj`, `.blend` (native CLI with Blender installed), or `.svg` blueprint (`--draw blueprint.svg`).
+5. **Visually inspect & export.** Render a 4-view `.png` (`--render preview.png`, or add `--scene` for multi-part assemblies and `--view iso` for single isometric framing) to confirm proportions visually, then export `.glb` (linear PBR `baseColorFactor` converted from sRGB + triplanar UVs), `.step`, `.3mf`, `.stl`, `.obj`, `.blend` (native CLI with Blender installed), or `.svg` blueprint (`--draw blueprint.svg`).
 
 ---
 
@@ -92,7 +92,7 @@ EOF
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials & Spatial Queries:**
-  - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)`
+  - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` (`color` takes sRGB `[0..1]`, automatically converted via IEC 61966-2-1 to linear glTF 2.0 `baseColorFactor`; `--scene` deduplicates identical materials and warns + disambiguates conflicting same-name materials)
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
   - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
 

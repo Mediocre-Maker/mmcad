@@ -7,7 +7,7 @@
 //!   3. `tx`       — Instant copy-on-write snapshot/rollback/undo/reset (`checkpoint`, `rollback`, `undo`, `reset`)
 //!   4. `export`   — Export scene or single part to `.glb`, `.obj`, `.stl` (or `.blend` via bridge)
 
-use forma_core::{parse_bed_mm, LengthUnit, PrintCheckConfig, Scene};
+use forma_core::{parse_bed_mm, LengthUnit, PrintCheckConfig, RenderView, Scene};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -184,28 +184,87 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 None => scene.unit,
             };
             let path = PathBuf::from(p);
-            let is_png = path
+            let ext = path
                 .extension()
                 .and_then(|s| s.to_str())
-                .map_or(false, |s| s.eq_ignore_ascii_case("png"));
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
-            if is_scene {
-                match scene.export_scene_glb_bytes_with_unit(true, unit) {
-                    Ok(bytes) => match std::fs::write(&path, &bytes) {
-                        Ok(()) => (false, format!("OK exported multi-node scene '{p}' unit={unit} ({} bytes, parts={})", bytes.len(), scene.part_names().len())),
-                        Err(e) => (true, format!("ERR: {e}")),
-                    },
-                    Err(e) => (true, format!("ERR: {e}")),
-                }
-            } else if is_png {
+            let view = match args.get("view").and_then(|v| v.as_str()) {
+                Some(v) => match RenderView::parse(v) {
+                    Ok(parsed) => parsed,
+                    Err(e) => return (true, format!("ERR: {e}")),
+                },
+                None => RenderView::Quad,
+            };
+            if ext == "png" {
                 let sz = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
                 let t0 = std::time::Instant::now();
-                match scene.render_preview(&path, part, sz) {
-                    Ok(()) => (
-                        false,
-                        format!("OK rendered {sz}x{sz} quad preview '{p}' [{:.2}ms]", t0.elapsed().as_secs_f64() * 1000.0),
-                    ),
+                let res = if is_scene {
+                    scene.render_scene_preview(&path, sz, view)
+                } else {
+                    scene.render_preview_view(&path, part, sz, view)
+                };
+                match res {
+                    Ok(()) => {
+                        let scope = if is_scene { "scene" } else { view.as_str() };
+                        (
+                            false,
+                            format!(
+                                "OK rendered {sz}x{sz} {scope} preview '{p}' [{:.2}ms]",
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ),
+                        )
+                    }
                     Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else if ext == "svg" {
+                let res = if is_scene {
+                    scene.export_scene_blueprint_svg(&path)
+                } else {
+                    scene.export_blueprint_svg(&path, part)
+                };
+                match res {
+                    Ok(()) => (false, format!("OK drew engineering blueprint '{p}'")),
+                    Err(e) => (true, format!("ERR: {e}")),
+                }
+            } else if is_scene {
+                if ext == "glb" || ext.is_empty() {
+                    match scene.export_scene_glb_with_warnings(true, unit) {
+                        Ok((bytes, warnings)) => match std::fs::write(&path, &bytes) {
+                            Ok(()) => {
+                                let mut msg = format!(
+                                    "OK exported multi-node scene '{p}' unit={unit} ({} bytes, parts={})",
+                                    bytes.len(),
+                                    scene.part_names().len()
+                                );
+                                if !warnings.is_empty() {
+                                    msg.push_str(&format!("\nWARN: {}", warnings.join(" | ")));
+                                }
+                                (false, msg)
+                            }
+                            Err(e) => (true, format!("ERR: {e}")),
+                        },
+                        Err(e) => (true, format!("ERR: {e}")),
+                    }
+                } else {
+                    let merged = match scene.all_parts_merged() {
+                        Ok(m) => m,
+                        Err(e) => return (true, format!("ERR: {e}")),
+                    };
+                    match forma_core::export::export_mesh_with_unit(&merged, &path, unit) {
+                        Ok(()) => {
+                            let inv = forma_core::MeshInvariants::compute(&merged);
+                            (
+                                false,
+                                format!(
+                                    "OK exported scene '{p}' unit={unit} V={} F={} WT={} NM={} vol={:.3}",
+                                    inv.verts, inv.faces, inv.watertight, inv.non_manifold_edges, inv.volume
+                                ),
+                            )
+                        }
+                        Err(e) => (true, format!("ERR: {e}")),
+                    }
                 }
             } else {
                 match scene.export_with_unit(&path, part, unit) {

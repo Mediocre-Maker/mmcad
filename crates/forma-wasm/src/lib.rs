@@ -2,7 +2,7 @@
 //! Build with:
 //!   cargo build --release --target wasm32-unknown-unknown --manifest-path crates/forma-wasm/Cargo.toml
 
-use forma_core::{LengthUnit, MeshInvariants, PrintCheckConfig, Scene};
+use forma_core::{LengthUnit, MeshInvariants, PrintCheckConfig, RenderView, Scene};
 use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use serde_json::json;
 use std::cell::RefCell;
@@ -226,6 +226,22 @@ pub extern "C" fn forma_session_export(
     part_len: usize,
     size: u32,
 ) -> u32 {
+    forma_session_export_opts(id, ext_ptr, ext_len, part_ptr, part_len, size, 0, std::ptr::null(), 0)
+}
+
+/// Export mesh or full scene bytes with explicit `is_scene` and PNG `view` options.
+#[no_mangle]
+pub extern "C" fn forma_session_export_opts(
+    id: u32,
+    ext_ptr: *const u8,
+    ext_len: usize,
+    part_ptr: *const u8,
+    part_len: usize,
+    size: u32,
+    is_scene: u32,
+    view_ptr: *const u8,
+    view_len: usize,
+) -> u32 {
     let ext = match unsafe { read_utf8(ext_ptr, ext_len) } {
         Ok(s) => s.trim_start_matches('.').to_lowercase(),
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
@@ -235,26 +251,53 @@ pub extern "C" fn forma_session_export(
         Ok(_) => None,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    let view = match unsafe { read_utf8(view_ptr, view_len) } {
+        Ok(s) if !s.trim().is_empty() => match RenderView::parse(&s) {
+            Ok(v) => v,
+            Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+        },
+        Ok(_) => RenderView::Quad,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
-            Err(e) => return s.set_err(e.to_string()),
-        };
-        let bytes_res = match ext.as_str() {
-            "png" => {
-                let sz = if size == 0 { 512 } else { size as usize };
-                forma_core::render::render_quad_png_bytes(&mesh, sz)
+        let bytes_res = if is_scene != 0 {
+            match ext.as_str() {
+                "png" => {
+                    let sz = if size == 0 { 512 } else { size as usize };
+                    scene.render_scene_preview_bytes(sz, view).map_err(|e| e.to_string())
+                }
+                "svg" => match scene.all_parts_merged() {
+                    Ok(mesh) => forma_core::render::render_blueprint_svg_string(&mesh, "forma_scene")
+                        .map(|svg| svg.into_bytes()),
+                    Err(e) => Err(e.to_string()),
+                },
+                "glb" | "" => scene.export_scene_glb_bytes(true).map_err(|e| e.to_string()),
+                other => match scene.all_parts_merged() {
+                    Ok(mesh) => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
+                    Err(e) => Err(e.to_string()),
+                },
             }
-            "svg" => {
-                let title = part_opt.as_deref().unwrap_or("FORMA PART");
-                forma_core::render::render_blueprint_svg_string(&mesh, title)
-                    .map(|svg| svg.into_bytes())
+        } else {
+            let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+                Ok(m) => m,
+                Err(e) => return s.set_err(e.to_string()),
+            };
+            match ext.as_str() {
+                "png" => {
+                    let sz = if size == 0 { 512 } else { size as usize };
+                    forma_core::render::render_view_png_bytes(&mesh, sz, view)
+                }
+                "svg" => {
+                    let title = part_opt.as_deref().unwrap_or("FORMA PART");
+                    forma_core::render::render_blueprint_svg_string(&mesh, title)
+                        .map(|svg| svg.into_bytes())
+                }
+                other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
             }
-            other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
         };
         match bytes_res {
             Ok(bytes) => s.set_ok_bytes(bytes),

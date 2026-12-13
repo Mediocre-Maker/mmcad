@@ -118,6 +118,8 @@ section(flange, 0.0)
   // 4. MCP stdio server bin/forma-mcp.mjs
   const mcpGlb = join(tmp, "mcp.glb");
   const mcpPng = join(tmp, "mcp.png");
+  const mcpScenePng = join(tmp, "mcp_scene.png");
+  const mcpSceneGlb = join(tmp, "mcp_scene.glb");
   const mcpStep = join(tmp, "mcp.step");
   const requests = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
@@ -128,6 +130,9 @@ section(flange, 0.0)
     { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: mcpGlb } } },
     { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: mcpStep, unit: "cm" } } },
     { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { path: mcpPng, size: 256 } } },
+    { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "eval", arguments: { code: "a = box(10, 6, 2, z0=0) | color(0.9, 0.2, 0.2)\nb = cyl(0.5, 4, at=(3, 0, 2), z0=2) | color(0.2, 0.4, 0.9)", strict: true } } },
+    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "export", arguments: { path: mcpScenePng, scene: true, size: 256 } } },
+    { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "export", arguments: { path: mcpSceneGlb, scene: true } } },
   ];
   const mcpResponses = await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], {
@@ -146,14 +151,19 @@ section(flange, 0.0)
     child.stdin.end();
   });
 
-  assert.equal(mcpResponses.length, 8);
+  assert.equal(mcpResponses.length, 11);
   assert.equal(mcpResponses[1].result.tools.length, 4);
   assert.equal(mcpResponses[2].result.isError, false);
   assert.ok(mcpResponses[2].result.content[0].text.includes("WT=ok"));
   assert.ok(mcpResponses[3].result.content[0].text.includes("DFM [PASS"));
   assert.ok(readFileSync(mcpStep, "utf-8").includes("SI_UNIT(.CENTI.,.METRE.)"));
   assert.ok(statSync(mcpGlb).size > 200 && statSync(mcpPng).size > 1000);
-  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + DFM + .glb/.step/.png)");
+  assert.equal(mcpResponses[9].result.isError, false);
+  assert.equal(mcpResponses[10].result.isError, false);
+  const scenePngHeader = readFileSync(mcpScenePng).subarray(0, 8);
+  assert.deepEqual([...scenePngHeader], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(readFileSync(mcpSceneGlb).subarray(0, 4).toString("utf8"), "glTF");
+  console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + DFM + .glb/.step/.png + scene)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -20,7 +20,11 @@ pub(crate) fn dsu_union(parent: &mut [u32], a: u32, b: u32) {
     let ra = dsu_find(parent, a);
     let rb = dsu_find(parent, b);
     if ra != rb {
-        parent[rb as usize] = ra;
+        if ra < rb {
+            parent[rb as usize] = ra;
+        } else {
+            parent[ra as usize] = rb;
+        }
     }
 }
 

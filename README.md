@@ -45,7 +45,8 @@
 - **Unit-Accurate CAD/Print Export & 3D-Printing DFM Gate:** Tracks explicit modeling length units (`mm` default, plus `cm`, `m`, `in`) across `.3mf`, `.step`, and `.glb` exports, and runs a pure-Rust, BVH-accelerated pre-slicer printability gate (`--print-check`) across native CLI, WASM CLI, Node ESM, and MCP.
 - **Declarative `Forma-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`), lexically scoped `def name(p1, p2=default) = expr` parametric macros, `[expr for i in range(...)]` list comprehensions, `_`-prefixed local bindings (`_tmp = ...` excluded from `scene.parts` and `--scene` exports), math/trig helpers (`%`, `tan`, `atan`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `pow`), and a watertight involute spur `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` primitive.
 - **Spatial Constraints & Queries:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), exact 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, and Euler genus (`g`) diagnostics.
-- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), plus dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
+- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) and single-view (`--view iso|front|right|top|back|left|bottom`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), multi-part `--scene --render` assembly compositing, and dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
+- **sRGB-to-Linear PBR & Material Deduplication:** `mat(name, color=(r,g,b), ...)` and `color(r,g,b)` author sRGB `[0..1]` colors matching PNG previews while converting to IEC 61966-2-1 linear `baseColorFactor` in glTF `.glb` export; `--scene` exports deduplicate identical materials and deterministically disambiguate conflicting material names with a warning.
 - **Optional Headless Server (`forma-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p forma-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `forma` CLI, `forma-mcp`, or local Node/WASM bundle.
 
 ---
@@ -187,7 +188,7 @@ mmcad schema --json                                                          # s
 mmcad eval -e "b = box(20, 20, 10, z0=0)" --out part.3mf --json              # inline eval + export
 mmcad check -e "enc = box(40, 30, 15, z0=0) | shell(2.0)" --bed 256x256x256 --json  # strict + DFM gate
 mmcad inspect part.3mf --print-check --json                                  # inspect .glb/.3mf/.stl/.obj in mm (+ optional DFM)
-mmcad render -e "b = box(20, 20, 10)" --out preview.png --json               # 4-view studio PNG (~4 ms, zero GPU)
+mmcad render -e "b = box(20, 20, 10)" --out preview.png --json               # 4-view studio PNG (~4 ms, zero GPU; add --scene / --view iso)
 mmcad draw -e "b = box(20, 20, 10)" --out blueprint.svg --json               # dimensioned vector SVG blueprint
 mmcad spec --json && mmcad version --json                                    # language spec & version metadata
 ```

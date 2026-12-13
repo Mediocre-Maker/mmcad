@@ -7,7 +7,7 @@
 
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -175,6 +175,8 @@ impl Framebuffer {
                 b'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
                 b'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
                 b'O' => [0b111, 0b101, 0b101, 0b101, 0b111],
+                b'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+                b'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
                 _ => [0; 5],
             };
             for (row, &bits) in glyph.iter().enumerate() {
@@ -208,10 +210,61 @@ impl OrthoCam {
     }
 }
 
+/// Camera view selection for PNG studio preview rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderView {
+    #[default]
+    Quad,
+    Iso,
+    Front,
+    Right,
+    Top,
+    Back,
+    Left,
+    Bottom,
+}
+
+impl RenderView {
+    /// Parse a PNG render view name (`quad`, `iso`, `front`, `right`, `top`, `back`, `left`, `bottom`).
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quad" | "all" | "4view" => Ok(Self::Quad),
+            "iso" | "isometric" => Ok(Self::Iso),
+            "front" | "f" => Ok(Self::Front),
+            "right" | "r" => Ok(Self::Right),
+            "top" | "t" => Ok(Self::Top),
+            "back" | "b" => Ok(Self::Back),
+            "left" | "l" => Ok(Self::Left),
+            "bottom" | "bot" => Ok(Self::Bottom),
+            other => Err(format!(
+                "unknown render view '{other}' (supported: quad, iso, front, right, top, back, left, bottom)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quad => "quad",
+            Self::Iso => "iso",
+            Self::Front => "front",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Back => "back",
+            Self::Left => "left",
+            Self::Bottom => "bottom",
+        }
+    }
+}
+
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
 /// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
 pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
-    let bytes = render_quad_png_bytes(mesh, size)?;
+    render_view_png(mesh, path, size, RenderView::Quad)
+}
+
+/// Render a studio preview of `mesh` for a specific `RenderView` into a PNG file.
+pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: RenderView) -> Result<(), String> {
+    let bytes = render_view_png_bytes(mesh, size, view)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -220,6 +273,11 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
 
 /// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
+    render_view_png_bytes(mesh, size, RenderView::Quad)
+}
+
+/// Render a single or 2x2 studio preview of `mesh` directly to PNG bytes in memory.
+pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
@@ -248,7 +306,7 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     }
 
     // Collect crisp feature edges (dihedral > 22 deg or boundary)
-    let mut edge_map: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(mesh.faces.len() * 2);
+    let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = f.verts.len();
         for i in 0..n {
@@ -272,17 +330,23 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         }
     }
 
-    // 4 canonical engineering + studio views: Front (-Y -> +Y), Right (+X -> -X), Top (+Z -> -Z), Iso 3/4
-    let views: [(&str, OrthoCam, (i32, i32, i32, i32)); 4] = [
-        ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
-        ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
-        ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
-        (
-            "ISO",
-            OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z),
-            (half as i32, half as i32, size as i32, size as i32),
-        ),
-    ];
+    // Canonical right-handed engineering + studio views matching SVG blueprint projections
+    let full_vp = (0, 0, size as i32, size as i32);
+    let views: Vec<(&str, OrthoCam, (i32, i32, i32, i32))> = match view {
+        RenderView::Quad => vec![
+            ("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), (0, 0, half as i32, half as i32)),
+            ("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), (half as i32, 0, size as i32, half as i32)),
+            ("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), (0, half as i32, half as i32, size as i32)),
+            ("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), (half as i32, half as i32, size as i32, size as i32)),
+        ],
+        RenderView::Iso => vec![("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), full_vp)],
+        RenderView::Front => vec![("F", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), full_vp)],
+        RenderView::Right => vec![("R", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), full_vp)],
+        RenderView::Top => vec![("T", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), full_vp)],
+        RenderView::Back => vec![("B", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), full_vp)],
+        RenderView::Left => vec![("L", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), full_vp)],
+        RenderView::Bottom => vec![("BOT", OrthoCam::from_dir(Vec3::new(0.0, 0.0, 1.0), -Vec3::Y), full_vp)],
+    };
 
     for (label, cam, vp) in &views {
         let vpw = (vp.2 - vp.0) as f64;
@@ -334,12 +398,14 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
         fb.draw_label(vp.0 + 8, vp.1 + 8, label);
     }
 
-    // Draw clean 1px quadrant crosshairs
-    for x in 0..size as i32 {
-        fb.set_px(x, half as i32, 196, 204, 218);
-    }
-    for y in 0..size as i32 {
-        fb.set_px(half as i32, y, 196, 204, 218);
+    if view == RenderView::Quad {
+        // Draw clean 1px quadrant crosshairs
+        for x in 0..size as i32 {
+            fb.set_px(x, half as i32, 196, 204, 218);
+        }
+        for y in 0..size as i32 {
+            fb.set_px(half as i32, y, 196, 204, 218);
+        }
     }
 
     Ok(encode_png_rgb(size as u32, size as u32, &fb.rgb))
@@ -644,7 +710,7 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
 
     // Collect crisp feature edges (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
-    let mut edge_map: HashMap<(usize, usize), Vec<usize>> = HashMap::with_capacity(mesh.faces.len() * 2);
+    let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = f.verts.len();
         for i in 0..n {

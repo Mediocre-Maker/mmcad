@@ -15,53 +15,54 @@ const VERSION = "0.4.1";
 function buildToolsSchema(specPipe) {
   return [
     {
-      name: "eval",
       description: `Eval Forma-Pipe; returns bbox/vol/WT diff.\n${specPipe}`,
       inputSchema: {
-        type: "object",
         properties: {
           code: { type: "string" },
           strict: { type: "boolean" },
         },
         required: ["code"],
+        type: "object",
       },
+      name: "eval",
     },
     {
-      name: "inspect",
       description: "Scene invariants, DFM print_check, or spec topic.",
       inputSchema: {
-        type: "object",
         properties: {
-          topic: { type: "string" },
           print_check: { type: "boolean" },
+          topic: { type: "string" },
         },
+        type: "object",
       },
+      name: "inspect",
     },
     {
-      name: "tx",
       description: "Snapshot: checkpoint|rollback|undo|reset.",
       inputSchema: {
-        type: "object",
         properties: {
-          action: { type: "string", enum: ["checkpoint", "rollback", "undo", "reset"] },
+          action: { enum: ["checkpoint", "rollback", "undo", "reset"], type: "string" },
           tag: { type: "string" },
         },
         required: ["action"],
+        type: "object",
       },
+      name: "tx",
     },
     {
-      name: "export",
       description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.png.",
       inputSchema: {
-        type: "object",
         properties: {
-          path: { type: "string" },
           part: { type: "string" },
-          unit: { type: "string" },
+          path: { type: "string" },
+          scene: { type: "boolean" },
           size: { type: "integer" },
+          unit: { type: "string" },
         },
         required: ["path"],
+        type: "object",
       },
+      name: "export",
     },
   ];
 }
@@ -114,6 +115,8 @@ async function handleToolCall(session, name, args) {
       const part = typeof args.part === "string" ? args.part : "";
       const ext = extname(p).replace(/^\./, "").toLowerCase();
       const size = Number.isInteger(args.size) ? args.size : 512;
+      const scene = Boolean(args.scene);
+      const view = typeof args.view === "string" ? args.view : "quad";
       const t0 = performance.now();
       let prevUnit = null;
       let activeUnit = session.inspect().unit || "mm";
@@ -123,17 +126,26 @@ async function handleToolCall(session, name, args) {
       }
       let bytes;
       try {
-        bytes = session.exportBytes(ext, { part, size });
+        bytes = session.exportBytes(ext, { part, size, scene, view });
       } finally {
         if (prevUnit) session.setUnit(prevUnit);
       }
       await writeFile(p, bytes);
       const ms = performance.now() - t0;
       if (ext === "png") {
-        return [false, `OK rendered ${size}x${size} quad preview '${p}' [${ms.toFixed(2)}ms]`];
+        const scope = scene ? "scene" : view;
+        return [false, `OK rendered ${size}x${size} ${scope} preview '${p}' [${ms.toFixed(2)}ms]`];
       }
       if (ext === "svg") {
         return [false, `OK drew engineering blueprint '${p}' [${ms.toFixed(2)}ms]`];
+      }
+      if (scene) {
+        const obs = session.inspect();
+        const partCount = Object.keys(obs.parts || {}).length;
+        return [
+          false,
+          `OK exported multi-node scene '${p}' unit=${activeUnit} (${bytes.length} bytes, parts=${partCount})`,
+        ];
       }
       const inv = session.invariants(part);
       return [
@@ -188,7 +200,7 @@ async function runServer() {
     } else if (method === "ping") {
       send({ jsonrpc: "2.0", id, result: {} });
     } else if (method === "tools/list") {
-      send({ jsonrpc: "2.0", id, result: { tools } });
+      send({ id, jsonrpc: "2.0", result: { tools } });
     } else if (method === "tools/call") {
       const name = req.params?.name ?? "";
       const args = req.params?.arguments ?? {};

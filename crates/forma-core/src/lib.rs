@@ -31,6 +31,7 @@ pub use dfm::{check_printability, parse_bed_mm, DfmIssue, PrintCheckConfig, Prin
 pub use export::LengthUnit;
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};
+pub use render::RenderView;
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, SectionReport};

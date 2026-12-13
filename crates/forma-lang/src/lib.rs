@@ -131,8 +131,10 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in forma-server)"
         ),
         "scene" => Ok(
-            "Forma-Pipe // Multi-Object glTF Scene Graph:\n\
-             - Pass `scene: true` to MCP `export` or `--scene` to `forma eval --out scene.glb` to export all named parts as separate glTF 2.0 nodes with shared Arc<PolyMesh> instancing."
+            "Forma-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\
+             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes or composites all public parts for `.png` (`--scene --render`) and `.svg` previews.\n\
+             - `--view <quad|iso|front|right|top|back|left|bottom>` selects single-view or 2x2 studio PNG framing (isometric PNG matches SVG `ISOMETRIC 3/4` orientation).\n\
+             - `mat(name, color=(r,g,b), ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters."
         ),
         "print" | "dfm" => Ok(
             "Forma-Pipe // Units & 3D-Printing DFM Gate:\n\
@@ -669,5 +671,54 @@ _gap = clearance(g1, g2)
                 "for `{code}`, expected `{expected_sub}`, got `{err}`"
             );
         }
+    }
+
+    #[test]
+    fn test_wave1_lang_material_srgb_dedup_disambiguation_and_underscore_isolation() {
+        // Palette def macro reuses material name with different colors; `_tmp` stays excluded
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let script = r#"
+def coat(part, r, g, b) = part | mat("coat", color=(r, g, b), roughness=0.4)
+_tmp = box(1, 1, 1) | coat(0.1, 0.9, 0.1)
+part_a = box(2, 2, 2, z0=0) | coat(0.8, 0.2, 0.2)
+part_b = box(2, 2, 2, at=(4, 0, 0), z0=0) | coat(0.2, 0.4, 0.9)
+"#;
+        let obs = eval_script(&mut s, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(s.part_names(), vec!["part_a".to_string(), "part_b".to_string()]);
+        assert!(!obs.warnings.is_empty(), "expected disambiguation warning");
+        assert!(obs.text.contains("WARN:"), "obs={}", obs.text);
+        assert!(
+            obs.warnings[0].contains("coat") && obs.warnings[0].contains("coat_2"),
+            "warnings={:?}",
+            obs.warnings
+        );
+
+        let glb = s.export_scene_glb_bytes(true).unwrap();
+        let jlen = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let node_names: Vec<&str> = gltf["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(node_names, vec!["part_a", "part_b"]);
+        let mat_names: Vec<&str> = gltf["materials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(mat_names, vec!["coat", "coat_2"]);
+        let bcf0 = gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
+        let bcf1 = gltf["materials"][1]["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
+        assert!((bcf0[0].as_f64().unwrap() - forma_core::export::srgb_to_linear_f32(0.8) as f64).abs() < 1e-5);
+        assert!((bcf1[2].as_f64().unwrap() - forma_core::export::srgb_to_linear_f32(0.9) as f64).abs() < 1e-5);
     }
 }

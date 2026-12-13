@@ -13,6 +13,8 @@ fn test_mcp_schema_compactness_units_and_print_check() {
     let p_3mf = dir.join("part.3mf");
     let p_step = dir.join("part.step");
     let p_glb = dir.join("part.glb");
+    let p_scene_png = dir.join("scene.png");
+    let p_scene_glb = dir.join("scene.glb");
 
     let requests = [
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -83,6 +85,36 @@ fn test_mcp_schema_compactness_units_and_print_check() {
                 "arguments": { "print_check": true }
             }
         }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "eval",
+                "arguments": {
+                    "code": "a = box(8, 4, 1, z0=0) | color(0.9, 0.2, 0.2)\nb = cyl(0.4, 2.0, at=(2, 0, 1), z0=1) | color(0.2, 0.4, 0.9)",
+                    "strict": true
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "export",
+                "arguments": { "path": p_scene_png.to_str().unwrap(), "scene": true, "size": 256 }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "export",
+                "arguments": { "path": p_scene_glb.to_str().unwrap(), "scene": true }
+            }
+        }),
     ];
 
     let mut child = Command::new(forma_mcp_bin())
@@ -106,7 +138,7 @@ fn test_mcp_schema_compactness_units_and_print_check() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 12);
 
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 4);
@@ -138,6 +170,14 @@ fn test_mcp_schema_compactness_units_and_print_check() {
     let dfm_fail_txt = lines[8]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(dfm_fail_txt.contains("DFM [FAIL"), "got: {dfm_fail_txt}");
     assert!(dfm_fail_txt.contains("thin_wall"), "got: {dfm_fail_txt}");
+
+    assert_eq!(lines[9]["result"]["isError"].as_bool(), Some(false));
+    assert_eq!(lines[10]["result"]["isError"].as_bool(), Some(false));
+    assert_eq!(lines[11]["result"]["isError"].as_bool(), Some(false));
+    let scene_png_bytes = std::fs::read(&p_scene_png).unwrap();
+    assert!(scene_png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "MCP export(scene=true) .png must emit PNG, got {:?}", &scene_png_bytes[..8.min(scene_png_bytes.len())]);
+    let scene_glb_bytes = std::fs::read(&p_scene_glb).unwrap();
+    assert_eq!(&scene_glb_bytes[0..4], b"glTF");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

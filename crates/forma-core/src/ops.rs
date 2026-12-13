@@ -14,7 +14,7 @@ use crate::mesh::{edge_key, Face, PolyMesh};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
 /// Extrude selected faces along their average normal (or explicit offset vector),
@@ -26,7 +26,7 @@ pub fn extrude_faces(
     dir: Option<Vec3>,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    let selected: HashSet<usize> = sel.select(mesh).into_iter().collect();
+    let selected = sel.select(mesh);
     if selected.is_empty() {
         return Err("extrude: face selector matched 0 faces".into());
     }
@@ -46,8 +46,8 @@ pub fn extrude_faces(
 
     let mut out = mesh.clone();
     // Collect boundary directed edges of the selected region
-    let mut sel_dir_edges: HashSet<(usize, usize)> = HashSet::new();
-    let mut sel_verts: HashSet<usize> = HashSet::new();
+    let mut sel_dir_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut sel_verts: BTreeSet<usize> = BTreeSet::new();
     for &fi in &selected {
         let fv = &mesh.faces[fi].verts;
         let n = fv.len();
@@ -58,34 +58,28 @@ pub fn extrude_faces(
     }
 
     // Duplicate vertices belonging to the selected patch
-    let mut dup_map: HashMap<usize, usize> = HashMap::new();
-    let mut sorted_verts: Vec<usize> = sel_verts.into_iter().collect();
-    sorted_verts.sort_unstable();
-    for v in sorted_verts {
+    let mut dup_map = vec![usize::MAX; mesh.verts.len()];
+    for v in sel_verts {
         let nv = out.add_vert(mesh.verts[v] + offset);
-        dup_map.insert(v, nv);
+        dup_map[v] = nv;
     }
 
     // Move selected faces onto duplicated vertices (preserving tags + adding "cap")
     for &fi in &selected {
         for vi in &mut out.faces[fi].verts {
-            *vi = dup_map[vi];
+            *vi = dup_map[*vi];
         }
         out.faces[fi].add_tag("cap");
         out.faces[fi].op_id = op_id;
     }
 
     // Stitch boundary edges of the selected region with quad walls
-    let mut wall_edges: Vec<(usize, usize)> = sel_dir_edges
-        .iter()
-        .copied()
-        .filter(|&(u, v)| !sel_dir_edges.contains(&(v, u)))
-        .collect();
-    wall_edges.sort_unstable();
-    for (u, v) in wall_edges {
-        let nu = dup_map[&u];
-        let nv = dup_map[&v];
-        out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+    for &(u, v) in &sel_dir_edges {
+        if !sel_dir_edges.contains(&(v, u)) {
+            let nu = dup_map[u];
+            let nv = dup_map[v];
+            out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+        }
     }
 
     out.ensure_outward_winding();
@@ -572,7 +566,7 @@ fn extract_z_prism_rings(mesh: &PolyMesh, bot_fi: usize, top_fi: usize, z_tol: f
     };
     rings.push(ring_to_xy_z(&cur_ring)?);
 
-    let top_set: HashSet<usize> = top_raw.iter().copied().collect();
+    let top_set: BTreeSet<usize> = top_raw.iter().copied().collect();
     for _step in 0..64 {
         if cur_ring.iter().all(|v| top_set.contains(v)) {
             break;
@@ -1309,7 +1303,7 @@ fn bevel_general_polyhedron(
                     Some((d.dot(v_ax).atan2(d.dot(u_ax)), nvi))
                 })
                 .collect();
-            corners.sort_by(|a, b| a.0.total_cmp(&b.0));
+            corners.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let mut poly: SmallVec<[usize; 4]> = SmallVec::new();
             for (_, vi) in corners {
                 if !poly.contains(&vi) {
@@ -1747,7 +1741,7 @@ pub fn decimate_mesh(
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     use std::cmp::Ordering;
-    use std::collections::{BinaryHeap, HashSet};
+    use std::collections::BinaryHeap;
 
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("decimate: empty mesh".into());
@@ -1891,7 +1885,7 @@ pub fn decimate_mesh(
     };
 
     let mut vert_ver = vec![0u32; verts.len()];
-    let mut seen_edges: HashSet<(usize, usize)> = HashSet::with_capacity(tris.len() * 2);
+    let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
     for (t, _, _) in &tris {

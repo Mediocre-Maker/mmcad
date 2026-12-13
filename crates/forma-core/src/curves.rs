@@ -398,7 +398,7 @@ pub(crate) fn extract_face_set_boundary_loops(
             }
         }
     }
-    half_edges.sort_unstable_by_key(|&(u, v, _)| ((u as u64) << 32) | (v as u64));
+    half_edges.sort_unstable();
 
     let mut bnd: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
@@ -479,13 +479,18 @@ pub(crate) fn triangulate_planar_loops_with_holes(
             let (best_j, best_x) = h
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+                .max_by(|a, b| {
+                    a.1 .0
+                        .total_cmp(&b.1 .0)
+                        .then_with(|| a.1 .1.total_cmp(&b.1 .1))
+                        .then_with(|| a.0.cmp(&b.0))
+                })
                 .map(|(j, p)| (j, p.0))
                 .unwrap();
             (hi, best_j, best_x)
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2));
+    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
     let mut stitched_pts: Vec<(f64, f64)> = outer.to_vec();
     let mut stitched_ids: Vec<usize> = outer_ids.to_vec();

@@ -858,3 +858,129 @@ fn test_issues_10_11_twisted_loft_shell_cut_and_scale_invariant_vol() {
         assert!(cinv.is_valid_solid() && cinv.genus == 0, "Issue #11 loft cut SUB={sub}: {cinv:?}");
     }
 }
+
+#[test]
+fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
+    use forma_core::export::{linear_to_srgb_f32, srgb_to_linear_f32, LengthUnit};
+    use forma_core::import::read_glb_bytes;
+    use forma_core::mesh::Material;
+
+    let parse_gltf_json = |glb: &[u8]| -> serde_json::Value {
+        assert_eq!(&glb[0..4], b"glTF");
+        let jlen = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+        serde_json::from_slice(&glb[20..20 + jlen]).unwrap()
+    };
+
+    // 1. IEC 61966-2-1 sRGB -> linear glTF baseColorFactor & linear -> sRGB round-trip
+    let expected_lin = srgb_to_linear_f32(0.5);
+    assert!((expected_lin - 0.21404114).abs() < 1e-6);
+    assert!((linear_to_srgb_f32(expected_lin) - 0.5).abs() < 1e-6);
+
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    let mut mid_box = forma_core::primitives::make_box(1.0, 1.0, 1.0, 1);
+    mid_box.assign_material(
+        Material {
+            name: "mid_gray".into(),
+            color: [0.5, 0.5, 0.5, 1.0],
+            metallic: 0.25,
+            roughness: 0.6,
+        },
+        None,
+    );
+    s.set_part("p", mid_box).unwrap();
+
+    for glb in [
+        forma_core::export::export_mesh_bytes(s.get_part("p").unwrap(), "glb").unwrap(),
+        s.export_scene_glb_bytes(true).unwrap(),
+    ] {
+        let gltf = parse_gltf_json(&glb);
+        let bcf = gltf["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"]
+            .as_array()
+            .unwrap();
+        for ch in 0..3 {
+            assert!(
+                (bcf[ch].as_f64().unwrap() - expected_lin as f64).abs() < 1e-5,
+                "expected linear {expected_lin}, got {:?}",
+                bcf
+            );
+        }
+        assert!((bcf[3].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+        let rt = read_glb_bytes(&glb).unwrap();
+        assert!(!rt.materials.is_empty());
+        for ch in 0..3 {
+            assert!(
+                (rt.materials[0].color[ch] - 0.5).abs() < 1e-5,
+                "round-trip sRGB mismatch: {:?}",
+                rt.materials[0].color
+            );
+        }
+    }
+
+    // 2. Identical material across two parts deduplicates into a single glTF materials[] entry
+    let mut s_dedup = Scene::new();
+    let shared_mat = Material {
+        name: "anodized".into(),
+        color: [0.2, 0.5, 0.8, 1.0],
+        metallic: 0.8,
+        roughness: 0.3,
+    };
+    let mut b1 = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    b1.assign_material(shared_mat.clone(), None);
+    let mut b2 = forma_core::primitives::make_box(1.0, 1.0, 1.0, 2);
+    b2.translate(Vec3::new(4.0, 0.0, 0.0));
+    b2.assign_material(shared_mat, None);
+    s_dedup.set_part("a", b1).unwrap();
+    s_dedup.set_part("b", b2).unwrap();
+
+    let (dedup_glb, dedup_warns) = s_dedup.export_scene_glb_with_warnings(true, LengthUnit::Mm).unwrap();
+    assert!(dedup_warns.is_empty(), "unexpected warnings: {dedup_warns:?}");
+    let dedup_gltf = parse_gltf_json(&dedup_glb);
+    assert_eq!(dedup_gltf["nodes"].as_array().unwrap().len(), 2);
+    let mats = dedup_gltf["materials"].as_array().unwrap();
+    assert_eq!(mats.len(), 1);
+    assert_eq!(mats[0]["name"].as_str(), Some("anodized"));
+
+    // 3. Conflicting same-name materials emit a warning and disambiguate deterministically
+    let mut s_clash = Scene::new();
+    let mut c1 = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
+    c1.assign_material(
+        Material {
+            name: "coat".into(),
+            color: [0.8, 0.2, 0.2, 1.0],
+            metallic: 0.0,
+            roughness: 0.4,
+        },
+        None,
+    );
+    let mut c2 = forma_core::primitives::make_box(2.0, 2.0, 2.0, 2);
+    c2.translate(Vec3::new(4.0, 0.0, 0.0));
+    c2.assign_material(
+        Material {
+            name: "coat".into(),
+            color: [0.2, 0.4, 0.9, 1.0],
+            metallic: 0.0,
+            roughness: 0.4,
+        },
+        None,
+    );
+    s_clash.set_part("part_a", c1).unwrap();
+    s_clash.set_part("part_b", c2).unwrap();
+
+    let (clash_glb, clash_warns) = s_clash.export_scene_glb_with_warnings(true, LengthUnit::Mm).unwrap();
+    assert_eq!(clash_warns.len(), 1);
+    assert!(clash_warns[0].contains("coat") && clash_warns[0].contains("coat_2"));
+    let obs = s_clash.observe(1.0, None);
+    assert!(obs.ok);
+    assert!(obs.text.contains("WARN:") && obs.warnings.iter().any(|w| w.contains("coat_2")));
+
+    let clash_gltf = parse_gltf_json(&clash_glb);
+    let clash_names: Vec<&str> = clash_gltf["materials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(clash_names, vec!["coat", "coat_2"]);
+}

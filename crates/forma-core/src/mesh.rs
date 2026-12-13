@@ -4,7 +4,7 @@
 use crate::math::{Aabb, Vec3};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub type LineageId = u64;
 
@@ -77,13 +77,13 @@ pub fn edge_key(a: usize, b: usize) -> (usize, usize) {
     if a < b { (a, b) } else { (b, a) }
 }
 
-/// Adjacency index computed on demand for O(1) topological queries.
+/// Adjacency index computed on demand for deterministic topological queries.
 #[derive(Debug, Clone)]
 pub struct EdgeAdjacency {
     /// Undirected edge -> list of incident face indices.
-    pub edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>>,
+    pub edge_faces: BTreeMap<(usize, usize), SmallVec<[usize; 2]>>,
     /// Directed half-edge (u, v) -> count of faces using it in that direction.
-    pub directed_counts: HashMap<(usize, usize), usize>,
+    pub directed_counts: BTreeMap<(usize, usize), usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,14 +189,14 @@ impl PolyMesh {
         if n == 3 {
             return vec![[0, 1, 2]];
         }
-        let mut idx_map: HashMap<usize, usize> = HashMap::with_capacity(n);
-        for (ci, &vi) in f.verts.iter().enumerate() {
-            idx_map.entry(vi).or_insert(ci);
-        }
         self.triangulate_face(fi)
             .into_iter()
             .filter_map(|[a, b, c]| {
-                Some([*idx_map.get(&a)?, *idx_map.get(&b)?, *idx_map.get(&c)?])
+                Some([
+                    f.verts.iter().position(|&vi| vi == a)?,
+                    f.verts.iter().position(|&vi| vi == b)?,
+                    f.verts.iter().position(|&vi| vi == c)?,
+                ])
             })
             .collect()
     }
@@ -325,8 +325,8 @@ impl PolyMesh {
     }
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
-        let mut edge_faces: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
-        let mut directed_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut edge_faces: BTreeMap<(usize, usize), SmallVec<[usize; 2]>> = BTreeMap::new();
+        let mut directed_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
@@ -619,7 +619,11 @@ impl PolyMesh {
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
         let mat_remap: Vec<u16> = if other.materials.is_empty() {
-            Vec::new()
+            if self.materials.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.add_material(Material::default())]
+            }
         } else {
             if self.materials.is_empty() && !self.faces.is_empty() {
                 self.materials.push(Material::default());

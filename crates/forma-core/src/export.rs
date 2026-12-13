@@ -2,12 +2,136 @@
 //! 3D Manufacturing Format (.3mf), Wavefront (.obj), Binary (.stl), and optional Blender bridge.
 
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{Material, PolyMesh};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+/// Convert one sRGB channel in `[0, 1]` to linear light using IEC 61966-2-1.
+#[inline]
+pub fn srgb_to_linear_f32(c: f32) -> f32 {
+    let x = (c as f64).clamp(0.0, 1.0);
+    let lin = if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    };
+    lin.clamp(0.0, 1.0) as f32
+}
+
+/// Convert one linear light channel in `[0, 1]` to sRGB using IEC 61966-2-1.
+#[inline]
+pub fn linear_to_srgb_f32(l: f32) -> f32 {
+    let x = (l as f64).clamp(0.0, 1.0);
+    let srgb = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    srgb.clamp(0.0, 1.0) as f32
+}
+
+/// Convert an sRGB `[r, g, b, a]` color to glTF 2.0 linear `baseColorFactor` (alpha preserved linearly).
+#[inline]
+pub fn srgb_rgba_to_linear(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_to_linear_f32(rgba[0]),
+        srgb_to_linear_f32(rgba[1]),
+        srgb_to_linear_f32(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+/// Convert a glTF 2.0 linear `baseColorFactor` `[r, g, b, a]` back to sRGB (alpha preserved linearly).
+#[inline]
+pub fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
+    [
+        linear_to_srgb_f32(rgba[0]),
+        linear_to_srgb_f32(rgba[1]),
+        linear_to_srgb_f32(rgba[2]),
+        rgba[3].clamp(0.0, 1.0),
+    ]
+}
+
+#[derive(Default)]
+struct GltfMaterialRegistry {
+    entries: Vec<(String, [f32; 4], f32, f32)>,
+    dedup: BTreeMap<(String, [u32; 6]), usize>,
+    used_names: BTreeSet<String>,
+    warnings: Vec<String>,
+}
+
+impl GltfMaterialRegistry {
+    fn register(&mut self, mat: &Material) -> usize {
+        let lin = srgb_rgba_to_linear(mat.color);
+        let metallic = mat.metallic.clamp(0.0, 1.0);
+        let roughness = mat.roughness.clamp(0.0, 1.0);
+        let fbits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+        let key = (
+            mat.name.clone(),
+            [
+                fbits(lin[0]),
+                fbits(lin[1]),
+                fbits(lin[2]),
+                fbits(lin[3]),
+                fbits(metallic),
+                fbits(roughness),
+            ],
+        );
+        if let Some(&slot) = self.dedup.get(&key) {
+            return slot;
+        }
+        let emit_name = if !self.used_names.contains(&mat.name) {
+            mat.name.clone()
+        } else {
+            let mut k = 2usize;
+            let disambiguated = loop {
+                let cand = format!("{}_{k}", mat.name);
+                if !self.used_names.contains(&cand) {
+                    break cand;
+                }
+                k += 1;
+            };
+            self.warnings.push(format!(
+                "material '{}' reused with different parameters; disambiguated as '{}'",
+                mat.name, disambiguated
+            ));
+            disambiguated
+        };
+        let slot = self.entries.len();
+        self.used_names.insert(emit_name.clone());
+        self.entries.push((emit_name, lin, metallic, roughness));
+        self.dedup.insert(key, slot);
+        slot
+    }
+}
+
+/// Inspect active referenced materials across an ordered sequence of scene meshes and return any
+/// deterministic material-name collision warnings (matching glTF scene export disambiguation).
+pub(crate) fn collect_scene_material_warnings<'a>(meshes: impl IntoIterator<Item = &'a PolyMesh>) -> Vec<String> {
+    let mut reg = GltfMaterialRegistry::default();
+    for mesh in meshes {
+        if mesh.materials.is_empty() || mesh.faces.is_empty() {
+            continue;
+        }
+        let n_mats = mesh.materials.len();
+        let mut used = vec![false; n_mats];
+        for f in &mesh.faces {
+            if !f.verts.is_empty() {
+                used[(f.mat_id as usize).min(n_mats - 1)] = true;
+            }
+        }
+        for (gid, mat) in mesh.materials.iter().enumerate() {
+            if used[gid] {
+                reg.register(mat);
+            }
+        }
+    }
+    reg.warnings
+}
 
 /// Modeling length unit tracked by scenes and emitted explicitly by CAD/print exporters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -130,11 +254,7 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
     let mut bmax = [f32::NEG_INFINITY; 3];
 
     let use_weld = mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut vert_cache: std::collections::HashMap<([i64; 3], [i32; 3], [i32; 2]), u32> = if use_weld {
-        std::collections::HashMap::with_capacity(mesh.verts.len() * 2)
-    } else {
-        std::collections::HashMap::new()
-    };
+    let mut vert_cache: BTreeMap<([i64; 3], [i32; 3], [i32; 2]), u32> = BTreeMap::new();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
@@ -237,6 +357,7 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
         uvs.len(),
     );
 
+    let mut mat_reg = GltfMaterialRegistry::default();
     for (k, &(gid, off, blen, cnt)) in idx_views.iter().enumerate() {
         let bv_idx = 3 + k;
         let acc_idx = 3 + k;
@@ -252,9 +373,10 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
             prims_json.push(',');
         }
         if has_mats {
+            let mslot = mat_reg.register(&mesh.materials[gid]);
             prims_json.push_str(&format!(
                 r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{},"material":{},"mode":4}}"#,
-                acc_idx, gid
+                acc_idx, mslot
             ));
         } else {
             prims_json.push_str(&format!(
@@ -264,18 +386,18 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
         }
     }
 
-    let mats_json = if has_mats {
+    let mats_json = if !mat_reg.entries.is_empty() {
         let mut s = String::from(r#","materials":["#);
-        for (i, mat) in mesh.materials.iter().enumerate() {
+        for (i, (name, col, metallic, roughness)) in mat_reg.entries.iter().enumerate() {
             if i > 0 {
                 s.push(',');
             }
-            let escaped = mat.name.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped_name = serde_json::to_string(name).map_err(|e| e.to_string())?;
             s.push_str(&format!(
-                r#"{{"name":"{}","pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
-                escaped,
-                mat.color[0], mat.color[1], mat.color[2], mat.color[3],
-                mat.metallic, mat.roughness
+                r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
+                escaped_name,
+                col[0], col[1], col[2], col[3],
+                metallic, roughness
             ));
         }
         s.push(']');
@@ -323,13 +445,13 @@ pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
-/// scaling vertex positions and node translations from `unit` into meters per glTF 2.0 convention.
-pub fn write_scene_glb_bytes_with_unit(
+/// scaling vertex positions and node translations from `unit` into meters per glTF 2.0 convention,
+/// and returning any material disambiguation warnings alongside the `.glb` bytes.
+pub fn write_scene_glb_bytes_with_warnings(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
     unit: LengthUnit,
-) -> Result<Vec<u8>, String> {
-    use std::collections::HashMap;
+) -> Result<(Vec<u8>, Vec<String>), String> {
     if nodes.is_empty() {
         return Err("cannot export empty scene to GLB".into());
     }
@@ -345,10 +467,9 @@ pub fn write_scene_glb_bytes_with_unit(
     let mut bin: Vec<u8> = Vec::new();
     let mut bviews: Vec<serde_json::Value> = Vec::new();
     let mut accessors: Vec<serde_json::Value> = Vec::new();
-    let mut gltf_materials: Vec<serde_json::Value> = Vec::new();
-    let mut mat_dedup: HashMap<String, usize> = HashMap::new();
+    let mut mat_reg = GltfMaterialRegistry::default();
     let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
-    let mut mesh_ptr_map: HashMap<usize, usize> = HashMap::new();
+    let mut mesh_ptr_map: BTreeMap<usize, usize> = BTreeMap::new();
     let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
 
     for &(node_name, arc_mesh, trans) in nodes {
@@ -432,20 +553,7 @@ pub fn write_scene_glb_bytes_with_unit(
                     "indices": iacc
                 });
                 if has_mats {
-                    let mat = &mesh.materials[gid];
-                    let key = format!("{}:{:?}:{}:{}", mat.name, mat.color, mat.metallic, mat.roughness);
-                    let mslot = *mat_dedup.entry(key).or_insert_with(|| {
-                        let idx = gltf_materials.len();
-                        gltf_materials.push(serde_json::json!({
-                            "name": mat.name,
-                            "pbrMetallicRoughness": {
-                                "baseColorFactor": mat.color,
-                                "metallicFactor": mat.metallic,
-                                "roughnessFactor": mat.roughness
-                            }
-                        }));
-                        idx
-                    });
+                    let mslot = mat_reg.register(&mesh.materials[gid]);
                     prim["material"] = serde_json::json!(mslot);
                 }
                 prims.push(prim);
@@ -468,6 +576,21 @@ pub fn write_scene_glb_bytes_with_unit(
         return Err("scene had no non-empty meshes to export".into());
     }
     while bin.len() % 4 != 0 { bin.push(0); }
+
+    let gltf_materials: Vec<serde_json::Value> = mat_reg
+        .entries
+        .iter()
+        .map(|(name, col, metallic, roughness)| {
+            serde_json::json!({
+                "name": name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": col,
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness
+                }
+            })
+        })
+        .collect();
 
     let node_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
     let mut root = serde_json::json!({
@@ -502,7 +625,17 @@ pub fn write_scene_glb_bytes_with_unit(
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
     out.extend_from_slice(&0x004E4942u32.to_le_bytes());
     out.extend_from_slice(&bin);
-    Ok(out)
+    Ok((out, mat_reg.warnings))
+}
+
+/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
+/// scaling vertex positions and node translations from `unit` into meters per glTF 2.0 convention.
+pub fn write_scene_glb_bytes_with_unit(
+    nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
+    yup: bool,
+    unit: LengthUnit,
+) -> Result<Vec<u8>, String> {
+    write_scene_glb_bytes_with_warnings(nodes, yup, unit).map(|(bytes, _)| bytes)
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) (assumes meter model coordinates).

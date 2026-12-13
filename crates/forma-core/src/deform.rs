@@ -11,7 +11,7 @@ use crate::invariants::dsu_union;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Subdivide edges longer than `max_edge_len` via midpoint triangle splitting (preserving watertightness).
 pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
@@ -56,7 +56,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         next.materials = cur.materials.clone();
         next.smooth_angle_deg = cur.smooth_angle_deg;
         next.weighted_normals = cur.weighted_normals;
-        let mut mid_cache: HashMap<(usize, usize), usize> = HashMap::with_capacity(cur.faces.len() * 2);
+        let mut mid_cache: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(a, b);
             *mid_cache.entry(k).or_insert_with(|| {
@@ -371,7 +371,7 @@ pub fn solidify_mesh(
             }
         }
     }
-    half_edges.sort_unstable_by_key(|&(u, v, _, _)| ((u as u64) << 32) | (v as u64));
+    half_edges.sort_unstable();
     let mut parent: Vec<u32> = (0..nk as u32).collect();
     let mut rim_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0;

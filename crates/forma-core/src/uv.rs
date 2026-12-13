@@ -7,7 +7,7 @@
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UvStats {
@@ -33,8 +33,8 @@ struct Chart {
 
 /// Split a face list into face-edge-connected components so no UV chart ever has disconnected islands.
 fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let set: HashSet<usize> = faces.iter().copied().collect();
-    let mut seen: HashSet<usize> = HashSet::with_capacity(faces.len());
+    let set: BTreeSet<usize> = faces.iter().copied().collect();
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut comps = Vec::new();
     let mut q = VecDeque::new();
     for &start in faces {
@@ -122,7 +122,7 @@ fn segment_charts(mesh: &PolyMesh, angle_deg: f64) -> Vec<Vec<usize>> {
 }
 
 fn has_chart_boundary(mesh: &PolyMesh, faces: &[usize]) -> bool {
-    let mut ec: HashMap<(usize, usize), usize> = HashMap::with_capacity(faces.len() * 3);
+    let mut ec: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for &fi in faces {
         let vs = &mesh.faces[fi].verts;
         let k = vs.len();
@@ -136,7 +136,7 @@ fn has_chart_boundary(mesh: &PolyMesh, faces: &[usize]) -> bool {
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
 /// OR Least Squares Conformal Maps (LSCM) via pure-Rust sparse Conjugate Gradient for curved charts!
 fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
-    let mut g2l: HashMap<usize, usize> = HashMap::new();
+    let mut g2l: BTreeMap<usize, usize> = BTreeMap::new();
     let mut local_to_global: Vec<usize> = Vec::new();
     let mut face_local_verts: Vec<Vec<usize>> = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f64;
@@ -187,13 +187,13 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         }
 
         // Find boundary vertices of this chart and pin the 2 farthest apart (classic LSCM pinning!)
-        let mut ec: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut ec: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for t in &tris {
             for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 *ec.entry(edge_key(a, b)).or_insert(0) += 1;
             }
         }
-        let mut bverts: HashSet<usize> = HashSet::new();
+        let mut bverts: BTreeSet<usize> = BTreeSet::new();
         for (&(a, b), &c) in &ec {
             if c == 1 {
                 bverts.insert(a);
@@ -240,8 +240,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             pin_vals[pin0] = p0_uv;
             pin_vals[pin1] = p1_uv;
 
-            // Sparse symmetric matrix stored as Vec<HashMap<usize, f64>>
-            let mut ata: Vec<HashMap<usize, f64>> = vec![HashMap::new(); nf_dof];
+            // Sparse symmetric matrix stored as Vec<BTreeMap<usize, f64>>
+            let mut ata: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nf_dof];
             let mut atb = vec![0.0f64; nf_dof];
 
             for &[i0, i1, i2] in &tris {
@@ -317,15 +317,13 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                 x[2 * fi] = uvs[vi][0];
                 x[2 * fi + 1] = uvs[vi][1];
             }
-            // Compact CSR matrix eliminates HashMap hashing inside every PCG iteration!
+            // Compact CSR matrix eliminates tree lookup inside every PCG iteration!
             let mut row_ptr = Vec::with_capacity(nf_dof + 1);
             let mut col_idx = Vec::with_capacity(nf_dof * 8);
             let mut row_val = Vec::with_capacity(nf_dof * 8);
             row_ptr.push(0usize);
             for r in 0..nf_dof {
-                let mut entries: Vec<(usize, f64)> = ata[r].iter().map(|(&c, &v)| (c, v)).collect();
-                entries.sort_unstable_by_key(|&(c, _)| c);
-                for (c, v) in entries {
+                for (&c, &v) in &ata[r] {
                     col_idx.push(c);
                     row_val.push(v);
                 }
@@ -634,27 +632,30 @@ fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64) -> Option<Vec<(f6
     ord_max.sort_by(|&a, &b| {
         sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+            .then_with(|| a.cmp(&b))
     });
     let mut ord_area: Vec<usize> = (0..n).collect();
-    ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)));
+    ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)).then_with(|| a.cmp(&b)));
     let mut ord_perim: Vec<usize> = (0..n).collect();
-    ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)));
+    ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)).then_with(|| a.cmp(&b)));
 
     let mut ord_diff: Vec<usize> = (0..n).collect();
     ord_diff.sort_by(|&a, &b| {
         (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
             .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+            .then_with(|| a.cmp(&b))
     });
     let mut ord_min: Vec<usize> = (0..n).collect();
     ord_min.sort_by(|&a, &b| {
         sizes[b].0.min(sizes[b].1).total_cmp(&sizes[a].0.min(sizes[a].1))
             .then_with(|| sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1)))
+            .then_with(|| a.cmp(&b))
     });
     let mut ord_ratio: Vec<usize> = (0..n).collect();
     ord_ratio.sort_by(|&a, &b| {
         let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
         let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
-        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
+        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1))).then_with(|| a.cmp(&b))
     });
 
     // Fast heuristics first, then deeper ContactPoint & extra sort orders

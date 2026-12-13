@@ -24,7 +24,6 @@ use crate::math::{Aabb, Vec3};
 use crate::mesh::{edge_key, Face, LineageId, PolyMesh};
 use crate::spatial::AabbBvh;
 use smallvec::SmallVec;
-use std::collections::HashSet;
 use std::f64::consts::PI;
 
 const PLANE_EPS: f64 = 1e-7;
@@ -1393,7 +1392,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     }
                 }
                 if !hits.is_empty() {
-                    hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    hits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
                     // Deduplicate hits that are too close together along the edge
                     let mut filtered: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                     for &(t, bv) in &hits {
@@ -1553,7 +1552,8 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
             area2 / max_e < 2e-3
         };
 
-        let mut to_remove: HashSet<usize> = HashSet::new();
+        let mut to_remove = vec![false; nf];
+        let mut any_remove = false;
         let mut visited = vec![false; nf];
         for seed in 0..nf {
             if visited[seed] || !is_sliver(seed) {
@@ -1575,7 +1575,8 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
             cs_sorted.sort_unstable();
             if cs_sorted[0] == 1 && cs_sorted[1] >= 3 && cs_sorted[2] >= 3 {
                 visited[seed] = true;
-                to_remove.insert(seed);
+                to_remove[seed] = true;
+                any_remove = true;
                 continue;
             }
             // Generalized path: flood-fill small connected sliver-flap component (up to 16 tris)
@@ -1659,16 +1660,17 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
             }
             if has_b && has_nm && !touches_host_2 {
                 for &fi in &comp {
-                    to_remove.insert(fi);
+                    to_remove[fi] = true;
+                    any_remove = true;
                 }
             }
         }
-        if to_remove.is_empty() {
+        if !any_remove {
             break;
         }
         let mut idx = 0usize;
         mesh.faces.retain(|_| {
-            let keep = !to_remove.contains(&idx);
+            let keep = !to_remove[idx];
             idx += 1;
             keep
         });

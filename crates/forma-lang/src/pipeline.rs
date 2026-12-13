@@ -1956,7 +1956,12 @@ impl<'a> Parser<'a> {
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
                 let mat = forma_core::Material {
                     name: mname,
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
+                    color: [
+                        (col_v.x as f32).clamp(0.0, 1.0),
+                        (col_v.y as f32).clamp(0.0, 1.0),
+                        (col_v.z as f32).clamp(0.0, 1.0),
+                        1.0,
+                    ],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
                 };
@@ -1973,9 +1978,12 @@ impl<'a> Parser<'a> {
                         pos.get(2).ok_or(format!("{ctx}: missing b"))?.as_num(&ctx)?,
                     )
                 };
+                let r = (col_v.x as f32).clamp(0.0, 1.0);
+                let g = (col_v.y as f32).clamp(0.0, 1.0);
+                let b = (col_v.z as f32).clamp(0.0, 1.0);
                 let mat = forma_core::Material {
-                    name: format!("rgb_{:.2}_{:.2}_{:.2}", col_v.x, col_v.y, col_v.z),
-                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
+                    name: format!("rgb_{:.2}_{:.2}_{:.2}", r, g, b),
+                    color: [r, g, b, 1.0],
                     metallic: 0.1,
                     roughness: 0.5,
                 };

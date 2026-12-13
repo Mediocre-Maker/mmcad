@@ -15,9 +15,9 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [file|-]\n` +
-      `  forma-3d render [--size 512] --out preview.png [file|-]\n` +
-      `  forma-3d draw --out blueprint.svg [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
+      `  forma-3d render [--size 512] [--view NAME] [--scene] --out preview.png [file|-]\n` +
+      `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d --version\n`
@@ -83,6 +83,8 @@ async function main() {
   let renderPath = null;
   let drawPath = null;
   let renderSize = 512;
+  let renderView = "quad";
+  let exportScene = false;
   let inFile = null;
 
   for (let i = 1; i < args.length; i++) {
@@ -126,6 +128,10 @@ async function main() {
       drawPath = args[++i];
     } else if (a === "--size") {
       renderSize = Number.parseInt(args[++i], 10) || 512;
+    } else if (a === "--view") {
+      renderView = args[++i];
+    } else if (a === "--scene") {
+      exportScene = true;
     } else if (a === "--strict") {
       strict = true;
     } else if (a === "--no-strict") {
@@ -158,15 +164,15 @@ async function main() {
 
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
-      const bytes = session.exportBytes(ext);
+      const bytes = session.exportBytes(ext, { size: renderSize, scene: exportScene, view: renderView });
       await writeFile(outPath, bytes);
     }
     if (renderPath) {
-      const bytes = session.exportBytes("png", { size: renderSize });
+      const bytes = session.exportBytes("png", { size: renderSize, scene: exportScene, view: renderView });
       await writeFile(renderPath, bytes);
     }
     if (drawPath) {
-      const bytes = session.exportBytes("svg");
+      const bytes = session.exportBytes("svg", { scene: exportScene });
       await writeFile(drawPath, bytes);
     }
 
