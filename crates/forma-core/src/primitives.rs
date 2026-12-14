@@ -62,7 +62,8 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         let mut bot_ring = Vec::with_capacity(segs);
         for i in 0..segs {
             let a = 2.0 * PI * (i as f64) / (segs as f64);
-            bot_ring.push(m.add_vert(Vec3::new(r_bot * a.cos(), r_bot * a.sin(), -hz)));
+            let (s, c) = crate::det_math::sin_cos(a);
+            bot_ring.push(m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz)));
         }
         for i in 0..segs {
             let j = (i + 1) % segs;
@@ -78,7 +79,8 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
         let mut top_ring = Vec::with_capacity(segs);
         for i in 0..segs {
             let a = 2.0 * PI * (i as f64) / (segs as f64);
-            top_ring.push(m.add_vert(Vec3::new(r_top * a.cos(), r_top * a.sin(), hz)));
+            let (s, c) = crate::det_math::sin_cos(a);
+            top_ring.push(m.add_vert(Vec3::new(r_top * c, r_top * s, hz)));
         }
         for i in 0..segs {
             let j = (i + 1) % segs;
@@ -93,7 +95,7 @@ pub fn make_cone(r_bot: f64, r_top: f64, height: f64, segs: usize, op_id: u32) -
     let mut top_ring = Vec::with_capacity(segs);
     for i in 0..segs {
         let a = 2.0 * PI * (i as f64) / (segs as f64);
-        let (s, c) = a.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(a);
         bot_ring.push(m.add_vert(Vec3::new(r_bot * c, r_bot * s, -hz)));
         top_ring.push(m.add_vert(Vec3::new(r_top * c, r_top * s, hz)));
     }
@@ -125,11 +127,11 @@ pub fn make_sphere(radius: f64, u_segs: usize, v_segs: usize, op_id: u32) -> Pol
     let mut rings = Vec::with_capacity(v_segs - 1);
     for iv in 1..v_segs {
         let phi = -PI * 0.5 + PI * (iv as f64) / (v_segs as f64);
-        let (sp, cp) = phi.sin_cos();
+        let (sp, cp) = crate::det_math::sin_cos(phi);
         let mut ring = Vec::with_capacity(u_segs);
         for iu in 0..u_segs {
             let th = 2.0 * PI * (iu as f64) / (u_segs as f64);
-            let (st, ct) = th.sin_cos();
+            let (st, ct) = crate::det_math::sin_cos(th);
             ring.push(m.add_vert(Vec3::new(radius * cp * ct, radius * cp * st, radius * sp)));
         }
         rings.push(ring);
@@ -170,11 +172,11 @@ pub fn make_torus(major_r: f64, minor_r: f64, major_segs: usize, minor_segs: usi
     let mut rings = Vec::with_capacity(major_segs);
     for i in 0..major_segs {
         let u = 2.0 * PI * (i as f64) / (major_segs as f64);
-        let (su, cu) = u.sin_cos();
+        let (su, cu) = crate::det_math::sin_cos(u);
         let mut ring = Vec::with_capacity(minor_segs);
         for j in 0..minor_segs {
             let v = 2.0 * PI * (j as f64) / (minor_segs as f64);
-            let (sv, cv) = v.sin_cos();
+            let (sv, cv) = crate::det_math::sin_cos(v);
             let r = major_r + minor_r * cv;
             ring.push(m.add_vert(Vec3::new(r * cu, r * su, minor_r * sv)));
         }
@@ -262,7 +264,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     let mut pts: Vec<(f64, f64)> = Vec::new();
     for &(r, z) in profile {
         if let Some(&(pr, pz)) = pts.last() {
-            if (pr - r).hypot(pz - z) < 1e-9 {
+            if crate::det_math::hypot(pr - r, pz - z) < 1e-9 {
                 continue;
             }
         }
@@ -274,7 +276,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
     if !pts.iter().any(|&(r, _)| r > 1e-7) {
         return Err("revolve profile requires at least one point with positive radius".into());
     }
-    let closed_loop = (pts[0].0 - pts.last().unwrap().0).hypot(pts[0].1 - pts.last().unwrap().1) < 1e-7;
+    let closed_loop = crate::det_math::hypot(pts[0].0 - pts.last().unwrap().0, pts[0].1 - pts.last().unwrap().1) < 1e-7;
     if closed_loop {
         pts.pop();
     } else {
@@ -300,7 +302,8 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
             let mut ring = Vec::with_capacity(segs);
             for j in 0..segs {
                 let a = 2.0 * PI * (j as f64) / (segs as f64);
-                ring.push(m.add_vert(Vec3::new(r * a.cos(), r * a.sin(), z)));
+                let (s, c) = crate::det_math::sin_cos(a);
+                ring.push(m.add_vert(Vec3::new(r * c, r * s, z)));
             }
             rings.push(Ring::Circle(ring));
         }
@@ -382,7 +385,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
             if sin_a > 1e-9 {
                 let ax = axis / sin_a;
                 let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
+                let ang = crate::det_math::atan2(sin_a, cos_a);
                 normal = rodrigues(normal, ax, ang).normalized();
                 binormal = t_curr.cross(normal).normalized();
             }
@@ -390,7 +393,7 @@ pub fn make_tube(points: &[Vec3], radius: f64, ring_segs: usize, closed: bool, o
         let mut ring = Vec::with_capacity(ring_segs);
         for j in 0..ring_segs {
             let a = 2.0 * PI * (j as f64) / (ring_segs as f64);
-            let (s, c) = a.sin_cos();
+            let (s, c) = crate::det_math::sin_cos(a);
             let p = points[i] + normal * (radius * c) + binormal * (radius * s);
             ring.push(m.add_vert(p));
         }
@@ -449,7 +452,8 @@ pub fn make_arc_tube(
     let mut pts = Vec::with_capacity(arc_segs + 1);
     for i in 0..=arc_segs {
         let t = (start_deg + (end_deg - start_deg) * (i as f64) / (arc_segs as f64)).to_radians();
-        pts.push(Vec3::new(center.x + rx * t.cos(), center.y, center.z + rz * t.sin()));
+        let (st, ct) = crate::det_math::sin_cos(t);
+        pts.push(Vec3::new(center.x + rx * ct, center.y, center.z + rz * st));
     }
     make_tube(&pts, tube_r, ring_segs, false, op_id)
 }
@@ -471,7 +475,7 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     for i in 0..n {
         let (x0, y0) = pts_2d[i];
         let (x1, y1) = pts_2d[(i + 1) % n];
-        if (x1 - x0).hypot(y1 - y0) <= 1e-9 {
+        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
             return Err("extrude_2d polygon contains duplicate consecutive or closing points".into());
         }
         area2 += x0 * y1 - x1 * y0;
@@ -522,7 +526,7 @@ pub fn make_pipe(r_out: f64, r_in: f64, height: f64, segs: usize, op_id: u32) ->
     let mut it = Vec::with_capacity(segs);
     for i in 0..segs {
         let a = 2.0 * PI * (i as f64) / (segs as f64);
-        let (s, c) = a.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(a);
         ob.push(m.add_vert(Vec3::new(r_out * c, r_out * s, -hz)));
         ot.push(m.add_vert(Vec3::new(r_out * c, r_out * s, hz)));
         ib.push(m.add_vert(Vec3::new(r_in * c, r_in * s, -hz)));
@@ -567,7 +571,7 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
     for i in 0..m {
         let a = pts[i];
         let b = pts[(i + 1) % m];
-        cum.push(cum.last().unwrap() + (b.0 - a.0).hypot(b.1 - a.1));
+        cum.push(cum.last().unwrap() + crate::det_math::hypot(b.0 - a.0, b.1 - a.1));
     }
     let total = *cum.last().unwrap();
     if total < 1e-9 {
@@ -598,7 +602,7 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
     let mut best_i = 0usize;
     let mut best_ang = f64::INFINITY;
     for (i, &(x, y)) in sampled.iter().enumerate() {
-        let ang = (y - cy).atan2(x - cx).abs();
+        let ang = crate::det_math::atan2(y - cy, x - cx).abs();
         if ang < best_ang {
             best_ang = ang;
             best_i = i;
@@ -700,7 +704,7 @@ pub fn make_thread(
                 0.0
             };
             let r = r_minor + depth * wave * fade;
-            let (s, c) = a.sin_cos();
+            let (s, c) = crate::det_math::sin_cos(a);
             ring.push(m.add_vert(Vec3::new(r * c, r * s, z)));
         }
         rings.push(ring);
@@ -790,7 +794,7 @@ pub fn make_sweep(
             if sin_a > 1e-9 {
                 let ax = axis / sin_a;
                 let cos_a = t_prev.dot(t_curr).clamp(-1.0, 1.0);
-                let ang = sin_a.atan2(cos_a);
+                let ang = crate::det_math::atan2(sin_a, cos_a);
                 normal = rodrigues(normal, ax, ang).normalized();
                 binormal = t_curr.cross(normal).normalized();
             }
@@ -926,7 +930,7 @@ pub fn make_text_3d(text: &str, height: f64, depth: f64, op_id: u32) -> Result<P
 }
 
 fn rodrigues(v: Vec3, axis: Vec3, angle: f64) -> Vec3 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = crate::det_math::sin_cos(angle);
     v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
 }
 
@@ -971,11 +975,11 @@ pub fn make_gear(
     let z_f = teeth as f64;
     let alpha = pressure_angle_deg.to_radians();
     let r_p = 0.5 * module * z_f;
-    let r_b = r_p * alpha.cos();
+    let r_b = r_p * crate::det_math::cos(alpha);
     let r_a = r_p + module;
     let r_f = (r_p - 1.25 * module).max(0.05 * module);
 
-    let inv_alpha = alpha.tan() - alpha;
+    let inv_alpha = crate::det_math::tan(alpha) - alpha;
     let psi_p = PI / (2.0 * z_f) - backlash / (2.0 * r_p);
     if psi_p <= 1e-4 {
         return Err(format!(
@@ -986,10 +990,10 @@ pub fn make_gear(
     let psi_b = psi_p + inv_alpha;
     let has_radial_flank = r_b - r_f > 1e-5 * module;
     let r_start = if has_radial_flank { r_b } else { r_f };
-    let phi_start = (r_b / r_start).clamp(0.0, 1.0).acos();
-    let phi_a = (r_b / r_a).clamp(0.0, 1.0).acos();
-    let psi_start = psi_b - (phi_start.tan() - phi_start);
-    let psi_tip = psi_b - (phi_a.tan() - phi_a);
+    let phi_start = crate::det_math::acos((r_b / r_start).clamp(0.0, 1.0));
+    let phi_a = crate::det_math::acos((r_b / r_a).clamp(0.0, 1.0));
+    let psi_start = psi_b - (crate::det_math::tan(phi_start) - phi_start);
+    let psi_tip = psi_b - (crate::det_math::tan(phi_a) - phi_a);
     if psi_tip <= 2e-3 {
         return Err(format!(
             "gear tooth tip self-intersects or vanishes (reduce backlash={backlash} or pressure_angle={pressure_angle_deg})"
@@ -1009,7 +1013,7 @@ pub fn make_gear(
             return Err(format!("gear bore ({bore}) is too small; use bore=0 or > {:.2e}", 1e-6 * module));
         }
         let min_rim = (0.1 * module).max(1e-4 * r_f);
-        let max_r_bore = r_f * psi_root.cos() - min_rim;
+        let max_r_bore = r_f * crate::det_math::cos(psi_root) - min_rim;
         if r_bore >= max_r_bore {
             return Err(format!(
                 "gear bore ({bore}) exceeds safe root diameter ({:.4}, 2*r_f={:.4})",
@@ -1026,13 +1030,20 @@ pub fn make_gear(
         levels.push((r_f, psi_b));
         for s in 0..=INV_SEGS {
             let phi = phi_start + (phi_a - phi_start) * (s as f64) / (INV_SEGS as f64);
-            levels.push((r_b / phi.cos(), psi_b - (phi.tan() - phi)));
+            levels.push((
+                r_b / crate::det_math::cos(phi),
+                psi_b - (crate::det_math::tan(phi) - phi),
+            ));
         }
     } else {
         for s in 0..=INV_SEGS {
             let phi = phi_start + (phi_a - phi_start) * (s as f64) / (INV_SEGS as f64);
-            let r = if s == 0 { r_f } else { r_b / phi.cos() };
-            levels.push((r, psi_b - (phi.tan() - phi)));
+            let r = if s == 0 {
+                r_f
+            } else {
+                r_b / crate::det_math::cos(phi)
+            };
+            levels.push((r, psi_b - (crate::det_math::tan(phi) - phi)));
         }
     }
     let k_top = levels.len() - 1;
@@ -1053,7 +1064,7 @@ pub fn make_gear(
         Vec::with_capacity(teeth);
 
     let push_pair = |m: &mut PolyMesh, r: f64, ang: f64, ob: &mut Vec<usize>, ot: &mut Vec<usize>| -> (usize, usize) {
-        let (s, c) = ang.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(ang);
         let x = r * c;
         let y = r * s;
         let bi = m.add_vert(Vec3::new(x, y, -hz));
@@ -1131,7 +1142,7 @@ pub fn make_gear(
         let mut bore_bot = Vec::with_capacity(n_ring);
         let mut bore_top = Vec::with_capacity(n_ring);
         for &ang in &ring_angles {
-            let (s, c) = ang.sin_cos();
+            let (s, c) = crate::det_math::sin_cos(ang);
             bore_bot.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, -hz)));
             bore_top.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, hz)));
         }

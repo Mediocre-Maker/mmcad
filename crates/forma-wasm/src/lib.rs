@@ -259,12 +259,14 @@ pub extern "C" fn forma_session_export_opts(
         Ok(_) => RenderView::Quad,
         Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
     };
+    let scene_flag = (is_scene & 1) != 0;
+    let quantize_flag = (is_scene & 2) != 0;
     STATE.with(|st| {
         let mut s = st.borrow_mut();
         let Some(scene) = s.sessions.get(&id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let bytes_res = if is_scene != 0 {
+        let bytes_res = if scene_flag {
             match ext.as_str() {
                 "png" => {
                     let sz = if size == 0 { 512 } else { size as usize };
@@ -275,9 +277,12 @@ pub extern "C" fn forma_session_export_opts(
                         .map(|svg| svg.into_bytes()),
                     Err(e) => Err(e.to_string()),
                 },
-                "glb" | "" => scene.export_scene_glb_bytes(true).map_err(|e| e.to_string()),
+                "glb" | "" => scene
+                    .export_scene_glb_with_opts(true, scene.unit, quantize_flag)
+                    .map(|(bytes, _)| bytes)
+                    .map_err(|e| e.to_string()),
                 other => match scene.all_parts_merged() {
-                    Ok(mesh) => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
+                    Ok(mesh) => forma_core::export::export_mesh_bytes_with_opts(&mesh, other, scene.unit, quantize_flag),
                     Err(e) => Err(e.to_string()),
                 },
             }
@@ -296,7 +301,7 @@ pub extern "C" fn forma_session_export_opts(
                     forma_core::render::render_blueprint_svg_string(&mesh, title)
                         .map(|svg| svg.into_bytes())
                 }
-                other => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, scene.unit),
+                other => forma_core::export::export_mesh_bytes_with_opts(&mesh, other, scene.unit, quantize_flag),
             }
         };
         match bytes_res {

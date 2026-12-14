@@ -27,8 +27,11 @@ cargo build --release
 ./target/release/forma spec
 ./target/release/forma spec --gbnf
 
-# Evaluate a Forma-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint
+# Evaluate a Forma-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend (add --quantize for KHR_mesh_quantization), render 4-view .png, draw .svg blueprint
 ./target/release/forma eval --strict --out part.glb --render preview.png --draw blueprint.svg script.forma
+
+# Run lazy pre-slicer + structural weak-section/floating-island DFM check (check or lint alias)
+./target/release/forma check --json script.forma
 
 # Run stdio MCP server (4 tools: eval, inspect, tx, export)
 ./target/release/forma-mcp
@@ -61,7 +64,8 @@ cargo build --release
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)`, `union([...])` (batch-accelerated when `at=[...]` or given a solid list `[...]`)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
-  - Materials: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `--scene` deduplicates identical materials and disambiguates conflicting names)
+  - Materials & Intent: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `--scene` deduplicates identical materials and disambiguates conflicting names), `intent("press-fit"|"snap-fit"|"thread", with=)` (suppresses expected assembly interference in `check`/`lint`)
+- Cross-Platform Determinism: pure-Rust IEEE-754 trig/math guarantees bit-exact `Native == WASM` `.glb` output (`default` and `--quantize`).
 - Spatial Queries (emitted in compact observation output):
   - `clearance(part_a, part_b)` — exact 3D minimum surface distance & collision check
   - `section(part, z)` — exact 2D cross-section loop count, area, perimeter, XY bounds

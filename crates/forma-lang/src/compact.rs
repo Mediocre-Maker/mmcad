@@ -497,6 +497,18 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 scene.unit = forma_core::LengthUnit::parse(tokens[1])
                     .map_err(|e| format!("line {line}: {e}"))?;
             }
+            "intent" => {
+                if tokens.len() < 2 {
+                    return Err(format!("line {line}: intent requires [ID] NOTE"));
+                }
+                if tokens.len() >= 3 && scene.get_part(tokens[1]).is_ok() {
+                    let note = tokens[2..].join(" ").trim_matches('"').trim_matches('\'').to_string();
+                    scene.add_part_intent(tokens[1], &note).map_err(|e| format!("line {line}: {e}"))?;
+                } else {
+                    let note = tokens[1..].join(" ").trim_matches('"').trim_matches('\'').to_string();
+                    scene.add_scene_intent(&note);
+                }
+            }
             // Allow omitting 'new' shorthand: `box ID sx sy sz`
             other if is_prim_kw(other) => {
                 if tokens.len() < 2 {

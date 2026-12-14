@@ -98,7 +98,7 @@ pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp loca
 name = expr | op ; def f(a,b=1) = expr ; [expr for i in range(n|a,b|a,b,s)]
 Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad
 Prims (at=(x,y,z)|[...], z0=Z): box(sx,sy,sz,at=,z0=) | cyl(r,h,segs=32,axis=z,at=,z0=) (segs=6: k*60deg) | cone(r0,r1,h) | sphere(r) | torus(R,r) | pipe(ro,ri,h) | thread(r0,r1,pitch,turns) | gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0) | extrude2d([(x,y),...],z0,z1,holes=) | revolve([(r,z),...],segs=32) | loft([(z,pts2),...]) | arc_tube(center=,rx=,rz=,start=-90,end=90,r=0.08) | tube(pts3,r=0.08)
-Ops (add/cut/union: [...] or at=[...]): add(b,at=) | cut(b,at=) | intersect(b) | mirror(x|y|z) | array(n,step) | radial(n,r=,axis=z) | shell(t,open_top=true) | subsurf(1,crease=false) | bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1) | extrude(faces,d) | inset(faces,amt,depth=0) | move(x,y,z) | rot(rx,ry,rz) | scale(sx,sy,sz) | align(x|y|z,min|center|max,val) | on(base) | align_z0(z) | mat(name,color=(r,g,b),metallic=0.1,roughness=0.5) | color(r,g,b) | clearance(a,b) | section(p,z)
+Ops (add/cut/union:[...]): add(b,at=) | cut(b,at=) | intersect(b) | mirror(x|y|z) | array(n,step) | radial(n,r=,axis=z) | shell(t,open_top=true) | subsurf(1,crease=false) | bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1) | extrude(faces,d) | inset(faces,amt,depth=0) | move(x,y,z) | rot(rx,ry,rz) | scale(sx,sy,sz) | align(x|y|z,min|center|max,val) | on(base) | align_z0(z) | mat(name,color=(r,g,b),metallic=0.1,roughness=0.5) | color(r,g,b) | intent(s) | clearance(a,b) | section(p,z)
 More: inspect(topic='deform|curves|uv|remesh|scene|print')"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
@@ -139,7 +139,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         "print" | "dfm" => Ok(
             "Forma-Pipe // Units & 3D-Printing DFM Gate:\n\
              - `units(mm|cm|m|in)` — set scene length unit (default `mm`). `.3mf` and `.step` emit matching units; `.glb` scales to glTF 2.0 meters.\n\
-             - CLI: `forma eval --print-check [--unit mm|cm|m|in] [--min-wall 0.8] [--max-overhang 45] [--bed WxDxH]` (add `--json` for structured report).\n\
+             - `intent(\"press-fit\"|\"snap-fit\"|\"thread\", with=part)` — declare fit/engagement intent on a part or scene so `check`/`lint` suppresses expected pairwise interference.\n\
+             - CLI: `forma check|lint` or `forma eval --print-check [--unit mm|cm|m|in] [--min-wall 0.8] [--max-overhang 45] [--bed WxDxH]` checks wall thickness, bed-contact/overhangs, floating islands, axial weak-section bottlenecks, and concave stress risers.\n\
              - MCP: `inspect(print_check=true)` runs DFM checks; `export(path, unit=...)` overrides export unit."
         ),
         other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, print)")),
@@ -529,13 +530,14 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
     fn test_spec_pipe_and_gbnf_grammar_validation() {
         for required in [
             "def ", "for ", "range(", "_tmp", "%", "tan", "atan", "atan2",
-            "floor", "ceil", "round", "min", "max", "clamp", "pow", "gear(",
+            "floor", "ceil", "round", "min", "max", "clamp", "pow", "gear(", "intent(",
         ] {
             assert!(
                 SPEC_PIPE.contains(required),
                 "SPEC_PIPE missing '{required}':\n{SPEC_PIPE}"
             );
         }
+        assert!(SPEC_PIPE_GBNF.contains("\"intent\""), "GBNF missing intent");
 
         // Validate formal GBNF grammar structure: balanced delimiters, defined rules, zero dangling refs
         let mut defined = std::collections::HashSet::new();

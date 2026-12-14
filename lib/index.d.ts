@@ -85,6 +85,7 @@ export interface ExportOptions extends EvalOptions {
   size?: number;
   scene?: boolean;
   view?: RenderView;
+  quantize?: boolean;
 }
 
 export interface SpecOptions {
@@ -99,7 +100,7 @@ export class FormaSession {
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   exportBytes(
     format: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
-    opts?: { part?: string; size?: number; scene?: boolean; view?: RenderView }
+    opts?: { part?: string; size?: number; scene?: boolean; view?: RenderView; quantize?: boolean }
   ): Uint8Array;
   printCheck(opts?: PrintCheckOptions): FormaPrintCheckReport;
   invariants(part?: string): FormaInvariants;

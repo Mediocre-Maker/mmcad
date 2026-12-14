@@ -386,7 +386,7 @@ fn point_inside_tris(tris: &[FastTri], p: Vec3) -> bool {
         let lc = c.len();
         let det = a.dot(b.cross(c));
         let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-        sum += 2.0 * det.atan2(denom);
+        sum += 2.0 * crate::det_math::atan2(det, denom);
     }
     (sum / (4.0 * PI)).abs() > 0.5
 }
@@ -500,7 +500,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
                 }
             }
             if k == 2 {
-                let len = (pts[1].0 - pts[0].0).hypot(pts[1].1 - pts[0].1);
+                let len = crate::det_math::hypot(pts[1].0 - pts[0].0, pts[1].1 - pts[0].1);
                 if len > 1e-9 {
                     // Orient segment so interior of solid is to the LEFT (CCW outer, CW hole)
                     let n = (v[1] - v[0]).cross(v[2] - v[0]);
@@ -540,7 +540,7 @@ pub fn section_z(mesh: &PolyMesh, z: f64) -> SectionReport {
     let mut perimeter = 0.0f64;
     for &(a, b) in &segs {
         area2 += a.0 * b.1 - b.0 * a.1;
-        perimeter += (b.0 - a.0).hypot(b.1 - a.1);
+        perimeter += crate::det_math::hypot(b.0 - a.0, b.1 - a.1);
     }
 
     // Count connected closed loops via endpoint adjacency

@@ -190,8 +190,8 @@ fn print_help(bin: &str) {
          \n\
          USAGE:\n\
            {bin} schema [--json]\n\
-           {bin} eval [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--json]\n\
-           {bin} check [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-print-check] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
+           {bin} eval [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--json]\n\
+           {bin} check|lint [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-print-check] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
            {bin} inspect <file.(glb|3mf|stl|obj)> [--unit mm|cm|m|in] [--print-check] [--strict] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--yup|--no-yup] [--json]\n\
            {bin} render [-e SCRIPT | file | -] --out preview.png [--size 512] [--view NAME] [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
            {bin} draw [-e SCRIPT | file | -] --out blueprint.svg [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
@@ -207,174 +207,12 @@ fn print_help(bin: &str) {
     );
 }
 
+const SCHEMA_JSON_TEMPLATE: &str = r#"{"commands":[{"args":[],"examples":["mmcad schema --json"],"flags":[{"default":false,"description":"Emit single-line compact JSON to stdout.","name":"--json","type":"boolean"}],"name":"schema","summary":"Emit machine-readable CLI schema describing commands, flags, formats, units, and exit codes."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad eval -e \"b = box(20, 20, 10, z0=0)\" --out box.glb --json","mmcad eval --strict --print-check --bed 256x256x256 --json part.forma"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold/watertight topological invariants (exit 2 on failure).","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks during evaluation.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate after evaluation (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm (e.g. 256x256x256).","name":"--bed","type":"string"},{"default":false,"description":"Export/render/check all named scene parts together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit KHR_mesh_quantization compressed .glb vertex attributes.","name":"--quantize","type":"boolean"},{"description":"Export CAD/mesh output (.glb, .3mf, .step, .stl, .obj, .blend).","name":"--out","short":"-o","type":"path"},{"description":"Render studio preview PNG.","name":"--render","type":"path"},{"description":"Export dimensioned orthographic SVG blueprint.","name":"--draw","type":"path"},{"default":512,"description":"Studio PNG view size in pixels.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"eval","summary":"Evaluate a modeling script from -e, file, or stdin with transactional strict checks, optional DFM gate, and exports."},{"aliases":["lint"],"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad check -e \"enc = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)\" --json","mmcad check --bed 256x256x256 --min-wall 1.0 --json bracket.forma"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Allow non-manifold geometry past evaluation into DFM report.","name":"--no-strict","type":"boolean"},{"default":false,"description":"Skip 3D-printing DFM checks and run strict manifold check only.","name":"--no-print-check","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm.","name":"--bed","type":"string"},{"default":false,"description":"Check all named scene parts merged together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"check","summary":"Validate script geometry and 3D-printing/structural DFM printability (--strict + --print-check enabled by default; alias: lint)."},{"args":[{"description":"Path to external mesh file (.glb, .3mf, .stl, .obj).","name":"file","required":true}],"examples":["mmcad inspect part.3mf --print-check --json","mmcad inspect model.glb --unit m --json"],"flags":[{"description":"Override mesh unit (defaults to 3MF <model unit>, GLB meters, or mm).","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate on the imported mesh (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":false,"description":"Exit 2 if the imported mesh is not a valid closed manifold solid.","name":"--strict","type":"boolean"},{"default":0.8,"description":"Minimum wall thickness threshold in mm for --print-check.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning threshold in degrees for --print-check.","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm for --print-check.","name":"--bed","type":"string"},{"description":"Force Y-up -> Z-up conversion when importing .glb.","name":"--yup","type":"boolean"},{"description":"Disable Y-up -> Z-up conversion when importing .glb.","name":"--no-yup","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"inspect","summary":"Inspect an external .glb, .3mf, .stl, or .obj mesh file for dimensions in mm, topology, volume, and optional DFM checks."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad render -e \"b = box(20, 20, 10)\" --out preview.png --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output PNG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":512,"description":"Pixel size per image.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"render","summary":"Evaluate a script and render a 4-view studio PNG preview."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad draw -e \"b = box(20, 20, 10)\" --out blueprint.svg --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output SVG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"draw","summary":"Evaluate a script and export a dimensioned orthographic SVG engineering blueprint."},{"args":[{"description":"Optional topic name (deform, curves, uv, remesh, scene, print).","name":"topic","required":false}],"examples":["mmcad spec --json","mmcad spec --topic print --json"],"flags":[{"default":"pipe","description":"Language dialect specification.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"description":"On-demand domain topic guide.","name":"--topic","short":"-t","type":"string","values":["deform","curves","uv","remesh","scene","print"]},{"default":false,"description":"Emit formal GBNF grammar for constrained decoding.","name":"--gbnf","type":"boolean"},{"default":false,"description":"Emit single JSON envelope containing the spec string.","name":"--json","type":"boolean"}],"name":"spec","summary":"Print Forma-Pipe or Forma-DSL modeling specification, topic guide, or formal GBNF grammar."},{"args":[],"examples":["mmcad version --json"],"flags":[{"default":false,"description":"Emit JSON version metadata.","name":"--json","type":"boolean"}],"name":"version","summary":"Print CLI version metadata."}],"default_dialect":"pipe","default_unit":"mm","dialects":["pipe","compact"],"exit_code":0,"exit_codes":{"0":"success / all requested checks passed","1":"usage/CLI argument error, file I/O error, or parse/evaluation runtime error","2":"geometry invariant (--strict) or 3D-printing DFM gate failure"},"export_formats":["glb","3mf","step","stp","stl","obj","png","svg","blend"],"import_formats":["glb","3mf","stl","obj"],"license":"MIT","ok":true,"schema_version":"1.0.0","tool":"mmcad","units":["mm","cm","m","in"]}"#;
+
 fn build_schema_json() -> Value {
-    let commands = vec![
-        json!({
-            "name": "schema",
-            "summary": "Emit machine-readable CLI schema describing commands, flags, formats, units, and exit codes.",
-            "args": [],
-            "flags": [
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit single-line compact JSON to stdout." }
-            ],
-            "examples": ["mmcad schema --json"]
-        }),
-        json!({
-            "name": "eval",
-            "summary": "Evaluate a modeling script from -e, file, or stdin with transactional strict checks, optional DFM gate, and exports.",
-            "args": [
-                { "name": "input", "required": false, "description": "Script file path or '-' for stdin (omit when using -e/--expr)." }
-            ],
-            "flags": [
-                { "name": "--expr", "short": "-e", "type": "string", "description": "Inline modeling script expression." },
-                { "name": "--dialect", "short": "-d", "type": "string", "values": ["pipe", "compact"], "default": "pipe", "description": "Script syntax dialect." },
-                { "name": "--strict", "type": "boolean", "default": true, "description": "Enforce strict manifold/watertight topological invariants (exit 2 on failure)." },
-                { "name": "--no-strict", "type": "boolean", "default": false, "description": "Disable strict topological rollbacks during evaluation." },
-                { "name": "--unit", "short": "-u", "type": "string", "values": ["mm", "cm", "m", "in"], "default": "mm", "description": "Override modeling length unit." },
-                { "name": "--print-check", "type": "boolean", "default": false, "description": "Run 3D-printing DFM gate after evaluation (exit 2 on failure)." },
-                { "name": "--min-wall", "type": "number", "unit": "mm", "default": 0.8, "description": "Minimum wall thickness threshold in mm." },
-                { "name": "--max-overhang", "type": "number", "unit": "deg", "default": 45.0, "description": "Overhang warning angle from vertical (0..90 deg)." },
-                { "name": "--bed", "type": "string", "description": "Optional printer build volume WxDxH in mm (e.g. 256x256x256)." },
-                { "name": "--scene", "type": "boolean", "default": false, "description": "Export/render/check all named scene parts together." },
-                { "name": "--out", "short": "-o", "type": "path", "description": "Export CAD/mesh output (.glb, .3mf, .step, .stl, .obj, .blend)." },
-                { "name": "--render", "type": "path", "description": "Render studio preview PNG." },
-                { "name": "--draw", "type": "path", "description": "Export dimensioned orthographic SVG blueprint." },
-                { "name": "--size", "type": "integer", "default": 512, "description": "Studio PNG view size in pixels." },
-                { "name": "--view", "type": "string", "values": ["quad", "iso", "front", "right", "top", "back", "left", "bottom"], "default": "quad", "description": "Studio PNG camera view." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
-            ],
-            "examples": [
-                "mmcad eval -e \"b = box(20, 20, 10, z0=0)\" --out box.glb --json",
-                "mmcad eval --strict --print-check --bed 256x256x256 --json part.forma"
-            ]
-        }),
-        json!({
-            "name": "check",
-            "summary": "Validate script geometry and 3D-printing DFM printability (--strict + --print-check enabled by default).",
-            "args": [
-                { "name": "input", "required": false, "description": "Script file path or '-' for stdin (omit when using -e/--expr)." }
-            ],
-            "flags": [
-                { "name": "--expr", "short": "-e", "type": "string", "description": "Inline modeling script expression." },
-                { "name": "--dialect", "short": "-d", "type": "string", "values": ["pipe", "compact"], "default": "pipe", "description": "Script syntax dialect." },
-                { "name": "--strict", "type": "boolean", "default": true, "description": "Enforce strict manifold invariants." },
-                { "name": "--no-strict", "type": "boolean", "default": false, "description": "Allow non-manifold geometry past evaluation into DFM report." },
-                { "name": "--no-print-check", "type": "boolean", "default": false, "description": "Skip 3D-printing DFM checks and run strict manifold check only." },
-                { "name": "--unit", "short": "-u", "type": "string", "values": ["mm", "cm", "m", "in"], "default": "mm", "description": "Override modeling length unit." },
-                { "name": "--min-wall", "type": "number", "unit": "mm", "default": 0.8, "description": "Minimum wall thickness threshold in mm." },
-                { "name": "--max-overhang", "type": "number", "unit": "deg", "default": 45.0, "description": "Overhang warning angle from vertical (0..90 deg)." },
-                { "name": "--bed", "type": "string", "description": "Optional printer build volume WxDxH in mm." },
-                { "name": "--scene", "type": "boolean", "default": false, "description": "Check all named scene parts merged together." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
-            ],
-            "examples": [
-                "mmcad check -e \"enc = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)\" --json",
-                "mmcad check --bed 256x256x256 --min-wall 1.0 --json bracket.forma"
-            ]
-        }),
-        json!({
-            "name": "inspect",
-            "summary": "Inspect an external .glb, .3mf, .stl, or .obj mesh file for dimensions in mm, topology, volume, and optional DFM checks.",
-            "args": [
-                { "name": "file", "required": true, "description": "Path to external mesh file (.glb, .3mf, .stl, .obj)." }
-            ],
-            "flags": [
-                { "name": "--unit", "short": "-u", "type": "string", "values": ["mm", "cm", "m", "in"], "description": "Override mesh unit (defaults to 3MF <model unit>, GLB meters, or mm)." },
-                { "name": "--print-check", "type": "boolean", "default": false, "description": "Run 3D-printing DFM gate on the imported mesh (exit 2 on failure)." },
-                { "name": "--strict", "type": "boolean", "default": false, "description": "Exit 2 if the imported mesh is not a valid closed manifold solid." },
-                { "name": "--min-wall", "type": "number", "unit": "mm", "default": 0.8, "description": "Minimum wall thickness threshold in mm for --print-check." },
-                { "name": "--max-overhang", "type": "number", "unit": "deg", "default": 45.0, "description": "Overhang warning threshold in degrees for --print-check." },
-                { "name": "--bed", "type": "string", "description": "Optional printer build volume WxDxH in mm for --print-check." },
-                { "name": "--yup", "type": "boolean", "description": "Force Y-up -> Z-up conversion when importing .glb." },
-                { "name": "--no-yup", "type": "boolean", "description": "Disable Y-up -> Z-up conversion when importing .glb." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
-            ],
-            "examples": [
-                "mmcad inspect part.3mf --print-check --json",
-                "mmcad inspect model.glb --unit m --json"
-            ]
-        }),
-        json!({
-            "name": "render",
-            "summary": "Evaluate a script and render a 4-view studio PNG preview.",
-            "args": [
-                { "name": "input", "required": false, "description": "Script file path or '-' for stdin (omit when using -e/--expr)." }
-            ],
-            "flags": [
-                { "name": "--expr", "short": "-e", "type": "string", "description": "Inline modeling script expression." },
-                { "name": "--out", "short": "-o", "type": "path", "required": true, "description": "Output PNG file path." },
-                { "name": "--size", "type": "integer", "default": 512, "description": "Pixel size per image." },
-                { "name": "--view", "type": "string", "values": ["quad", "iso", "front", "right", "top", "back", "left", "bottom"], "default": "quad", "description": "Studio PNG camera view." },
-                { "name": "--scene", "type": "boolean", "default": false, "description": "Composite all public scene parts." },
-                { "name": "--dialect", "short": "-d", "type": "string", "values": ["pipe", "compact"], "default": "pipe", "description": "Script syntax dialect." },
-                { "name": "--strict", "type": "boolean", "default": true, "description": "Enforce strict manifold invariants." },
-                { "name": "--no-strict", "type": "boolean", "default": false, "description": "Disable strict topological rollbacks." },
-                { "name": "--unit", "short": "-u", "type": "string", "values": ["mm", "cm", "m", "in"], "default": "mm", "description": "Override modeling length unit." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
-            ],
-            "examples": ["mmcad render -e \"b = box(20, 20, 10)\" --out preview.png --json"]
-        }),
-        json!({
-            "name": "draw",
-            "summary": "Evaluate a script and export a dimensioned orthographic SVG engineering blueprint.",
-            "args": [
-                { "name": "input", "required": false, "description": "Script file path or '-' for stdin (omit when using -e/--expr)." }
-            ],
-            "flags": [
-                { "name": "--expr", "short": "-e", "type": "string", "description": "Inline modeling script expression." },
-                { "name": "--out", "short": "-o", "type": "path", "required": true, "description": "Output SVG file path." },
-                { "name": "--scene", "type": "boolean", "default": false, "description": "Composite all public scene parts." },
-                { "name": "--dialect", "short": "-d", "type": "string", "values": ["pipe", "compact"], "default": "pipe", "description": "Script syntax dialect." },
-                { "name": "--strict", "type": "boolean", "default": true, "description": "Enforce strict manifold invariants." },
-                { "name": "--no-strict", "type": "boolean", "default": false, "description": "Disable strict topological rollbacks." },
-                { "name": "--unit", "short": "-u", "type": "string", "values": ["mm", "cm", "m", "in"], "default": "mm", "description": "Override modeling length unit." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
-            ],
-            "examples": ["mmcad draw -e \"b = box(20, 20, 10)\" --out blueprint.svg --json"]
-        }),
-        json!({
-            "name": "spec",
-            "summary": "Print Forma-Pipe or Forma-DSL modeling specification, topic guide, or formal GBNF grammar.",
-            "args": [
-                { "name": "topic", "required": false, "description": "Optional topic name (deform, curves, uv, remesh, scene, print)." }
-            ],
-            "flags": [
-                { "name": "--dialect", "short": "-d", "type": "string", "values": ["pipe", "compact"], "default": "pipe", "description": "Language dialect specification." },
-                { "name": "--topic", "short": "-t", "type": "string", "values": ["deform", "curves", "uv", "remesh", "scene", "print"], "description": "On-demand domain topic guide." },
-                { "name": "--gbnf", "type": "boolean", "default": false, "description": "Emit formal GBNF grammar for constrained decoding." },
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit single JSON envelope containing the spec string." }
-            ],
-            "examples": ["mmcad spec --json", "mmcad spec --topic print --json"]
-        }),
-        json!({
-            "name": "version",
-            "summary": "Print CLI version metadata.",
-            "args": [],
-            "flags": [
-                { "name": "--json", "type": "boolean", "default": false, "description": "Emit JSON version metadata." }
-            ],
-            "examples": ["mmcad version --json"]
-        }),
-    ];
-    json!({
-        "ok": true,
-        "exit_code": EXIT_OK,
-        "tool": "mmcad",
-        "schema_version": "1.0.0",
-        "version": VERSION,
-        "license": "MIT",
-        "exit_codes": {
-            "0": "success / all requested checks passed",
-            "1": "usage/CLI argument error, file I/O error, or parse/evaluation runtime error",
-            "2": "geometry invariant (--strict) or 3D-printing DFM gate failure"
-        },
-        "units": ["mm", "cm", "m", "in"],
-        "default_unit": "mm",
-        "dialects": ["pipe", "compact"],
-        "default_dialect": "pipe",
-        "export_formats": ["glb", "3mf", "step", "stp", "stl", "obj", "png", "svg", "blend"],
-        "import_formats": ["glb", "3mf", "stl", "obj"],
-        "commands": commands
-    })
+    let mut v: Value = serde_json::from_str(SCHEMA_JSON_TEMPLATE).expect("valid schema json");
+    v["version"] = Value::String(VERSION.to_string());
+    v
 }
 
 fn cmd_schema(args: &[String], bin: &str, as_json: bool) {
@@ -509,7 +347,12 @@ fn cmd_spec(args: &[String], bin: &str, as_json: bool) {
     }
 }
 
-fn export_with_blend_bridge(scene: &Scene, out: &Path, export_scene: bool) -> Result<(), String> {
+fn export_with_blend_bridge(
+    scene: &Scene,
+    out: &Path,
+    export_scene: bool,
+    quantize: bool,
+) -> Result<(), String> {
     let ext = out
         .extension()
         .and_then(|s| s.to_str())
@@ -518,10 +361,14 @@ fn export_with_blend_bridge(scene: &Scene, out: &Path, export_scene: bool) -> Re
     if ext == "blend" {
         let tmp_glb = out.with_extension("tmp_forma.glb");
         if export_scene {
-            let bytes = scene.export_scene_glb_bytes(true).map_err(|e| e.to_string())?;
+            let (bytes, _) = scene
+                .export_scene_glb_with_opts(true, scene.unit, quantize)
+                .map_err(|e| e.to_string())?;
             std::fs::write(&tmp_glb, bytes).map_err(|e| e.to_string())?;
         } else {
-            scene.export(&tmp_glb, None).map_err(|e| e.to_string())?;
+            scene
+                .export_with_opts(&tmp_glb, None, scene.unit, quantize)
+                .map_err(|e| e.to_string())?;
         }
         let blender = std::env::var("BLENDER_BIN")
             .unwrap_or_else(|_| "/Applications/Blender.app/Contents/MacOS/Blender".into());
@@ -546,14 +393,19 @@ fn export_with_blend_bridge(scene: &Scene, out: &Path, export_scene: bool) -> Re
         Ok(())
     } else if export_scene {
         if ext == "glb" {
-            let bytes = scene.export_scene_glb_bytes(true).map_err(|e| e.to_string())?;
+            let (bytes, _) = scene
+                .export_scene_glb_with_opts(true, scene.unit, quantize)
+                .map_err(|e| e.to_string())?;
             std::fs::write(out, bytes).map_err(|e| e.to_string())
         } else {
             let merged = scene.all_parts_merged().map_err(|e| e.to_string())?;
             forma_core::export::export_mesh_with_unit(&merged, out, scene.unit)
         }
     } else {
-        scene.export(out, None).map(|_| ()).map_err(|e| e.to_string())
+        scene
+            .export_with_opts(out, None, scene.unit, quantize)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -606,6 +458,7 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     let mut dialect = Dialect::Pipe;
     let mut strict = true;
     let mut export_scene = false;
+    let mut quantize = false;
     let mut cli_unit: Option<LengthUnit> = None;
     let mut print_check = mode == ScriptMode::Check;
     let mut min_wall_mm: f64 = 0.8;
@@ -702,6 +555,13 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
                     exit_error(as_json, EXIT_ERROR, "--scene does not take a value");
                 }
                 export_scene = true;
+                i += 1;
+            }
+            "--quantize" if mode == ScriptMode::Eval => {
+                if inline.is_some() {
+                    exit_error(as_json, EXIT_ERROR, "--quantize does not take a value");
+                }
+                quantize = true;
                 i += 1;
             }
             "--out" | "-o" if mode != ScriptMode::Check => {
@@ -811,7 +671,7 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
             if let Err(e) = res {
                 exit_error(as_json, EXIT_ERROR, &format!("draw failed: {e}"));
             }
-        } else if let Err(e) = export_with_blend_bridge(&scene, out, export_scene) {
+        } else if let Err(e) = export_with_blend_bridge(&scene, out, export_scene, quantize) {
             exit_error(as_json, EXIT_ERROR, &format!("export failed: {e}"));
         }
     }
@@ -863,19 +723,17 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     }
 
     let dfm_report: Option<PrintCheckReport> = if print_check {
-        let mesh_res = if export_scene {
-            scene.all_parts_merged()
-        } else {
-            scene.merged_mesh(None)
-        };
-        let mesh = mesh_res.unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e.to_string()));
         let cfg = PrintCheckConfig {
             unit: scene.unit,
             min_wall_mm,
             max_overhang_deg,
             bed_mm,
         };
-        Some(check_printability(&mesh, &cfg))
+        Some(
+            scene
+                .check_scene_printability(export_scene, None, &cfg)
+                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e.to_string())),
+        )
     } else {
         None
     };
@@ -1235,7 +1093,7 @@ pub fn run() {
         "version" | "--version" | "-V" => cmd_version(&args[1..], bin, as_json),
         "spec" => cmd_spec(&args[1..], bin, as_json),
         "eval" => cmd_script(ScriptMode::Eval, &args[1..], bin, as_json),
-        "check" => cmd_script(ScriptMode::Check, &args[1..], bin, as_json),
+        "check" | "lint" => cmd_script(ScriptMode::Check, &args[1..], bin, as_json),
         "render" => cmd_script(ScriptMode::Render, &args[1..], bin, as_json),
         "draw" => cmd_script(ScriptMode::Draw, &args[1..], bin, as_json),
         "inspect" => cmd_inspect(&args[1..], bin, as_json),

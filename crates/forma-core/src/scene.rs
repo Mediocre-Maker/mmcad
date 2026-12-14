@@ -3,7 +3,7 @@
 
 use crate::boolean::{boolean_op, BoolOp};
 use crate::dfm::{check_printability, PrintCheckConfig, PrintCheckReport};
-use crate::export::{export_mesh_with_unit, LengthUnit};
+use crate::export::LengthUnit;
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -43,6 +43,8 @@ struct PartEntry {
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PartEntry>>,
+    consumed_in_bool: Vec<String>,
+    scene_intents: Vec<String>,
     op_counter: u32,
     unit: LengthUnit,
 }
@@ -74,6 +76,8 @@ pub struct Scene {
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
+    consumed_in_bool: Vec<String>,
+    pub scene_intents: Vec<String>,
 }
 
 impl Default for Scene {
@@ -98,7 +102,53 @@ impl Scene {
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
+            consumed_in_bool: Vec::new(),
+            scene_intents: Vec::new(),
         }
+    }
+
+    pub fn mark_part_consumed(&mut self, name: &str) {
+        if self.parts.contains_key(name) && !self.consumed_in_bool.iter().any(|s| s == name) {
+            self.consumed_in_bool.push(name.to_string());
+        }
+    }
+
+    pub fn part_name_for_arc(&self, arc: &Arc<PolyMesh>) -> Option<String> {
+        self.parts
+            .iter()
+            .find(|(_, e)| Arc::ptr_eq(&e.mesh, arc))
+            .map(|(k, _)| k.clone())
+    }
+
+    pub fn mark_part_consumed_arc(&mut self, arc: &Arc<PolyMesh>) {
+        if let Some(name) = self.part_name_for_arc(arc) {
+            self.mark_part_consumed(&name);
+        }
+    }
+
+    pub fn add_part_intent(&mut self, part: &str, note: &str) -> Result<Arc<PolyMesh>, SceneError> {
+        if !self.parts.contains_key(part) {
+            return Err(SceneError::UnknownPart(part.to_string(), self.part_list_str()));
+        }
+        let entry = self.parts.get_mut(part).unwrap();
+        let entry_mut = Arc::make_mut(entry);
+        Arc::make_mut(&mut entry_mut.mesh).add_intent(note);
+        Ok(Arc::clone(&entry_mut.mesh))
+    }
+
+    pub fn add_scene_intent(&mut self, note: &str) {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() && !self.scene_intents.iter().any(|s| s == trimmed) {
+            self.scene_intents.push(trimmed.to_string());
+        }
+    }
+
+    pub fn active_assembly_parts(&self) -> Vec<(&str, &PolyMesh)> {
+        self.parts
+            .iter()
+            .filter(|(n, _)| !n.starts_with('_') && !self.consumed_in_bool.iter().any(|c| c == *n))
+            .map(|(n, e)| (n.as_str(), e.mesh.as_ref()))
+            .collect()
     }
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
@@ -209,6 +259,23 @@ impl Scene {
         crate::render::write_blueprint_svg(&mesh, "forma_scene", path).map_err(SceneError::OpFailed)
     }
 
+    /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing),
+    /// optional `KHR_mesh_quantization`, and material disambiguation warnings.
+    pub fn export_scene_glb_with_opts(
+        &self,
+        yup: bool,
+        unit: LengthUnit,
+        quantize: bool,
+    ) -> Result<(Vec<u8>, Vec<String>), SceneError> {
+        let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
+            .parts
+            .iter()
+            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
+            .collect();
+        crate::export::write_scene_glb_bytes_with_opts(&nodes, yup, unit, quantize)
+            .map_err(SceneError::OpFailed)
+    }
+
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
     /// scaled from `unit` into meters, returning any material disambiguation warnings.
     pub fn export_scene_glb_with_warnings(
@@ -216,12 +283,7 @@ impl Scene {
         yup: bool,
         unit: LengthUnit,
     ) -> Result<(Vec<u8>, Vec<String>), SceneError> {
-        let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
-            .parts
-            .iter()
-            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
-            .collect();
-        crate::export::write_scene_glb_bytes_with_warnings(&nodes, yup, unit).map_err(SceneError::OpFailed)
+        self.export_scene_glb_with_opts(yup, unit, false)
     }
 
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
@@ -257,6 +319,8 @@ impl Scene {
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
+            consumed_in_bool: self.consumed_in_bool.clone(),
+            scene_intents: self.scene_intents.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
         });
@@ -275,6 +339,8 @@ impl Scene {
             name.to_string(),
             SceneSnapshot {
                 parts: self.parts.clone(),
+                consumed_in_bool: self.consumed_in_bool.clone(),
+                scene_intents: self.scene_intents.clone(),
                 op_counter: self.op_counter,
                 unit: self.unit,
             },
@@ -289,6 +355,8 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
         self.push_undo();
         self.parts = snap.parts;
+        self.consumed_in_bool = snap.consumed_in_bool;
+        self.scene_intents = snap.scene_intents;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -297,6 +365,8 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.consumed_in_bool = snap.consumed_in_bool;
+        self.scene_intents = snap.scene_intents;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -307,8 +377,12 @@ impl Scene {
         self.op_counter
     }
 
-    pub fn set_part(&mut self, name: impl Into<String>, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
-        let name = name.into();
+    pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
+        self.set_part_inner(name.into(), mesh)
+    }
+
+    #[inline(never)]
+    fn set_part_inner(&mut self, name: String, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has {} faces, exceeding safety budget ({})",
@@ -363,6 +437,7 @@ impl Scene {
                 });
             }
         }
+        self.consumed_in_bool.retain(|s| s != &name);
         self.last_modified = Some(name.clone());
         self.parts.insert(
             name,
@@ -381,6 +456,7 @@ impl Scene {
     }
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
+        self.consumed_in_bool.retain(|s| s != name);
         self.parts
             .remove(name)
             .map(|_| ())
@@ -498,47 +574,68 @@ impl Scene {
         let a = Arc::clone(self.get_part(target)?);
         let b = Arc::clone(self.get_part(other)?);
         let op = self.next_op();
-        let res = boolean_op(&a, &b, op_kind, Some(other), op).map_err(SceneError::OpFailed)?;
+        let mut res = boolean_op(&a, &b, op_kind, Some(other), op).map_err(SceneError::OpFailed)?;
+        for s in &a.intents {
+            res.add_intent(s);
+        }
+        if op_kind == BoolOp::Union {
+            for s in &b.intents {
+                res.add_intent(s);
+            }
+        }
         let inv = self.set_part(target, res)?;
-        if !keep_other && target != other {
-            self.parts.remove(other);
+        if target != other {
+            if !keep_other {
+                self.parts.remove(other);
+                self.consumed_in_bool.retain(|s| s != other);
+            } else {
+                self.mark_part_consumed(other);
+            }
         }
         Ok(inv)
+    }
+
+    #[inline(never)]
+    fn set_part_preserving(&mut self, target: &str, mut res: PolyMesh, from: &PolyMesh) -> Result<MeshInvariants, SceneError> {
+        for s in &from.intents {
+            res.add_intent(s);
+        }
+        self.set_part_inner(target.to_string(), res)
     }
 
     pub fn extrude(&mut self, target: &str, sel: &FaceSelector, dist: f64, dir: Option<Vec3>) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::extrude_faces(&m, sel, dist, dir, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn inset(&mut self, target: &str, sel: &FaceSelector, amount: f64, depth: f64) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::inset_faces(&m, sel, amount, depth, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn bevel(&mut self, target: &str, sel: &EdgeSelector, width: f64, segments: usize) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::bevel_edges(&m, sel, width, segments, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn subsurf(&mut self, target: &str, levels: usize) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::subsurf_catmull_clark(&m, levels, op);
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn shell(&mut self, target: &str, thickness: f64, open_top: bool) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::shell_solid(&m, thickness, open_top, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn transform(&mut self, target: &str, translate: Vec3, rotate_deg: Vec3, scale: Vec3) -> Result<MeshInvariants, SceneError> {
@@ -583,21 +680,21 @@ impl Scene {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::mirror_mesh(&m, axis, union_with_orig, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn array_linear(&mut self, target: &str, count: usize, step: Vec3, union_all: bool) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::array_linear(&m, count, step, union_all, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     pub fn array_radial(&mut self, target: &str, count: usize, union_all: bool) -> Result<MeshInvariants, SceneError> {
         let m = Arc::clone(self.get_part(target)?);
         let op = self.next_op();
         let res = ops::array_radial(&m, count, union_all, op).map_err(SceneError::OpFailed)?;
-        self.set_part(target, res)
+        self.set_part_preserving(target, res, &m)
     }
 
     /// Return the requested part, or the last modified part (avoiding exporting leaked temp operands).
@@ -632,10 +729,20 @@ impl Scene {
         Ok(out)
     }
 
-    pub fn export_with_unit(&self, path: &Path, part_opt: Option<&str>, unit: LengthUnit) -> Result<MeshInvariants, SceneError> {
+    pub fn export_with_opts(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        unit: LengthUnit,
+        quantize: bool,
+    ) -> Result<MeshInvariants, SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
-        export_mesh_with_unit(&mesh, path, unit).map_err(SceneError::OpFailed)?;
+        crate::export::export_mesh_with_opts(&mesh, path, unit, quantize).map_err(SceneError::OpFailed)?;
         Ok(MeshInvariants::compute(&mesh))
+    }
+
+    pub fn export_with_unit(&self, path: &Path, part_opt: Option<&str>, unit: LengthUnit) -> Result<MeshInvariants, SceneError> {
+        self.export_with_opts(path, part_opt, unit, false)
     }
 
     pub fn export(&self, path: &Path, part_opt: Option<&str>) -> Result<MeshInvariants, SceneError> {
@@ -644,8 +751,31 @@ impl Scene {
 
     /// Run 3D-printing DFM checks on the specified part or latest scene part.
     pub fn check_printability(&self, part_opt: Option<&str>, config: &PrintCheckConfig) -> Result<PrintCheckReport, SceneError> {
+        let label = part_opt.or_else(|| self.last_part_name()).unwrap_or("part");
         let mesh = self.merged_mesh(part_opt)?;
-        Ok(check_printability(&mesh, config))
+        let mut rep = check_printability(&mesh, config);
+        crate::dfm::apply_mesh_intent_suppression(&mut rep, &mesh, &self.scene_intents, label);
+        Ok(rep)
+    }
+
+    /// Run DFM checks across the active assembly (respecting `consumed_in_bool` and `intent(...)` tags).
+    pub fn check_scene_printability(
+        &self,
+        export_scene: bool,
+        part_opt: Option<&str>,
+        config: &PrintCheckConfig,
+    ) -> Result<PrintCheckReport, SceneError> {
+        if part_opt.is_some() {
+            return self.check_printability(part_opt, config);
+        }
+        let active = self.active_assembly_parts();
+        if active.is_empty() {
+            return self.check_printability(None, config);
+        }
+        if !export_scene && active.len() == 1 {
+            return self.check_printability(Some(active[0].0), config);
+        }
+        Ok(crate::dfm::check_assembly_printability(&active, &self.scene_intents, config))
     }
 
     /// Build a compact (~80-150 token) spatial & topological observation of the scene.

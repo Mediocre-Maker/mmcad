@@ -91,8 +91,10 @@ EOF
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
-- **Materials & Spatial Queries:**
+- **Materials & Engineering Annotations:**
   - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` (`color` takes sRGB `[0..1]`, automatically converted via IEC 61966-2-1 to linear glTF 2.0 `baseColorFactor`; `--scene` deduplicates identical materials and warns + disambiguates conflicting same-name materials)
+  - `intent("press-fit"|"snap-fit"|"thread", with=part)` — declare intended assembly interference so `check`/`lint`/`--print-check` suppresses expected pairwise overlap while catching unintended collisions
+  - `--quantize` (`eval` CLI / `exportMesh`) — opt-in `KHR_mesh_quantization` `.glb` output (`u16` positions, `i8` normals, `u16` UVs); `Native == WASM` deterministic math produces bit-identical `.glb` bytes across native and WASM
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
   - `clearance(a, b)` — returns exact minimum 3D distance between parts `a` and `b`.
 

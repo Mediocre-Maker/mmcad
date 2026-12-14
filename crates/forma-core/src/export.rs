@@ -4,8 +4,8 @@
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -17,9 +17,9 @@ pub fn srgb_to_linear_f32(c: f32) -> f32 {
     let lin = if x <= 0.04045 {
         x / 12.92
     } else {
-        ((x + 0.055) / 1.055).powf(2.4)
+        crate::det_math::powf((x + 0.055) / 1.055, 2.4)
     };
-    lin.clamp(0.0, 1.0) as f32
+    crate::det_math::canon_f32(lin.clamp(0.0, 1.0) as f32)
 }
 
 /// Convert one linear light channel in `[0, 1]` to sRGB using IEC 61966-2-1.
@@ -29,9 +29,9 @@ pub fn linear_to_srgb_f32(l: f32) -> f32 {
     let srgb = if x <= 0.0031308 {
         x * 12.92
     } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
+        1.055 * crate::det_math::powf(x, 1.0 / 2.4) - 0.055
     };
-    srgb.clamp(0.0, 1.0) as f32
+    crate::det_math::canon_f32(srgb.clamp(0.0, 1.0) as f32)
 }
 
 /// Convert an sRGB `[r, g, b, a]` color to glTF 2.0 linear `baseColorFactor` (alpha preserved linearly).
@@ -210,31 +210,130 @@ fn triplanar_uv(p: Vec3, n: Vec3) -> [f32; 2] {
     let ay = n.y.abs();
     let az = n.z.abs();
     if az >= ax && az >= ay {
-        [p.x as f32, p.y as f32]
+        [crate::det_math::canon_f32(p.x as f32), crate::det_math::canon_f32(p.y as f32)]
     } else if ax >= ay {
-        [p.y as f32, p.z as f32]
+        [crate::det_math::canon_f32(p.y as f32), crate::det_math::canon_f32(p.z as f32)]
     } else {
-        [p.x as f32, p.z as f32]
+        [crate::det_math::canon_f32(p.x as f32), crate::det_math::canon_f32(p.z as f32)]
     }
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
-/// scaling vertex positions from `unit` into meters per glTF 2.0 specification.
-pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -> Result<Vec<u8>, String> {
+struct GlbTables {
+    bviews: String,
+    bv_count: usize,
+    accessors: String,
+    acc_count: usize,
+}
+
+impl GlbTables {
+    fn new() -> Self {
+        Self {
+            bviews: String::new(),
+            bv_count: 0,
+            accessors: String::new(),
+            acc_count: 0,
+        }
+    }
+}
+
+#[inline]
+fn push_comma(s: &mut String) {
+    if !s.is_empty() {
+        s.push(',');
+    }
+}
+
+#[inline]
+fn json_str(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+#[inline(never)]
+fn push_bv(t: &mut GlbTables, off: usize, len: usize, stride: usize, target: u32) -> usize {
+    let id = t.bv_count;
+    t.bv_count += 1;
+    push_comma(&mut t.bviews);
+    let _ = write!(t.bviews, "{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{len}");
+    if stride > 0 {
+        let _ = write!(t.bviews, ",\"byteStride\":{stride}");
+    }
+    let _ = write!(t.bviews, ",\"target\":{target}}}");
+    id
+}
+
+#[inline(never)]
+fn push_acc(
+    t: &mut GlbTables,
+    bv: usize,
+    ctype: u32,
+    norm: bool,
+    count: usize,
+    kind: &str,
+    minmax: Option<(&str, &str)>,
+) -> usize {
+    let id = t.acc_count;
+    t.acc_count += 1;
+    push_comma(&mut t.accessors);
+    let _ = write!(t.accessors, "{{\"bufferView\":{bv},\"componentType\":{ctype}");
+    if norm {
+        t.accessors.push_str(",\"normalized\":true");
+    }
+    let _ = write!(t.accessors, ",\"count\":{count},\"type\":\"{kind}\"");
+    if let Some((min_s, max_s)) = minmax {
+        let _ = write!(t.accessors, ",\"min\":[{min_s}],\"max\":[{max_s}]");
+    }
+    t.accessors.push('}');
+    id
+}
+
+struct EncodedGlbMesh {
+    prims_json: String,
+    bmin: [f64; 3],
+    q_scale: f64,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_glb_mesh_data(
+    mesh: &PolyMesh,
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+    force_weld: bool,
+    bin: &mut Vec<u8>,
+    tables: &mut GlbTables,
+    mat_reg: &mut GltfMaterialRegistry,
+) -> Result<EncodedGlbMesh, String> {
     let scale = unit.to_meters();
-    let conv_pos = |p: Vec3| -> [f32; 3] {
+    let conv_pos_f64 = |p: Vec3| -> [f64; 3] {
         let sp = p * scale;
         if yup {
-            [sp.x as f32, sp.z as f32, (-sp.y) as f32]
+            [
+                crate::det_math::canon_f64(sp.x),
+                crate::det_math::canon_f64(sp.z),
+                crate::det_math::canon_f64(-sp.y),
+            ]
         } else {
-            sp.to_f32_array()
+            [
+                crate::det_math::canon_f64(sp.x),
+                crate::det_math::canon_f64(sp.y),
+                crate::det_math::canon_f64(sp.z),
+            ]
         }
     };
-    let conv_dir = |n: Vec3| -> [f32; 3] {
+    let conv_dir_f64 = |n: Vec3| -> [f64; 3] {
         if yup {
-            [n.x as f32, n.z as f32, (-n.y) as f32]
+            [
+                crate::det_math::canon_f64(n.x),
+                crate::det_math::canon_f64(n.z),
+                crate::det_math::canon_f64(-n.y),
+            ]
         } else {
-            n.to_f32_array()
+            [
+                crate::det_math::canon_f64(n.x),
+                crate::det_math::canon_f64(n.y),
+                crate::det_math::canon_f64(n.z),
+            ]
         }
     };
 
@@ -242,19 +341,22 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_tris * 3);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_tris * 3);
+    let mut positions: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
+    let mut normals: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
+    let mut uvs: Vec<[f64; 2]> = Vec::with_capacity(est_tris * 3);
     let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
     if num_groups == 1 {
         group_indices[0].reserve(est_tris * 3);
     }
 
-    let mut bmin = [f32::INFINITY; 3];
-    let mut bmax = [f32::NEG_INFINITY; 3];
+    let mut bmin = [f64::INFINITY; 3];
+    let mut bmax = [f64::NEG_INFINITY; 3];
+    let mut uv_min = [f64::INFINITY; 2];
+    let mut uv_max = [f64::NEG_INFINITY; 2];
 
-    let use_weld = mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut vert_cache: BTreeMap<([i64; 3], [i32; 3], [i32; 2]), u32> = BTreeMap::new();
+    let use_weld =
+        force_weld || mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
+    let mut vert_cache: HashMap<([i64; 3], [i32; 3], [i32; 2]), u32> = HashMap::new();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
@@ -267,18 +369,41 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
             for ci in [ca, cb, cc] {
                 let vi = f.verts[ci];
                 let v = mesh.verts[vi];
-                let p = conv_pos(v);
-                let n = conv_dir(cn[ci]);
-                let uv = if has_face_uvs { f.uvs[ci] } else { triplanar_uv(v * scale, raw_n) };
+                let p = conv_pos_f64(v);
+                let n = conv_dir_f64(cn[ci]);
+                let uv_f32 = if has_face_uvs {
+                    [
+                        crate::det_math::canon_f32(f.uvs[ci][0]),
+                        crate::det_math::canon_f32(f.uvs[ci][1]),
+                    ]
+                } else {
+                    triplanar_uv(v * scale, raw_n)
+                };
+                let uv = [uv_f32[0] as f64, uv_f32[1] as f64];
                 for k in 0..3 {
                     bmin[k] = bmin[k].min(p[k]);
                     bmax[k] = bmax[k].max(p[k]);
                 }
+                for k in 0..2 {
+                    uv_min[k] = uv_min[k].min(uv[k]);
+                    uv_max[k] = uv_max[k].max(uv[k]);
+                }
                 if use_weld {
                     let key = (
-                        [(p[0] as f64 * 1e6).round() as i64, (p[1] as f64 * 1e6).round() as i64, (p[2] as f64 * 1e6).round() as i64],
-                        [(n[0] * 1e4).round() as i32, (n[1] * 1e4).round() as i32, (n[2] * 1e4).round() as i32],
-                        [(uv[0] * 1e5).round() as i32, (uv[1] * 1e5).round() as i32],
+                        [
+                            (p[0] * 1e6).round() as i64,
+                            (p[1] * 1e6).round() as i64,
+                            (p[2] * 1e6).round() as i64,
+                        ],
+                        [
+                            (n[0] * 1e4).round() as i32,
+                            (n[1] * 1e4).round() as i32,
+                            (n[2] * 1e4).round() as i32,
+                        ],
+                        [
+                            (uv[0] * 1e5).round() as i32,
+                            (uv[1] * 1e5).round() as i32,
+                        ],
                     );
                     let idx = *vert_cache.entry(key).or_insert_with(|| {
                         let id = positions.len() as u32;
@@ -303,145 +428,430 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
         return Err("cannot export empty mesh to GLB".into());
     }
 
-    // Build BIN chunk: positions | normals | uvs | indices_group_0 | indices_group_1 ...
-    let pos_bytes_len = positions.len() * 12;
-    let nrm_bytes_len = normals.len() * 12;
-    let uv_bytes_len = uvs.len() * 8;
-    let total_idx_count: usize = group_indices.iter().map(|g| g.len()).sum();
-    let mut bin = Vec::with_capacity(pos_bytes_len + nrm_bytes_len + uv_bytes_len + total_idx_count * 4 + 8);
-    for p in &positions {
-        bin.extend_from_slice(&p[0].to_le_bytes());
-        bin.extend_from_slice(&p[1].to_le_bytes());
-        bin.extend_from_slice(&p[2].to_le_bytes());
-    }
-    let nrm_offset = bin.len();
-    for n in &normals {
-        bin.extend_from_slice(&n[0].to_le_bytes());
-        bin.extend_from_slice(&n[1].to_le_bytes());
-        bin.extend_from_slice(&n[2].to_le_bytes());
-    }
-    let uv_offset = bin.len();
-    for uv in &uvs {
-        bin.extend_from_slice(&uv[0].to_le_bytes());
-        bin.extend_from_slice(&uv[1].to_le_bytes());
-    }
-
-    // Emit index slices for each non-empty material group
-    let mut idx_views: Vec<(usize, usize, usize, usize)> = Vec::new(); // (gid, byte_offset, byte_len, count)
-    for (gid, idxs) in group_indices.iter().enumerate() {
-        if idxs.is_empty() {
-            continue;
-        }
-        let off = bin.len();
-        for &i in idxs {
-            bin.extend_from_slice(&i.to_le_bytes());
-        }
-        idx_views.push((gid, off, idxs.len() * 4, idxs.len()));
-    }
     while bin.len() % 4 != 0 {
         bin.push(0);
     }
 
-    // Direct JSON serialization (zero serde_json::Value DOM allocation)
-    let mut prims_json = String::new();
-    let mut bviews_json = format!(
-        r#"{{"buffer":0,"byteOffset":0,"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}},{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34962}}"#,
-        pos_bytes_len, nrm_offset, nrm_bytes_len, uv_offset, uv_bytes_len
-    );
-    let mut accs_json = format!(
-        r#"{{"bufferView":0,"componentType":5126,"count":{},"type":"VEC3","min":[{},{},{}],"max":[{},{},{}]}},{{"bufferView":1,"componentType":5126,"count":{},"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":{},"type":"VEC2"}}"#,
-        positions.len(),
-        bmin[0], bmin[1], bmin[2],
-        bmax[0], bmax[1], bmax[2],
-        normals.len(),
-        uvs.len(),
-    );
-
-    let mut mat_reg = GltfMaterialRegistry::default();
-    for (k, &(gid, off, blen, cnt)) in idx_views.iter().enumerate() {
-        let bv_idx = 3 + k;
-        let acc_idx = 3 + k;
-        bviews_json.push_str(&format!(
-            r#",{{"buffer":0,"byteOffset":{},"byteLength":{},"target":34963}}"#,
-            off, blen
-        ));
-        accs_json.push_str(&format!(
-            r#",{{"bufferView":{},"componentType":5125,"count":{},"type":"SCALAR"}}"#,
-            bv_idx, cnt
-        ));
-        if k > 0 {
-            prims_json.push(',');
-        }
-        if has_mats {
-            let mslot = mat_reg.register(&mesh.materials[gid]);
-            prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{},"material":{},"mode":4}}"#,
-                acc_idx, mslot
-            ));
+    let (pos_acc, nrm_acc, uv_acc, q_scale) = if quantize {
+        let max_ext = (bmax[0] - bmin[0])
+            .max(bmax[1] - bmin[1])
+            .max(bmax[2] - bmin[2]);
+        let q_scale = if max_ext > 1e-12 {
+            max_ext / 65535.0
         } else {
-            prims_json.push_str(&format!(
-                r#"{{"attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},"indices":{},"mode":4}}"#,
-                acc_idx
-            ));
-        }
-    }
-
-    let mats_json = if !mat_reg.entries.is_empty() {
-        let mut s = String::from(r#","materials":["#);
-        for (i, (name, col, metallic, roughness)) in mat_reg.entries.iter().enumerate() {
-            if i > 0 {
-                s.push(',');
+            1.0
+        };
+        let mut qmin = [u16::MAX; 3];
+        let mut qmax = [0u16; 3];
+        let pos_off = bin.len();
+        for p in &positions {
+            let mut q = [0u16; 3];
+            if max_ext > 1e-12 {
+                for k in 0..3 {
+                    q[k] = ((p[k] - bmin[k]) / q_scale).round().clamp(0.0, 65535.0) as u16;
+                }
             }
-            let escaped_name = serde_json::to_string(name).map_err(|e| e.to_string())?;
-            s.push_str(&format!(
-                r#"{{"name":{},"pbrMetallicRoughness":{{"baseColorFactor":[{},{},{},{}],"metallicFactor":{},"roughnessFactor":{}}}}}"#,
-                escaped_name,
-                col[0], col[1], col[2], col[3],
-                metallic, roughness
-            ));
+            for k in 0..3 {
+                qmin[k] = qmin[k].min(q[k]);
+                qmax[k] = qmax[k].max(q[k]);
+                bin.extend_from_slice(&q[k].to_le_bytes());
+            }
+            bin.extend_from_slice(&0u16.to_le_bytes());
         }
-        s.push(']');
-        s
+        let pos_bv = push_bv(tables, pos_off, positions.len() * 8, 8, 34962);
+        let min_s = format!("{},{},{}", qmin[0], qmin[1], qmin[2]);
+        let max_s = format!("{},{},{}", qmax[0], qmax[1], qmax[2]);
+        let pos_acc = push_acc(tables, pos_bv, 5123, false, positions.len(), "VEC3", Some((&min_s, &max_s)));
+
+        let nrm_off = bin.len();
+        for n in &normals {
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let nu = if nl > 1e-15 {
+                [n[0] / nl, n[1] / nl, n[2] / nl]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            for k in 0..3 {
+                let qn = (nu[k] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                bin.push(qn as u8);
+            }
+            bin.push(0);
+        }
+        let nrm_bv = push_bv(tables, nrm_off, normals.len() * 4, 4, 34962);
+        let nrm_acc = push_acc(tables, nrm_bv, 5120, true, normals.len(), "VEC3", None);
+
+        let mut uv_shift = [0.0f64; 2];
+        let mut uv_scale = [1.0f64; 2];
+        for c in 0..2 {
+            if uv_min[c] >= 0.0 && uv_max[c] <= 1.0 {
+                uv_shift[c] = 0.0;
+                uv_scale[c] = 1.0;
+            } else if uv_max[c] - uv_min[c] <= 1.0 {
+                let fl = uv_min[c].floor();
+                uv_shift[c] = if uv_max[c] - fl <= 1.0 { fl } else { uv_min[c] };
+                uv_scale[c] = 1.0;
+            } else {
+                uv_shift[c] = uv_min[c];
+                uv_scale[c] = (uv_max[c] - uv_min[c]).max(1e-12);
+            }
+        }
+        let uv_off = bin.len();
+        for uv in &uvs {
+            for c in 0..2 {
+                let u01 = ((uv[c] - uv_shift[c]) / uv_scale[c]).clamp(0.0, 1.0);
+                let qu = (u01 * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                bin.extend_from_slice(&qu.to_le_bytes());
+            }
+        }
+        let uv_bv = push_bv(tables, uv_off, uvs.len() * 4, 4, 34962);
+        let uv_acc = push_acc(tables, uv_bv, 5123, true, uvs.len(), "VEC2", None);
+        (pos_acc, nrm_acc, uv_acc, q_scale)
     } else {
-        String::new()
+        let pos_off = bin.len();
+        let mut bmin_f32 = [f32::INFINITY; 3];
+        let mut bmax_f32 = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for k in 0..3 {
+                let c = crate::det_math::canon_f32(p[k] as f32);
+                bmin_f32[k] = bmin_f32[k].min(c);
+                bmax_f32[k] = bmax_f32[k].max(c);
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_bv = push_bv(tables, pos_off, positions.len() * 12, 0, 34962);
+        let min_s = format!("{},{},{}", bmin_f32[0], bmin_f32[1], bmin_f32[2]);
+        let max_s = format!("{},{},{}", bmax_f32[0], bmax_f32[1], bmax_f32[2]);
+        let pos_acc = push_acc(tables, pos_bv, 5126, false, positions.len(), "VEC3", Some((&min_s, &max_s)));
+
+        let nrm_off = bin.len();
+        for n in &normals {
+            for k in 0..3 {
+                let c = crate::det_math::canon_f32(n[k] as f32);
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let nrm_bv = push_bv(tables, nrm_off, normals.len() * 12, 0, 34962);
+        let nrm_acc = push_acc(tables, nrm_bv, 5126, false, normals.len(), "VEC3", None);
+
+        let uv_off = bin.len();
+        for uv in &uvs {
+            for k in 0..2 {
+                let c = crate::det_math::canon_f32(uv[k] as f32);
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_bv = push_bv(tables, uv_off, uvs.len() * 8, 0, 34962);
+        let uv_acc = push_acc(tables, uv_bv, 5126, false, uvs.len(), "VEC2", None);
+        (pos_acc, nrm_acc, uv_acc, 1.0)
     };
 
-    let yup_flag = if yup { "true" } else { "false" };
-    let mut json_bytes = format!(
-        r#"{{"asset":{{"version":"2.0","generator":"forma-core 0.4","extras":{{"forma_yup":{},"forma_source_unit":"{}"}}}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"mesh":0,"name":"forma_mesh"}}],"meshes":[{{"name":"forma_mesh","primitives":[{}]}}]{},"buffers":[{{"byteLength":{}}}],"bufferViews":[{}],"accessors":[{}]}}"#,
-        yup_flag,
-        unit.as_str(),
+    let use_u16_idx = quantize && positions.len() <= 65535;
+    let mut prims_json = String::new();
+    for (gid, idxs) in group_indices.iter().enumerate() {
+        if idxs.is_empty() {
+            continue;
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let ioff = bin.len();
+        let (comp_type, blen) = if use_u16_idx {
+            for &ix in idxs {
+                bin.extend_from_slice(&(ix as u16).to_le_bytes());
+            }
+            (5123u32, idxs.len() * 2)
+        } else {
+            for &ix in idxs {
+                bin.extend_from_slice(&ix.to_le_bytes());
+            }
+            (5125u32, idxs.len() * 4)
+        };
+        let ibv = push_bv(tables, ioff, blen, 0, 34963);
+        let iacc = push_acc(tables, ibv, comp_type, false, idxs.len(), "SCALAR", None);
+        push_comma(&mut prims_json);
+        let _ = write!(
+            prims_json,
+            "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}}},\"indices\":{iacc},\"mode\":4"
+        );
+        if has_mats {
+            let mslot = mat_reg.register(&mesh.materials[gid]);
+            let _ = write!(prims_json, ",\"material\":{mslot}");
+        }
+        prims_json.push('}');
+    }
+
+    Ok(EncodedGlbMesh {
         prims_json,
-        mats_json,
-        bin.len(),
-        bviews_json,
-        accs_json,
-    )
-    .into_bytes();
+        bmin,
+        q_scale,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_glb_container(
+    yup: bool,
+    unit: LengthUnit,
+    nodes_json: &str,
+    node_count: usize,
+    meshes_json: &str,
+    tables: GlbTables,
+    mut bin: Vec<u8>,
+    mat_reg: &GltfMaterialRegistry,
+    quantize: bool,
+) -> Result<Vec<u8>, String> {
+    while bin.len() % 4 != 0 {
+        bin.push(0);
+    }
+    let mut js = String::with_capacity(1024);
+    let _ = write!(
+        js,
+        "{{\"asset\":{{\"version\":\"2.0\",\"generator\":\"forma-core 0.4\",\"extras\":{{\"forma_yup\":{},\"forma_source_unit\":\"{}\"}}}},\"scene\":0,\"scenes\":[{{\"nodes\":[",
+        yup,
+        unit.as_str()
+    );
+    for i in 0..node_count {
+        if i > 0 {
+            js.push(',');
+        }
+        let _ = write!(js, "{i}");
+    }
+    let _ = write!(
+        js,
+        "]}}],\"nodes\":[{nodes_json}],\"meshes\":[{meshes_json}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]",
+        tables.accessors,
+        tables.bviews,
+        bin.len()
+    );
+    if !mat_reg.entries.is_empty() {
+        js.push_str(",\"materials\":[");
+        for (i, (name, col, metallic, roughness)) in mat_reg.entries.iter().enumerate() {
+            if i > 0 {
+                js.push(',');
+            }
+            let _ = write!(
+                js,
+                "{{\"name\":{},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}],\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
+                json_str(name),
+                crate::det_math::canon_f32(col[0]),
+                crate::det_math::canon_f32(col[1]),
+                crate::det_math::canon_f32(col[2]),
+                crate::det_math::canon_f32(col[3]),
+                crate::det_math::canon_f32(*metallic),
+                crate::det_math::canon_f32(*roughness),
+            );
+        }
+        js.push(']');
+    }
+    if quantize {
+        js.push_str(",\"extensionsUsed\":[\"KHR_mesh_quantization\"],\"extensionsRequired\":[\"KHR_mesh_quantization\"]");
+    }
+    js.push('}');
+
+    let mut json_bytes = js.into_bytes();
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
     }
 
     let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
     let mut out = Vec::with_capacity(total_len);
-    // GLB Header
-    out.extend_from_slice(&0x46546C67u32.to_le_bytes()); // "glTF"
-    out.extend_from_slice(&2u32.to_le_bytes());          // version 2
+    out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+    out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&(total_len as u32).to_le_bytes());
-    // JSON Chunk
     out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // "JSON"
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
     out.extend_from_slice(&json_bytes);
-    // BIN Chunk
     out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x004E4942u32.to_le_bytes()); // "BIN\0"
+    out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
     out.extend_from_slice(&bin);
     Ok(out)
+}
+
+#[inline(never)]
+fn push_node_json(
+    out: &mut String,
+    name: &str,
+    mesh_idx: usize,
+    trans: Option<[f64; 3]>,
+    q_scale: Option<f64>,
+) {
+    push_comma(out);
+    let _ = write!(out, "{{\"name\":{},\"mesh\":{mesh_idx}", json_str(name));
+    if let Some(t) = trans {
+        let _ = write!(
+            out,
+            ",\"translation\":[{},{},{}]",
+            crate::det_math::canon_f64(t[0]),
+            crate::det_math::canon_f64(t[1]),
+            crate::det_math::canon_f64(t[2])
+        );
+    }
+    if let Some(qs) = q_scale {
+        let s = crate::det_math::canon_f64(qs);
+        let _ = write!(out, ",\"scale\":[{s},{s},{s}]");
+    }
+    out.push('}');
+}
+
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes with optional `KHR_mesh_quantization`,
+/// scaling vertex positions from `unit` into meters per glTF 2.0 specification.
+#[inline(never)]
+pub fn write_glb_bytes_with_opts(
+    mesh: &PolyMesh,
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<Vec<u8>, String> {
+    let mut bin = Vec::new();
+    let mut tables = GlbTables::new();
+    let mut mat_reg = GltfMaterialRegistry::default();
+    let enc = encode_glb_mesh_data(
+        mesh,
+        yup,
+        unit,
+        quantize,
+        false,
+        &mut bin,
+        &mut tables,
+        &mut mat_reg,
+    )?;
+
+    let mut nodes_json = String::new();
+    if quantize {
+        push_node_json(&mut nodes_json, "forma_mesh", 0, Some(enc.bmin), Some(enc.q_scale));
+    } else {
+        push_node_json(&mut nodes_json, "forma_mesh", 0, None, None);
+    }
+    let meshes_json = format!("{{\"name\":\"forma_mesh\",\"primitives\":[{}]}}", enc.prims_json);
+    finish_glb_container(yup, unit, &nodes_json, 1, &meshes_json, tables, bin, &mat_reg, quantize)
+}
+
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
+/// scaling vertex positions from `unit` into meters per glTF 2.0 specification.
+pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -> Result<Vec<u8>, String> {
+    write_glb_bytes_with_opts(mesh, yup, unit, false)
 }
 
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (assumes meter model coordinates).
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
     write_glb_bytes_with_unit(mesh, yup, LengthUnit::M)
+}
+
+/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
+/// optional `KHR_mesh_quantization`, and material disambiguation warnings.
+#[inline(never)]
+pub fn write_scene_glb_bytes_with_opts(
+    nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    if nodes.is_empty() {
+        return Err("cannot export empty scene to GLB".into());
+    }
+    let scale = unit.to_meters();
+    let conv_trans = |t: [f64; 3]| -> [f64; 3] {
+        if yup {
+            [
+                crate::det_math::canon_f64(t[0] * scale),
+                crate::det_math::canon_f64(t[2] * scale),
+                crate::det_math::canon_f64(-t[1] * scale),
+            ]
+        } else {
+            [
+                crate::det_math::canon_f64(t[0] * scale),
+                crate::det_math::canon_f64(t[1] * scale),
+                crate::det_math::canon_f64(t[2] * scale),
+            ]
+        }
+    };
+
+    let mut bin: Vec<u8> = Vec::new();
+    let mut tables = GlbTables::new();
+    let mut mat_reg = GltfMaterialRegistry::default();
+    let mut meshes_json = String::new();
+    let mut mesh_count = 0usize;
+    let mut mesh_ptr_map: HashMap<usize, (usize, [f64; 3], f64)> = HashMap::new();
+    let mut nodes_json = String::new();
+    let mut node_count = 0usize;
+
+    for &(node_name, arc_mesh, trans) in nodes {
+        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
+        let (mesh_idx, bmin, q_scale) = if let Some(&cached) = mesh_ptr_map.get(&ptr) {
+            cached
+        } else {
+            let mesh = arc_mesh.as_ref();
+            if mesh.faces.is_empty() || mesh.verts.is_empty() {
+                continue;
+            }
+            let enc = encode_glb_mesh_data(
+                mesh,
+                yup,
+                unit,
+                quantize,
+                false,
+                &mut bin,
+                &mut tables,
+                &mut mat_reg,
+            )?;
+            let mid = mesh_count;
+            mesh_count += 1;
+            push_comma(&mut meshes_json);
+            let _ = write!(
+                meshes_json,
+                "{{\"name\":{},\"primitives\":[{}]}}",
+                json_str(node_name),
+                enc.prims_json
+            );
+            let info = (mid, enc.bmin, enc.q_scale);
+            mesh_ptr_map.insert(ptr, info);
+            info
+        };
+
+        let has_trans = trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9;
+        let tv = if has_trans { conv_trans(trans) } else { [0.0, 0.0, 0.0] };
+        if quantize {
+            push_node_json(
+                &mut nodes_json,
+                node_name,
+                mesh_idx,
+                Some([tv[0] + bmin[0], tv[1] + bmin[1], tv[2] + bmin[2]]),
+                Some(q_scale),
+            );
+        } else if has_trans {
+            push_node_json(
+                &mut nodes_json,
+                node_name,
+                mesh_idx,
+                Some([
+                    crate::det_math::canon_f32(tv[0] as f32) as f64,
+                    crate::det_math::canon_f32(tv[1] as f32) as f64,
+                    crate::det_math::canon_f32(tv[2] as f32) as f64,
+                ]),
+                None,
+            );
+        } else {
+            push_node_json(&mut nodes_json, node_name, mesh_idx, None, None);
+        }
+        node_count += 1;
+    }
+
+    if node_count == 0 {
+        return Err("scene had no non-empty meshes to export".into());
+    }
+
+    let out = finish_glb_container(
+        yup,
+        unit,
+        &nodes_json,
+        node_count,
+        &meshes_json,
+        tables,
+        bin,
+        &mat_reg,
+        quantize,
+    )?;
+    Ok((out, mat_reg.warnings))
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
@@ -452,180 +862,7 @@ pub fn write_scene_glb_bytes_with_warnings(
     yup: bool,
     unit: LengthUnit,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    if nodes.is_empty() {
-        return Err("cannot export empty scene to GLB".into());
-    }
-    let scale = unit.to_meters();
-    let conv_pos = |p: Vec3| -> [f32; 3] {
-        let sp = p * scale;
-        if yup { [sp.x as f32, sp.z as f32, (-sp.y) as f32] } else { sp.to_f32_array() }
-    };
-    let conv_dir = |n: Vec3| -> [f32; 3] {
-        if yup { [n.x as f32, n.z as f32, (-n.y) as f32] } else { n.to_f32_array() }
-    };
-
-    let mut bin: Vec<u8> = Vec::new();
-    let mut bviews: Vec<serde_json::Value> = Vec::new();
-    let mut accessors: Vec<serde_json::Value> = Vec::new();
-    let mut mat_reg = GltfMaterialRegistry::default();
-    let mut gltf_meshes: Vec<serde_json::Value> = Vec::new();
-    let mut mesh_ptr_map: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut gltf_nodes: Vec<serde_json::Value> = Vec::new();
-
-    for &(node_name, arc_mesh, trans) in nodes {
-        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
-        let mesh_idx = if let Some(&existing) = mesh_ptr_map.get(&ptr) {
-            existing
-        } else {
-            let mesh = arc_mesh.as_ref();
-            let has_mats = !mesh.materials.is_empty();
-            let num_groups = if has_mats { mesh.materials.len() } else { 1 };
-            let corner_normals = mesh.compute_corner_normals();
-            let mut positions: Vec<[f32; 3]> = Vec::new();
-            let mut normals: Vec<[f32; 3]> = Vec::new();
-            let mut uvs: Vec<[f32; 2]> = Vec::new();
-            let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
-            let mut bmin = [f32::INFINITY; 3];
-            let mut bmax = [f32::NEG_INFINITY; 3];
-
-            for (fi, f) in mesh.faces.iter().enumerate() {
-                let raw_n = mesh.face_normal(fi);
-                let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
-                let has_uvs = f.uvs.len() == f.verts.len();
-                let cn = &corner_normals[fi];
-                for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
-                    for ci in [ca, cb, cc] {
-                        let vi = f.verts[ci];
-                        let v = mesh.verts[vi];
-                        let p = conv_pos(v);
-                        let n = conv_dir(cn[ci]);
-                        let uv = if has_uvs { f.uvs[ci] } else { triplanar_uv(v * scale, raw_n) };
-                        for k in 0..3 {
-                            bmin[k] = bmin[k].min(p[k]);
-                            bmax[k] = bmax[k].max(p[k]);
-                        }
-                        let id = positions.len() as u32;
-                        positions.push(p);
-                        normals.push(n);
-                        uvs.push(uv);
-                        group_indices[gid].push(id);
-                    }
-                }
-            }
-            if positions.is_empty() {
-                continue;
-            }
-
-            while bin.len() % 4 != 0 { bin.push(0); }
-            let pos_off = bin.len();
-            for p in &positions { for c in p { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let pos_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":pos_off,"byteLength":positions.len()*12,"target":34962}));
-            let pos_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":pos_bv,"componentType":5126,"count":positions.len(),"type":"VEC3","min":bmin,"max":bmax}));
-
-            let nrm_off = bin.len();
-            for n in &normals { for c in n { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let nrm_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":nrm_off,"byteLength":normals.len()*12,"target":34962}));
-            let nrm_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":nrm_bv,"componentType":5126,"count":normals.len(),"type":"VEC3"}));
-
-            let uv_off = bin.len();
-            for uv in &uvs { for c in uv { bin.extend_from_slice(&c.to_le_bytes()); } }
-            let uv_bv = bviews.len();
-            bviews.push(serde_json::json!({"buffer":0,"byteOffset":uv_off,"byteLength":uvs.len()*8,"target":34962}));
-            let uv_acc = accessors.len();
-            accessors.push(serde_json::json!({"bufferView":uv_bv,"componentType":5126,"count":uvs.len(),"type":"VEC2"}));
-
-            let mut prims: Vec<serde_json::Value> = Vec::new();
-            for (gid, idxs) in group_indices.iter().enumerate() {
-                if idxs.is_empty() { continue; }
-                let ioff = bin.len();
-                for &ix in idxs { bin.extend_from_slice(&ix.to_le_bytes()); }
-                let ibv = bviews.len();
-                bviews.push(serde_json::json!({"buffer":0,"byteOffset":ioff,"byteLength":idxs.len()*4,"target":34963}));
-                let iacc = accessors.len();
-                accessors.push(serde_json::json!({"bufferView":ibv,"componentType":5125,"count":idxs.len(),"type":"SCALAR"}));
-
-                let mut prim = serde_json::json!({
-                    "attributes": {"POSITION": pos_acc, "NORMAL": nrm_acc, "TEXCOORD_0": uv_acc},
-                    "indices": iacc
-                });
-                if has_mats {
-                    let mslot = mat_reg.register(&mesh.materials[gid]);
-                    prim["material"] = serde_json::json!(mslot);
-                }
-                prims.push(prim);
-            }
-            let mid = gltf_meshes.len();
-            gltf_meshes.push(serde_json::json!({"name": node_name, "primitives": prims}));
-            mesh_ptr_map.insert(ptr, mid);
-            mid
-        };
-
-        let mut node_obj = serde_json::json!({"name": node_name, "mesh": mesh_idx});
-        if trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9 {
-            let tv = conv_pos(Vec3::new(trans[0], trans[1], trans[2]));
-            node_obj["translation"] = serde_json::json!(tv);
-        }
-        gltf_nodes.push(node_obj);
-    }
-
-    if gltf_nodes.is_empty() {
-        return Err("scene had no non-empty meshes to export".into());
-    }
-    while bin.len() % 4 != 0 { bin.push(0); }
-
-    let gltf_materials: Vec<serde_json::Value> = mat_reg
-        .entries
-        .iter()
-        .map(|(name, col, metallic, roughness)| {
-            serde_json::json!({
-                "name": name,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": col,
-                    "metallicFactor": metallic,
-                    "roughnessFactor": roughness
-                }
-            })
-        })
-        .collect();
-
-    let node_indices: Vec<usize> = (0..gltf_nodes.len()).collect();
-    let mut root = serde_json::json!({
-        "asset": {
-            "version": "2.0",
-            "generator": "forma-core 0.4",
-            "extras": {"forma_yup": yup, "forma_source_unit": unit.as_str()}
-        },
-        "scene": 0,
-        "scenes": [{"nodes": node_indices}],
-        "nodes": gltf_nodes,
-        "meshes": gltf_meshes,
-        "accessors": accessors,
-        "bufferViews": bviews,
-        "buffers": [{"byteLength": bin.len()}]
-    });
-    if !gltf_materials.is_empty() {
-        root["materials"] = serde_json::json!(gltf_materials);
-    }
-
-    let mut json_bytes = root.to_string().into_bytes();
-    while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
-
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&0x46546C67u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total_len as u32).to_le_bytes());
-    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-    out.extend_from_slice(&json_bytes);
-    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-    out.extend_from_slice(&bin);
-    Ok((out, mat_reg.warnings))
+    write_scene_glb_bytes_with_opts(nodes, yup, unit, false)
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
@@ -646,13 +883,24 @@ pub fn write_scene_glb_bytes(
     write_scene_glb_bytes_with_unit(nodes, yup, LengthUnit::M)
 }
 
-/// Export a PolyMesh to binary glTF 2.0 (.glb), scaling vertex positions from `unit` to meters.
-pub fn write_glb_with_unit(mesh: &PolyMesh, path: &Path, yup: bool, unit: LengthUnit) -> Result<(), String> {
-    let bytes = write_glb_bytes_with_unit(mesh, yup, unit)?;
+/// Export a PolyMesh to binary glTF 2.0 (.glb) with optional `KHR_mesh_quantization`.
+pub fn write_glb_with_opts(
+    mesh: &PolyMesh,
+    path: &Path,
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<(), String> {
+    let bytes = write_glb_bytes_with_opts(mesh, yup, unit, quantize)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
+}
+
+/// Export a PolyMesh to binary glTF 2.0 (.glb), scaling vertex positions from `unit` to meters.
+pub fn write_glb_with_unit(mesh: &PolyMesh, path: &Path, yup: bool, unit: LengthUnit) -> Result<(), String> {
+    write_glb_with_opts(mesh, path, yup, unit, false)
 }
 
 /// Export a PolyMesh to binary glTF 2.0 (.glb) with flat/smooth normals,
@@ -708,7 +956,7 @@ pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     for (n, a, b, c) in tris {
         for v in [n, a, b, c] {
             for x in v {
-                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&crate::det_math::canon_f32(x).to_le_bytes());
             }
         }
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -1031,10 +1279,15 @@ pub fn write_step(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 }
 
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes
-/// with an explicit model `LengthUnit`.
-pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: LengthUnit) -> Result<Vec<u8>, String> {
+/// with an explicit model `LengthUnit` and optional `.glb` quantization.
+pub fn export_mesh_bytes_with_opts(
+    mesh: &PolyMesh,
+    ext: &str,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => write_glb_bytes_with_unit(mesh, true, unit),
+        "glb" => write_glb_bytes_with_opts(mesh, true, unit, quantize),
         "obj" => write_obj_bytes(mesh),
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes_with_unit(mesh, unit),
@@ -1043,6 +1296,12 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: LengthUnit)
             "unsupported export extension '.{other}' (supported: .glb, .obj, .stl, .3mf, .step)"
         )),
     }
+}
+
+/// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes
+/// with an explicit model `LengthUnit`.
+pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: LengthUnit) -> Result<Vec<u8>, String> {
+    export_mesh_bytes_with_opts(mesh, ext, unit, false)
 }
 
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
@@ -1059,21 +1318,32 @@ pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> 
     }
 }
 
-/// Export by extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.stp`) with an explicit model `LengthUnit`.
-pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: LengthUnit) -> Result<(), String> {
+/// Export by extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.stp`) with an explicit model `LengthUnit`
+/// and optional `.glb` quantization.
+pub fn export_mesh_with_opts(
+    mesh: &PolyMesh,
+    path: &Path,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<(), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" => write_glb_with_unit(mesh, path, true, unit),
+        "glb" => write_glb_with_opts(mesh, path, true, unit, quantize),
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf_with_unit(mesh, path, unit),
         "step" | "stp" => write_step_with_unit(mesh, path, unit),
         _ => Err(format!("unsupported export extension '.{ext}' (supported: .glb, .obj, .stl, .3mf, .step)")),
     }
+}
+
+/// Export by extension (`.glb`, `.obj`, `.stl`, `.3mf`, `.step`, `.stp`) with an explicit model `LengthUnit`.
+pub fn export_mesh_with_unit(mesh: &PolyMesh, path: &Path, unit: LengthUnit) -> Result<(), String> {
+    export_mesh_with_opts(mesh, path, unit, false)
 }
 
 /// Export by extension (.glb, .obj, .stl, .3mf, .step, .stp).

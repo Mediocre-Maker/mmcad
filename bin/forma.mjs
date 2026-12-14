@@ -15,7 +15,7 @@ function printHelp() {
   process.stdout.write(
     `forma ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
+      `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
       `  forma-3d render [--size 512] [--view NAME] [--scene] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
       `  forma-3d spec [--dialect pipe|compact] [--gbnf]\n` +
@@ -85,6 +85,7 @@ async function main() {
   let renderSize = 512;
   let renderView = "quad";
   let exportScene = false;
+  let quantize = false;
   let inFile = null;
 
   for (let i = 1; i < args.length; i++) {
@@ -132,6 +133,8 @@ async function main() {
       renderView = args[++i];
     } else if (a === "--scene") {
       exportScene = true;
+    } else if (a === "--quantize") {
+      quantize = true;
     } else if (a === "--strict") {
       strict = true;
     } else if (a === "--no-strict") {
@@ -164,7 +167,7 @@ async function main() {
 
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
-      const bytes = session.exportBytes(ext, { size: renderSize, scene: exportScene, view: renderView });
+      const bytes = session.exportBytes(ext, { size: renderSize, scene: exportScene, view: renderView, quantize });
       await writeFile(outPath, bytes);
     }
     if (renderPath) {

@@ -8,7 +8,10 @@ use forma_core::import::{
     import_mesh_bytes_with_meta, read_3mf_bytes, read_3mf_bytes_with_unit,
 };
 use forma_core::math::Vec3;
-use forma_core::primitives::{make_box, make_cone, make_cylinder};
+use forma_core::primitives::{
+    make_box, make_cone, make_cylinder, make_extrude_2d, make_gear, make_pipe, make_sphere,
+};
+use forma_core::ops::{bevel_edges, shell_solid};
 use forma_core::selector::EdgeSelector;
 use forma_core::{
     check_printability, parse_bed_mm, MeshInvariants, PolyMesh, PrintCheckConfig, Scene,
@@ -673,4 +676,136 @@ fn test_3mf_roundtrip_deflate_components_and_metadata() {
     assert!(read_3mf_bytes(b"not a zip file").is_err());
     let bad_deflate = build_zip_archive(&[("3D/3dmodel.model", 8, &[0xFF, 0xFF], 0, 10)]);
     assert!(read_3mf_bytes(&bad_deflate).is_err());
+}
+
+#[test]
+fn test_dfm_structural_weak_section_and_stress_riser_no_false_positives() {
+    // 1. Stepped dumbbell necking -> triggers weak_section_warning AND 90deg shoulder stress_riser
+    let mut s = Scene::new();
+    s.strict_manifold = true;
+    s.add_cyl("end1", 10.0, 8.0, 32, Vec3::new(0.0, 0.0, 4.0), 'z').unwrap();
+    s.add_cyl("neck", 2.0, 14.0, 32, Vec3::new(0.0, 0.0, 14.5), 'z').unwrap();
+    s.add_cyl("end2", 10.0, 8.0, 32, Vec3::new(0.0, 0.0, 25.0), 'z').unwrap();
+    s.boolean_parts("end1", "neck", BoolOp::Union, false).unwrap();
+    s.boolean_parts("end1", "end2", BoolOp::Union, false).unwrap();
+    let drep = s.check_printability(None, &PrintCheckConfig::default()).unwrap();
+    assert!(drep.weak_section_warning, "expected weak section on necked dumbbell: {}", drep.summary_text());
+    assert!(drep.min_area_bottleneck_ratio.unwrap_or(1.0) < 0.35);
+    assert!(drep.min_inertia_bottleneck_ratio.unwrap_or(1.0) < 0.12);
+    assert!(drep.stress_riser_warning, "expected 90deg neck shoulder stress riser: {}", drep.summary_text());
+    assert!(drep.warnings.iter().any(|w| w.code == "weak_section"));
+    assert!(drep.warnings.iter().any(|w| w.code == "stress_riser"));
+
+    // 2. Acute (< 55deg) concave V-notch triggers stress_riser_warning; beveling clears it
+    let v_notch_poly = [
+        (-20.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 14.0),
+        (3.0, 14.0),
+        (0.0, 4.0),
+        (-3.0, 14.0),
+        (-20.0, 14.0),
+    ];
+    let notched = make_extrude_2d(&v_notch_poly, 0.0, 10.0, 1).unwrap();
+    let nrep = check_printability(&notched, &PrintCheckConfig::default());
+    assert!(nrep.stress_riser_warning, "acute V-notch should warn stress_riser: {}", nrep.summary_text());
+    assert!(nrep.min_concave_angle_deg.unwrap_or(180.0) < 55.0);
+
+    let beveled_notch = bevel_edges(&notched, &EdgeSelector::Vertical, 1.5, 3, 2).unwrap();
+    let bnrep = check_printability(&beveled_notch, &PrintCheckConfig::default());
+    assert!(!bnrep.stress_riser_warning, "beveled notch should clear stress_riser: {}", bnrep.summary_text());
+
+    // 3. Zero false positives on clean primitives (cone, sphere, gear, L-bracket, open-top shell)
+    let mut cone = make_cone(10.0, 3.0, 20.0, 32, 1);
+    cone.translate(Vec3::new(0.0, 0.0, 10.0));
+    let mut sphere = make_sphere(12.0, 32, 16, 2);
+    sphere.translate(Vec3::new(0.0, 0.0, 12.0));
+    let mut gear = make_gear(20, 1.5, 6.0, 20.0, 4.0, 0.05, 3).unwrap();
+    gear.translate(Vec3::new(0.0, 0.0, 3.0));
+    let mut enc_box = make_box(60.0, 40.0, 25.0, 4);
+    enc_box.translate(Vec3::new(0.0, 0.0, 12.5));
+    let enc = shell_solid(&enc_box, 2.0, true, 5).unwrap();
+
+    for (label, m) in [
+        ("cone", &cone),
+        ("sphere", &sphere),
+        ("gear", &gear),
+        ("enclosure", &enc),
+    ] {
+        let rep = check_printability(m, &PrintCheckConfig::default());
+        assert!(!rep.weak_section_warning, "{label} false weak_section: {}", rep.summary_text());
+        assert!(!rep.stress_riser_warning, "{label} false stress_riser: {}", rep.summary_text());
+    }
+}
+
+#[test]
+fn test_dfm_bed_contact_area_and_floating_islands() {
+    // 1. Bed-resting box & open-top shelled cup floor: positive bed contact, 0 overhang/island warnings
+    let mut b = make_box(20.0, 10.0, 5.0, 1);
+    b.translate(Vec3::new(0.0, 0.0, 2.5));
+    let brep = check_printability(&b, &PrintCheckConfig::default());
+    assert!((brep.bed_contact_area_mm2 - 200.0).abs() < 1e-3);
+    assert!(!brep.overhang_warning);
+    assert_eq!(brep.floating_islands, 0);
+    assert!(!brep.floating_island_warning);
+
+    let mut cup_box = make_box(40.0, 30.0, 20.0, 2);
+    cup_box.translate(Vec3::new(0.0, 0.0, 10.0));
+    let cup = shell_solid(&cup_box, 2.0, true, 3).unwrap();
+    let crep = check_printability(&cup, &PrintCheckConfig::default());
+    assert_eq!(crep.floating_islands, 0);
+    assert!(!crep.floating_island_warning);
+
+    // 2. Cantilever arch with attached downward boss dipping into mid-air (z = 10 mm above z = 0)
+    let mut arch = Scene::new();
+    arch.strict_manifold = true;
+    arch.add_box("pillar", 8.0, 10.0, 22.0, Vec3::new(0.0, 0.0, 11.0)).unwrap();
+    arch.add_box("arm", 22.0, 10.0, 4.0, Vec3::new(14.0, 0.0, 20.0)).unwrap();
+    arch.add_box("boss", 6.0, 6.0, 9.0, Vec3::new(20.0, 0.0, 14.5)).unwrap();
+    arch.boolean_parts("pillar", "arm", BoolOp::Union, false).unwrap();
+    arch.boolean_parts("pillar", "boss", BoolOp::Union, false).unwrap();
+    let arep = arch.check_printability(None, &PrintCheckConfig::default()).unwrap();
+    assert!(arep.floating_islands >= 1, "expected attached floating island: {}", arep.summary_text());
+    assert!(arep.floating_island_warning);
+    assert!(arep.warnings.iter().any(|w| w.code == "floating_island"));
+}
+
+#[test]
+fn test_dfm_intent_annotations_suppress_expected_interference() {
+    let mut shaft = make_cylinder(5.0, 20.0, 32, 1);
+    shaft.translate(Vec3::new(0.0, 0.0, 10.0));
+    let mut hub = make_pipe(10.0, 4.85, 10.0, 32, 2).unwrap();
+    hub.translate(Vec3::new(0.0, 0.0, 5.0));
+
+    // 1. Without intent: interference fails
+    let mut raw = Scene::new();
+    raw.set_part("shaft", shaft.clone()).unwrap();
+    raw.set_part("hub", hub.clone()).unwrap();
+    let fail_rep = raw.check_scene_printability(false, None, &PrintCheckConfig::default()).unwrap();
+    assert!(!fail_rep.pass);
+    assert!(fail_rep.overlapping_shells);
+
+    // 2. With declared press-fit / snap-fit / modeled thread engagement: passes cleanly with 0 warnings & 0 extra lines
+    for note in ["press-fit", "snap-fit", "modeled thread engagement"] {
+        let mut ok_scene = Scene::new();
+        ok_scene.set_part("shaft", shaft.clone()).unwrap();
+        ok_scene.set_part("hub", hub.clone()).unwrap();
+        ok_scene.add_part_intent("shaft", &format!("{note} (with hub)")).unwrap();
+        let rep = ok_scene.check_scene_printability(false, None, &PrintCheckConfig::default()).unwrap();
+        assert!(rep.pass, "intent '{note}' failed: {}", rep.summary_text());
+        assert!(!rep.overlapping_shells);
+        assert!(rep.warnings.is_empty(), "unexpected warnings for '{note}': {:?}", rep.warnings);
+        assert_eq!(rep.suppressed_interferences.len(), 1);
+        assert!(!rep.summary_text().contains("WARN") && !rep.summary_text().contains("ERR"));
+    }
+
+    // 3. Flush stacked `on(base)` assembly passes without interference or floating warnings
+    let mut stacked = Scene::new();
+    stacked.add_box("base", 20.0, 20.0, 4.0, Vec3::new(0.0, 0.0, 2.0)).unwrap();
+    stacked.add_cyl("post", 4.0, 15.0, 32, Vec3::new(0.0, 0.0, 11.5), 'z').unwrap();
+    let srep = stacked.check_scene_printability(false, None, &PrintCheckConfig::default()).unwrap();
+    assert!(srep.pass, "stacked flush assembly failed: {}", srep.summary_text());
+    assert!(!srep.overlapping_shells);
+    assert_eq!(srep.floating_shells, 0);
+    assert!(srep.warnings.is_empty());
 }

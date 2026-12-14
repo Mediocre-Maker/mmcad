@@ -88,19 +88,19 @@ impl Vec3 {
 
     #[inline]
     pub fn rotate_x(self, rad: f64) -> Self {
-        let (s, c) = rad.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(rad);
         Self::new(self.x, self.y * c - self.z * s, self.y * s + self.z * c)
     }
 
     #[inline]
     pub fn rotate_y(self, rad: f64) -> Self {
-        let (s, c) = rad.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(rad);
         Self::new(self.x * c + self.z * s, self.y, -self.x * s + self.z * c)
     }
 
     #[inline]
     pub fn rotate_z(self, rad: f64) -> Self {
-        let (s, c) = rad.sin_cos();
+        let (s, c) = crate::det_math::sin_cos(rad);
         Self::new(self.x * c - self.y * s, self.x * s + self.y * c, self.z)
     }
 

@@ -100,6 +100,28 @@ pub struct PrintCheckReport {
     pub overlapping_shells: bool,
     pub floating_shells: usize,
     pub max_floating_gap_mm: f64,
+    #[serde(default)]
+    pub bed_contact_area_mm2: f64,
+    #[serde(default)]
+    pub floating_islands: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_island_locations_mm: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub floating_island_warning: bool,
+    #[serde(default)]
+    pub weak_section_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_area_bottleneck_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_inertia_bottleneck_ratio: Option<f64>,
+    #[serde(default)]
+    pub stress_riser_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_concave_angle_deg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_interferences: Vec<String>,
     pub elapsed_ms: f64,
     pub errors: Vec<DfmIssue>,
     pub warnings: Vec<DfmIssue>,
@@ -277,6 +299,9 @@ struct ShellSummary {
     solid_shells: usize,
     floating_shells: usize,
     max_floating_gap_mm: f64,
+    comp_min_z: Vec<f64>,
+    comp_vol6: Vec<f64>,
+    face_comp: Vec<u32>,
 }
 
 fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> ShellSummary {
@@ -286,6 +311,9 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
             solid_shells: 0,
             floating_shells: 0,
             max_floating_gap_mm: 0.0,
+            comp_min_z: Vec::new(),
+            comp_vol6: Vec::new(),
+            face_comp,
         };
     }
 
@@ -326,7 +354,688 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
         solid_shells,
         floating_shells,
         max_floating_gap_mm,
+        comp_min_z,
+        comp_vol6,
+        face_comp,
     }
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+#[derive(Clone, Copy, Default)]
+struct PlatInfo {
+    min_z: f64,
+    sum_x: f64,
+    sum_y: f64,
+    cap_nz: f64,
+    inc_nz: f64,
+    cnt: u32,
+    cap_cnt: u32,
+    cid: u32,
+    has_nbr: bool,
+    lower_nbr: bool,
+}
+
+#[inline(never)]
+fn detect_floating_islands(
+    mesh: &PolyMesh,
+    shells: &ShellSummary,
+    global_min_z: f64,
+    mesh_scale: f64,
+    to_mm: f64,
+) -> (usize, usize, Vec<[f64; 3]>) {
+    let nv = mesh.verts.len();
+    if nv == 0 || shells.face_comp.len() != mesh.faces.len() {
+        return (0, 0, Vec::new());
+    }
+    let eq_tol = (0.02 / to_mm).max(1e-6 * mesh_scale);
+    let island_tol = (0.15 / to_mm).max(1e-5 * mesh_scale);
+
+    let mut parent: Vec<usize> = (0..nv).collect();
+    let mut plats = vec![
+        PlatInfo {
+            min_z: f64::INFINITY,
+            ..PlatInfo::default()
+        };
+        nv
+    ];
+    let mut vert_solid = vec![false; nv];
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let cid = shells.face_comp[fi] as usize;
+        if shells.comp_vol6.get(cid).copied().unwrap_or(0.0) <= 0.0 {
+            continue;
+        }
+        let nz_area = mesh.face_normal(fi).z * mesh.face_area(fi);
+        let n = f.verts.len();
+        for (i, &u) in f.verts.iter().enumerate() {
+            vert_solid[u] = true;
+            plats[u].cid = cid as u32;
+            plats[u].inc_nz += nz_area;
+            plats[u].has_nbr = true;
+            let v = f.verts[(i + 1) % n];
+            plats[v].has_nbr = true;
+            let dz = mesh.verts[u].z - mesh.verts[v].z;
+            if dz.abs() <= eq_tol {
+                let ru = uf_find(&mut parent, u);
+                let rv = uf_find(&mut parent, v);
+                if ru != rv {
+                    parent[rv] = ru;
+                }
+            } else if dz > eq_tol {
+                plats[u].lower_nbr = true;
+            } else {
+                plats[v].lower_nbr = true;
+            }
+        }
+    }
+
+    for v in 0..nv {
+        if !vert_solid[v] {
+            continue;
+        }
+        let r = uf_find(&mut parent, v);
+        let p = mesh.verts[v];
+        if r == v {
+            plats[r].min_z = plats[r].min_z.min(p.z);
+            plats[r].sum_x = p.x;
+            plats[r].sum_y = p.y;
+            plats[r].cnt = 1;
+        } else {
+            let vp = plats[v];
+            let rp = &mut plats[r];
+            rp.min_z = rp.min_z.min(p.z);
+            rp.has_nbr |= vp.has_nbr;
+            rp.lower_nbr |= vp.lower_nbr;
+            rp.inc_nz += vp.inc_nz;
+            rp.sum_x += p.x;
+            rp.sum_y += p.y;
+            rp.cnt += 1;
+            rp.cid = vp.cid;
+        }
+    }
+
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let cid = shells.face_comp[fi] as usize;
+        if shells.comp_vol6.get(cid).copied().unwrap_or(0.0) <= 0.0 || f.verts.is_empty() {
+            continue;
+        }
+        let r0 = uf_find(&mut parent, f.verts[0]);
+        if f.verts.iter().all(|&vi| uf_find(&mut parent, vi) == r0) {
+            plats[r0].cap_cnt += 1;
+            plats[r0].cap_nz += mesh.face_normal(fi).z * mesh.face_area(fi);
+        }
+    }
+
+    let mut total_islands = 0usize;
+    let mut attached_islands = 0usize;
+    let mut locs_mm = Vec::new();
+    for (r, pl) in plats.iter().enumerate() {
+        if !vert_solid[r] || pl.cnt == 0 || !pl.has_nbr || pl.lower_nbr || pl.min_z <= global_min_z + island_tol {
+            continue;
+        }
+        let downward = if pl.cap_cnt > 0 { pl.cap_nz < -1e-9 } else { pl.inc_nz < -1e-9 };
+        if !downward {
+            continue;
+        }
+        total_islands += 1;
+        if shells.comp_min_z.get(pl.cid as usize).copied().unwrap_or(global_min_z) <= pl.min_z - eq_tol {
+            attached_islands += 1;
+        }
+        if locs_mm.len() < 16 {
+            let k = pl.cnt as f64;
+            locs_mm.push([(pl.sum_x / k) * to_mm, (pl.sum_y / k) * to_mm, pl.min_z * to_mm]);
+        }
+    }
+    (total_islands, attached_islands, locs_mm)
+}
+
+#[inline(never)]
+fn slice_axis_moments(
+    tris: &[DfmTri],
+    ax: usize,
+    s: f64,
+    mesh_scale: f64,
+) -> (f64, f64, f64) {
+    let (ua, va) = match ax {
+        0 => (1usize, 2usize),
+        1 => (2usize, 0usize),
+        _ => (0usize, 1usize),
+    };
+    let mut sum_c = 0.0f64;
+    let mut mu = 0.0f64;
+    let mut mv = 0.0f64;
+    let mut ivv0 = 0.0f64;
+    let mut iuu0 = 0.0f64;
+    let mut iuv0 = 0.0f64;
+    let mut umin = f64::INFINITY;
+    let mut umax = f64::NEG_INFINITY;
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+
+    let ax_of = |p: Vec3, a: usize| if a == 0 { p.x } else if a == 1 { p.y } else { p.z };
+
+    for t in tris {
+        let d = [
+            ax_of(t.v[0], ax) - s,
+            ax_of(t.v[1], ax) - s,
+            ax_of(t.v[2], ax) - s,
+        ];
+        let pos = (d[0] >= 0.0) as u8 + (d[1] >= 0.0) as u8 + (d[2] >= 0.0) as u8;
+        if pos == 0 || pos == 3 {
+            continue;
+        }
+        let mut pts = [[0.0f64; 2]; 2];
+        let mut pc = 0usize;
+        for i in 0..3 {
+            let j = if i == 2 { 0 } else { i + 1 };
+            if (d[i] >= 0.0) != (d[j] >= 0.0) && pc < 2 {
+                let frac = d[i] / (d[i] - d[j]);
+                let p = t.v[i] + (t.v[j] - t.v[i]) * frac;
+                pts[pc] = [ax_of(p, ua), ax_of(p, va)];
+                pc += 1;
+            }
+        }
+        if pc < 2 {
+            continue;
+        }
+        let (mut u0, mut v0) = (pts[0][0], pts[0][1]);
+        let (mut u1, mut v1) = (pts[1][0], pts[1][1]);
+        let du = u1 - u0;
+        let dv = v1 - v0;
+        if du * du + dv * dv <= 1e-24 * mesh_scale * mesh_scale {
+            continue;
+        }
+        if dv * ax_of(t.normal, ua) - du * ax_of(t.normal, va) < 0.0 {
+            core::mem::swap(&mut u0, &mut u1);
+            core::mem::swap(&mut v0, &mut v1);
+        }
+        umin = umin.min(u0).min(u1);
+        umax = umax.max(u0).max(u1);
+        vmin = vmin.min(v0).min(v1);
+        vmax = vmax.max(v0).max(v1);
+
+        let c = u0 * v1 - u1 * v0;
+        sum_c += c;
+        mu += c * (u0 + u1);
+        mv += c * (v0 + v1);
+        ivv0 += c * (u0 * u0 + u0 * u1 + u1 * u1);
+        iuu0 += c * (v0 * v0 + v0 * v1 + v1 * v1);
+        iuv0 += c * (2.0 * u0 * v0 + u0 * v1 + u1 * v0 + 2.0 * u1 * v1);
+    }
+
+    let area = 0.5 * sum_c;
+    if area <= 1e-18 * mesh_scale * mesh_scale {
+        return (0.0, 0.0, 0.0);
+    }
+    let cu = (mu / 6.0) / area;
+    let cv = (mv / 6.0) / area;
+    let ivv = (ivv0 / 12.0 - area * cu * cu).max(0.0);
+    let iuu = (iuu0 / 12.0 - area * cv * cv).max(0.0);
+    let iuv = iuv0 / 24.0 - area * cu * cv;
+    let half_diff = 0.5 * (iuu - ivv);
+    let imin = (0.5 * (iuu + ivv) - (half_diff * half_diff + iuv * iuv).sqrt()).max(0.0);
+    let env = if umax > umin && vmax > vmin { (umax - umin) * (vmax - vmin) } else { 0.0 };
+    (area, imin, env)
+}
+
+#[inline(never)]
+fn audit_structural_sections(
+    mesh: &PolyMesh,
+    tris: &[DfmTri],
+    bbox_min: [f64; 3],
+    bbox_max: [f64; 3],
+    mesh_scale: f64,
+    to_mm: f64,
+) -> (bool, Option<f64>, Option<f64>, bool, Option<f64>, Vec<DfmIssue>) {
+    let mut warnings = Vec::new();
+    let mut weak_warning = false;
+    let mut min_area_ratio: Option<f64> = None;
+    let mut min_inertia_ratio: Option<f64> = None;
+    let mut detected_necks: Vec<(usize, f64, f64)> = Vec::new();
+
+    const N_SLICES: usize = 21;
+    for ax in 0..3 {
+        let span = bbox_max[ax] - bbox_min[ax];
+        if span * to_mm < 4.0 {
+            continue;
+        }
+        let mut areas = [0.0f64; N_SLICES];
+        let mut imins = [0.0f64; N_SLICES];
+        let mut envs = [0.0f64; N_SLICES];
+        let mut coords = [0.0f64; N_SLICES];
+
+        for k in 0..N_SLICES {
+            let s = bbox_min[ax] + span * (0.05 + 0.90 * (k as f64) / ((N_SLICES - 1) as f64))
+                + 1.3e-7 * mesh_scale;
+            coords[k] = s;
+            let (a, im, ev) = slice_axis_moments(tris, ax, s, mesh_scale);
+            areas[k] = a;
+            imins[k] = im;
+            envs[k] = ev;
+        }
+
+        let mut best_k: Option<(usize, f64, f64)> = None;
+        for k in 2..(N_SLICES - 2) {
+            if areas[k] <= 0.0 {
+                continue;
+            }
+            let (mut la, mut ra, mut li, mut ri, mut le, mut re) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for j in 0..k {
+                la = la.max(areas[j]);
+                li = li.max(imins[j]);
+                le = le.max(envs[j]);
+            }
+            for j in (k + 1)..N_SLICES {
+                ra = ra.max(areas[j]);
+                ri = ri.max(imins[j]);
+                re = re.max(envs[j]);
+            }
+            let a_ref = la.min(ra);
+            let i_ref = li.min(ri);
+            let e_ref = le.min(re);
+            if a_ref <= 1e-18 || i_ref <= 1e-24 || e_ref <= 1e-18 {
+                continue;
+            }
+            let ar = areas[k] / a_ref;
+            let ir = imins[k] / i_ref;
+            let er = envs[k] / e_ref;
+            if ar < 0.95 {
+                min_area_ratio = Some(min_area_ratio.map_or(ar, |p| p.min(ar)));
+            }
+            if ir < 0.95 {
+                min_inertia_ratio = Some(min_inertia_ratio.map_or(ir, |p| p.min(ir)));
+            }
+            if ar < 0.35 && ir < 0.12 && er < 0.70 && best_k.is_none_or(|(_, _, bi)| ir < bi) {
+                best_k = Some((k, ar, ir));
+            }
+        }
+        if let Some((k, ar, ir)) = best_k {
+            weak_warning = true;
+            let thresh = areas[k] * 1.25;
+            let mut k0 = k;
+            while k0 > 0 && areas[k0 - 1] <= thresh {
+                k0 -= 1;
+            }
+            let mut k1 = k;
+            while k1 + 1 < N_SLICES && areas[k1 + 1] <= thresh {
+                k1 += 1;
+            }
+            let margin = 0.15 * span;
+            detected_necks.push((ax, coords[k0] - margin, coords[k1] + margin));
+            warnings.push(DfmIssue {
+                severity: "warning".into(),
+                code: "weak_section".into(),
+                message: format!(
+                    "abrupt structural neck at {}={:.2}mm (area={ar:.2}, I={ir:.3})",
+                    ['X', 'Y', 'Z'][ax],
+                    coords[k] * to_mm
+                ),
+            });
+        }
+    }
+
+    let adj = mesh.build_adjacency();
+    let mut min_concave: Option<f64> = None;
+    let mut acute_riser: Option<(f64, Vec3)> = None;
+    let mut neck_riser: Option<(f64, Vec3)> = None;
+    for (&(va, vb), efaces) in &adj.edge_faces {
+        if efaces.len() != 2 {
+            continue;
+        }
+        let p0 = mesh.verts[va];
+        let p1 = mesh.verts[vb];
+        if (p1 - p0).len() < 1e-4 * mesh_scale {
+            continue;
+        }
+        let n0 = mesh.face_normal(efaces[0]);
+        let n1 = mesh.face_normal(efaces[1]);
+        let dot = n0.dot(n1).clamp(-1.0, 1.0);
+        if 1.0 - dot <= 1e-4 || (mesh.face_centroid(efaces[1]) - p0).dot(n0) <= 1e-5 * mesh_scale {
+            continue;
+        }
+        let notch_deg = 180.0 - crate::det_math::to_degrees(crate::det_math::acos(dot));
+        min_concave = Some(min_concave.map_or(notch_deg, |m| m.min(notch_deg)));
+        let mid = (p0 + p1) * 0.5;
+        if notch_deg < 55.0 && acute_riser.is_none_or(|(d, _)| notch_deg < d) {
+            acute_riser = Some((notch_deg, mid));
+        } else if notch_deg <= 92.0 {
+            let near_neck = detected_necks.iter().any(|&(ax, lo, hi)| {
+                let m = if ax == 0 { mid.x } else if ax == 1 { mid.y } else { mid.z };
+                m >= lo && m <= hi
+            });
+            if near_neck && neck_riser.is_none_or(|(d, _)| notch_deg < d) {
+                neck_riser = Some((notch_deg, mid));
+            }
+        }
+    }
+
+    let chosen_riser = acute_riser.or(neck_riser);
+    let stress_riser_warning = chosen_riser.is_some();
+    if let Some((deg, mid)) = chosen_riser {
+        warnings.push(DfmIssue {
+            severity: "warning".into(),
+            code: "stress_riser".into(),
+            message: format!(
+                "concave corner ({deg:.1}deg) at [{:.1},{:.1},{:.1}]mm",
+                mid.x * to_mm,
+                mid.y * to_mm,
+                mid.z * to_mm
+            ),
+        });
+    }
+
+    (
+        weak_warning,
+        min_area_ratio,
+        min_inertia_ratio,
+        stress_riser_warning,
+        min_concave,
+        warnings,
+    )
+}
+
+#[inline(never)]
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    let hb = hay.as_bytes();
+    let nb = needle.as_bytes();
+    !nb.is_empty() && hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline(never)]
+pub fn intent_allows_interference(note: &str, part_a: &str, part_b: &str) -> bool {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(pos) = trimmed.as_bytes().windows(6).position(|w| w.eq_ignore_ascii_case(b"(with ")) {
+        let rest = &trimmed[pos + 6..];
+        if let Some(end) = rest.find(')') {
+            let target = rest[..end].trim();
+            if !target.is_empty()
+                && !target.eq_ignore_ascii_case(part_a)
+                && !target.eq_ignore_ascii_case(part_b)
+            {
+                return false;
+            }
+        }
+    }
+    const KEYS: [&str; 11] = [
+        "press", "interfer", "snap", "thread", "fit", "knurl", "shrink", "friction", "engage",
+        "overlap", "mate",
+    ];
+    KEYS.iter().any(|k| contains_ascii_ci(trimmed, k))
+        || (!part_a.is_empty() && contains_ascii_ci(trimmed, part_a))
+        || (!part_b.is_empty() && contains_ascii_ci(trimmed, part_b))
+}
+
+#[inline(never)]
+pub fn meshes_volumetrically_interfere(a: &PolyMesh, b: &PolyMesh) -> bool {
+    let ba = a.aabb();
+    let bb = b.aabb();
+    if !ba.is_valid() || !bb.is_valid() {
+        return false;
+    }
+    let scale = (ba.max - ba.min).len().max((bb.max - bb.min).len()).max(1e-6);
+    let tol = 1e-4 * scale;
+    let ox = ba.max.x.min(bb.max.x) - ba.min.x.max(bb.min.x);
+    let oy = ba.max.y.min(bb.max.y) - ba.min.y.max(bb.min.y);
+    let oz = ba.max.z.min(bb.max.z) - ba.min.z.max(bb.min.z);
+    if ox <= tol || oy <= tol || oz <= tol {
+        return false;
+    }
+    let mut comb = a.clone();
+    comb.append_mesh(b);
+    let (ov, _) = crate::boolean::check_overlap_and_self(&comb, 2);
+    ov
+}
+
+#[inline(never)]
+pub(crate) fn apply_mesh_intent_suppression(report: &mut PrintCheckReport, mesh: &PolyMesh, scene_intents: &[String], label: &str) {
+    for s in &mesh.intents {
+        report.intents.push(format!("{label}: {s}"));
+    }
+    for s in scene_intents {
+        report.intents.push(format!("scene: {s}"));
+    }
+    if !report.overlapping_shells {
+        return;
+    }
+    let matched = mesh
+        .intents
+        .iter()
+        .chain(scene_intents.iter())
+        .find(|s| intent_allows_interference(s, label, ""))
+        .cloned();
+    if let Some(m) = matched {
+        report.overlapping_shells = false;
+        report.errors.retain(|e| e.code != "overlapping_shells");
+        report.suppressed_interferences.push(format!("{label}: {m}"));
+        report.pass = report.errors.is_empty();
+    }
+}
+
+#[inline]
+fn opt_min(dst: &mut Option<f64>, val: Option<f64>) {
+    if let Some(v) = val {
+        *dst = Some(dst.map_or(v, |p| p.min(v)));
+    }
+}
+
+#[inline(never)]
+pub(crate) fn check_assembly_printability(
+    parts: &[(&str, &PolyMesh)],
+    scene_intents: &[String],
+    config: &PrintCheckConfig,
+) -> PrintCheckReport {
+    if parts.len() <= 1 {
+        let m = parts.first().map(|&(_, m)| m);
+        let label = parts.first().map_or("part", |&(n, _)| n);
+        let empty = PolyMesh::new();
+        let mesh = m.unwrap_or(&empty);
+        let mut rep = check_printability(mesh, config);
+        apply_mesh_intent_suppression(&mut rep, mesh, scene_intents, label);
+        return rep;
+    }
+
+    let part_cfg = PrintCheckConfig {
+        bed_mm: None,
+        ..config.clone()
+    };
+    let mut preps: Vec<PrintCheckReport> = Vec::with_capacity(parts.len());
+    for &(name, m) in parts {
+        let mut pr = check_printability(m, &part_cfg);
+        apply_mesh_intent_suppression(&mut pr, m, scene_intents, name);
+        preps.push(pr);
+    }
+
+    let mut rep = preps.remove(0);
+    rep.bed_mm = config.bed_mm;
+    let mut part_bmin = vec![rep.bbox_min_mm];
+    let mut part_bmax = vec![rep.bbox_max_mm];
+    let mut bed_candidates = vec![(rep.bbox_min_mm[2], rep.bed_contact_area_mm2)];
+    rep.intents.clear();
+    for &(name, m) in parts {
+        for s in &m.intents {
+            rep.intents.push(format!("{name}: {s}"));
+        }
+    }
+    for s in scene_intents {
+        rep.intents.push(format!("scene: {s}"));
+    }
+
+    for mut pr in preps {
+        part_bmin.push(pr.bbox_min_mm);
+        part_bmax.push(pr.bbox_max_mm);
+        bed_candidates.push((pr.bbox_min_mm[2], pr.bed_contact_area_mm2));
+        rep.watertight &= pr.watertight;
+        rep.manifold &= pr.manifold;
+        rep.consistent_winding &= pr.consistent_winding;
+        rep.finite_verts &= pr.finite_verts;
+        rep.positive_volume &= pr.positive_volume;
+        rep.non_manifold_edges += pr.non_manifold_edges;
+        rep.boundary_edges += pr.boundary_edges;
+        rep.nan_verts += pr.nan_verts;
+        rep.components += pr.components;
+        rep.solid_shells += pr.solid_shells;
+        for k in 0..3 {
+            rep.bbox_min_mm[k] = rep.bbox_min_mm[k].min(pr.bbox_min_mm[k]);
+            rep.bbox_max_mm[k] = rep.bbox_max_mm[k].max(pr.bbox_max_mm[k]);
+        }
+        rep.volume_mm3 += pr.volume_mm3;
+        rep.surface_area_mm2 += pr.surface_area_mm2;
+        if let Some(mw) = pr.min_wall_mm {
+            if rep.min_wall_mm.is_none_or(|cur| mw < cur) {
+                rep.min_wall_mm = Some(mw);
+                rep.min_wall_location_mm = pr.min_wall_location_mm;
+            }
+        }
+        rep.min_wall_ok &= pr.min_wall_ok;
+        rep.thin_wall_samples += pr.thin_wall_samples;
+        rep.wall_samples += pr.wall_samples;
+        rep.max_overhang_deg = rep.max_overhang_deg.max(pr.max_overhang_deg);
+        rep.overhang_area_mm2 += pr.overhang_area_mm2;
+        rep.overhang_faces += pr.overhang_faces;
+        rep.overhang_warning |= pr.overhang_warning;
+        rep.overlapping_shells |= pr.overlapping_shells;
+        rep.floating_shells += pr.floating_shells;
+        rep.max_floating_gap_mm = rep.max_floating_gap_mm.max(pr.max_floating_gap_mm);
+        rep.floating_islands += pr.floating_islands;
+        rep.floating_island_locations_mm.append(&mut pr.floating_island_locations_mm);
+        rep.floating_island_warning |= pr.floating_island_warning;
+        rep.weak_section_warning |= pr.weak_section_warning;
+        opt_min(&mut rep.min_area_bottleneck_ratio, pr.min_area_bottleneck_ratio);
+        opt_min(&mut rep.min_inertia_bottleneck_ratio, pr.min_inertia_bottleneck_ratio);
+        rep.stress_riser_warning |= pr.stress_riser_warning;
+        opt_min(&mut rep.min_concave_angle_deg, pr.min_concave_angle_deg);
+        rep.suppressed_interferences.append(&mut pr.suppressed_interferences);
+        rep.elapsed_ms += pr.elapsed_ms;
+        rep.errors.append(&mut pr.errors);
+        rep.warnings.append(&mut pr.warnings);
+    }
+
+    for k in 0..3 {
+        rep.size_mm[k] = (rep.bbox_max_mm[k] - rep.bbox_min_mm[k]).max(0.0);
+    }
+    rep.overhang_area_pct = if rep.surface_area_mm2 > 0.0 {
+        100.0 * rep.overhang_area_mm2 / rep.surface_area_mm2
+    } else {
+        0.0
+    };
+    let g_min_z_mm = rep.bbox_min_mm[2];
+    let bed_tol_mm = 0.06f64.max(1e-5 * rep.size_mm[0].max(rep.size_mm[1]).max(rep.size_mm[2]));
+    rep.bed_contact_area_mm2 = bed_candidates
+        .iter()
+        .filter(|&&(z, _)| z <= g_min_z_mm + bed_tol_mm)
+        .map(|&(_, a)| a)
+        .sum();
+    rep.bed_fit = config.bed_mm.map(|bed| {
+        let fits = rep.size_mm[0] <= bed[0] + 1e-6
+            && rep.size_mm[1] <= bed[1] + 1e-6
+            && rep.size_mm[2] <= bed[2] + 1e-6;
+        if !fits {
+            rep.errors.push(DfmIssue {
+                severity: "error".into(),
+                code: "exceeds_bed".into(),
+                message: format!(
+                    "model size [{:.2}, {:.2}, {:.2}]mm exceeds build volume [{:.2}, {:.2}, {:.2}]mm",
+                    rep.size_mm[0], rep.size_mm[1], rep.size_mm[2], bed[0], bed[1], bed[2]
+                ),
+            });
+        }
+        fits
+    });
+
+    let n = parts.len();
+    let mut allowed_pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if meshes_volumetrically_interfere(parts[i].1, parts[j].1) {
+                if let Some(note) = parts[i].1.intents.iter().chain(parts[j].1.intents.iter()).chain(scene_intents.iter())
+                    .find(|s| intent_allows_interference(s, parts[i].0, parts[j].0))
+                {
+                    allowed_pairs.push((i, j));
+                    rep.suppressed_interferences.push(format!("{}<->{}: {note}", parts[i].0, parts[j].0));
+                } else {
+                    rep.overlapping_shells = true;
+                    rep.errors.push(DfmIssue {
+                        severity: "error".into(),
+                        code: "overlapping_shells".into(),
+                        message: format!("parts '{}' and '{}' interfere", parts[i].0, parts[j].0),
+                    });
+                }
+            }
+        }
+    }
+
+    let float_tol_mm = 0.15f64.max(1e-5 * rep.size_mm[0].max(rep.size_mm[1]).max(rep.size_mm[2]));
+    let mut grounded: Vec<bool> = part_bmin.iter().map(|b| b[2] <= g_min_z_mm + float_tol_mm).collect();
+    for _ in 0..n {
+        let mut changed = false;
+        for i in 0..n {
+            if grounded[i] {
+                continue;
+            }
+            for j in 0..n {
+                if !grounded[j] {
+                    continue;
+                }
+                let xy_ok = part_bmax[i][0] >= part_bmin[j][0] - float_tol_mm
+                    && part_bmin[i][0] <= part_bmax[j][0] + float_tol_mm
+                    && part_bmax[i][1] >= part_bmin[j][1] - float_tol_mm
+                    && part_bmin[i][1] <= part_bmax[j][1] + float_tol_mm;
+                if !xy_ok {
+                    continue;
+                }
+                let stacked = (part_bmax[j][2] - part_bmin[i][2]).abs() <= float_tol_mm;
+                let mated = allowed_pairs.contains(&(i.min(j), i.max(j)))
+                    && part_bmin[j][2] <= part_bmin[i][2] + float_tol_mm
+                    && part_bmax[j][2] >= part_bmin[i][2] - float_tol_mm;
+                if stacked || mated {
+                    grounded[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut ungrounded_shells = 0usize;
+    for (i, &g) in grounded.iter().enumerate() {
+        if !g && part_bmin[i][2] > g_min_z_mm + float_tol_mm {
+            ungrounded_shells += 1;
+            rep.max_floating_gap_mm = rep.max_floating_gap_mm.max(part_bmin[i][2] - g_min_z_mm);
+            rep.floating_islands += 1;
+            rep.floating_island_locations_mm.push([
+                0.5 * (part_bmin[i][0] + part_bmax[i][0]),
+                0.5 * (part_bmin[i][1] + part_bmax[i][1]),
+                part_bmin[i][2],
+            ]);
+        }
+    }
+    if ungrounded_shells > 0 {
+        rep.floating_shells += ungrounded_shells;
+        rep.floating_island_warning = true;
+        rep.errors.push(DfmIssue {
+            severity: "error".into(),
+            code: "floating_shell".into(),
+            message: format!(
+                "{ungrounded_shells} part(s) float above build plane (max gap {:.2}mm)",
+                rep.max_floating_gap_mm
+            ),
+        });
+    }
+
+    rep.pass = rep.errors.is_empty();
+    rep
 }
 
 /// Count disconnected solid shell components (positive signed volume) in a mesh.
@@ -436,6 +1145,17 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
             overlapping_shells: false,
             floating_shells: 0,
             max_floating_gap_mm: 0.0,
+            bed_contact_area_mm2: 0.0,
+            floating_islands: 0,
+            floating_island_locations_mm: Vec::new(),
+            floating_island_warning: false,
+            weak_section_warning: false,
+            min_area_bottleneck_ratio: None,
+            min_inertia_bottleneck_ratio: None,
+            stress_riser_warning: false,
+            min_concave_angle_deg: None,
+            intents: Vec::new(),
+            suppressed_interferences: Vec::new(),
             elapsed_ms,
             errors,
             warnings,
@@ -629,6 +1349,7 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
     let global_min_z = inv.bbox_min[2];
     let bed_tol_model = (0.05 / to_mm).max(1e-6 * mesh_scale);
     let mut total_area = 0.0f64;
+    let mut bed_contact_area = 0.0f64;
     let mut overhang_area = 0.0f64;
     let mut max_overhang_deg = 0.0f64;
     let mut overhang_face_flags = vec![false; mesh.faces.len()];
@@ -636,10 +1357,13 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
     for t in &tris {
         total_area += t.area;
         if t.v.iter().all(|v| v.z <= global_min_z + bed_tol_model) {
+            if t.normal.z < -0.5 {
+                bed_contact_area += t.area;
+            }
             continue;
         }
         if t.normal.z < -1e-9 {
-            let angle_deg = (-t.normal.z).clamp(0.0, 1.0).asin().to_degrees();
+            let angle_deg = crate::det_math::asin((-t.normal.z).clamp(0.0, 1.0)).to_degrees();
             if angle_deg > max_overhang_deg {
                 max_overhang_deg = angle_deg;
             }
@@ -649,6 +1373,7 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
             }
         }
     }
+    let bed_contact_area_mm2 = bed_contact_area * to_mm * to_mm;
 
     let overhang_faces = overhang_face_flags.into_iter().filter(|&b| b).count();
     let overhang_area_mm2 = overhang_area * to_mm * to_mm;
@@ -669,11 +1394,24 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
         });
     }
 
-    // Check 5: Multi-shell overlap and floating solid shells above z ≈ min_z.
+    // Check 5: Multi-shell overlap, floating shells/islands above z ≈ min_z, and structural slicing.
     let shells = summarize_component_shells(mesh, mesh_scale, to_mm);
     let solid_shells = shells.solid_shells;
     let floating_shells = shells.floating_shells;
     let max_floating_gap_mm = shells.max_floating_gap_mm;
+
+    let (floating_islands, attached_islands, floating_island_locations_mm) =
+        detect_floating_islands(mesh, &shells, global_min_z, mesh_scale, to_mm);
+    let floating_island_warning = floating_islands > 0;
+        if attached_islands > 0 {
+            warnings.push(DfmIssue {
+                severity: "warning".into(),
+                code: "floating_island".into(),
+                message: format!(
+                    "{attached_islands} attached local-minimum island(s) start in mid-air above build plane"
+                ),
+            });
+        }
 
     let (raw_overlap, raw_self_isect) = crate::boolean::check_overlap_and_self(mesh, inv.components);
     let overlapping_shells = inv.components > 1 && raw_overlap;
@@ -702,6 +1440,16 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
             ),
         });
     }
+
+    let (
+        weak_section_warning,
+        min_area_bottleneck_ratio,
+        min_inertia_bottleneck_ratio,
+        stress_riser_warning,
+        min_concave_angle_deg,
+        struct_warnings,
+    ) = audit_structural_sections(mesh, &tris, inv.bbox_min, inv.bbox_max, mesh_scale, to_mm);
+    warnings.extend(struct_warnings);
 
     #[cfg(not(target_arch = "wasm32"))]
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -744,6 +1492,17 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
         overlapping_shells,
         floating_shells,
         max_floating_gap_mm,
+        bed_contact_area_mm2,
+        floating_islands,
+        floating_island_locations_mm,
+        floating_island_warning,
+        weak_section_warning,
+        min_area_bottleneck_ratio,
+        min_inertia_bottleneck_ratio,
+        stress_riser_warning,
+        min_concave_angle_deg,
+        intents: Vec::new(),
+        suppressed_interferences: Vec::new(),
         elapsed_ms,
         errors,
         warnings,

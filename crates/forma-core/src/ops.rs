@@ -160,7 +160,7 @@ pub fn inset_faces(
             let j = (i + 1) % n;
             let dx = poly_2d[j].0 - poly_2d[i].0;
             let dy = poly_2d[j].1 - poly_2d[i].1;
-            let len = dx.hypot(dy);
+            let len = crate::det_math::hypot(dx, dy);
             if len <= 1e-9 * scale {
                 return Err("inset: selected face has degenerate zero-length edge".into());
             }
@@ -325,8 +325,8 @@ fn chain_2d_boundary_loops(
                 let c = pts[(i + 1) % n];
                 let e1 = (b.0 - a.0, b.1 - a.1);
                 let e2 = (c.0 - b.0, c.1 - b.1);
-                let l1 = e1.0.hypot(e1.1);
-                let l2 = e2.0.hypot(e2.1);
+                let l1 = crate::det_math::hypot(e1.0, e1.1);
+                let l2 = crate::det_math::hypot(e2.0, e2.1);
                 if l1 < xy_tol || l2 < xy_tol {
                     pts.remove(i);
                     changed = true;
@@ -419,7 +419,7 @@ fn fillet_loop_2d(poly: &[(f64, f64)], radius: f64, segments: usize, xy_scale: f
     let mut rounded: Vec<(f64, f64)> = Vec::with_capacity(n * (segments + 1));
     let dup_tol = (1e-9 * xy_scale).max(1e-12);
     let push_pt = |out: &mut Vec<(f64, f64)>, pt: (f64, f64)| {
-        if out.last().map_or(true, |&prev| (pt.0 - prev.0).hypot(pt.1 - prev.1) > dup_tol) {
+        if out.last().map_or(true, |&prev| crate::det_math::hypot(pt.0 - prev.0, pt.1 - prev.1) > dup_tol) {
             out.push(pt);
         }
     };
@@ -430,8 +430,8 @@ fn fillet_loop_2d(poly: &[(f64, f64)], radius: f64, segments: usize, xy_scale: f
         let next = poly[(i + 1) % n];
         let e1 = (prev.0 - curr.0, prev.1 - curr.1);
         let e2 = (next.0 - curr.0, next.1 - curr.1);
-        let l1 = e1.0.hypot(e1.1);
-        let l2 = e2.0.hypot(e2.1);
+        let l1 = crate::det_math::hypot(e1.0, e1.1);
+        let l2 = crate::det_math::hypot(e2.0, e2.1);
         if l1 < 1e-6 * xy_scale || l2 < 1e-6 * xy_scale {
             return None;
         }
@@ -451,20 +451,20 @@ fn fillet_loop_2d(poly: &[(f64, f64)], radius: f64, segments: usize, xy_scale: f
             push_pt(&mut rounded, p_start);
             push_pt(&mut rounded, p_end);
         } else {
-            let half_angle = dot.clamp(-0.999, 0.999).acos() * 0.5;
-            let tan_half = half_angle.tan();
+            let half_angle = crate::det_math::acos(dot.clamp(-0.999, 0.999)) * 0.5;
+            let tan_half = crate::det_math::tan(half_angle);
             let arc_r = d * tan_half;
             let bis = (u1.0 + u2.0, u1.1 + u2.1);
-            let bl = bis.0.hypot(bis.1);
+            let bl = crate::det_math::hypot(bis.0, bis.1);
             if bl < 1e-6 {
                 push_pt(&mut rounded, p_start);
                 push_pt(&mut rounded, p_end);
                 continue;
             }
-            let dist_c = d / half_angle.cos();
+            let dist_c = d / crate::det_math::cos(half_angle);
             let center = (curr.0 + (bis.0 / bl) * dist_c, curr.1 + (bis.1 / bl) * dist_c);
-            let a0 = (p_start.1 - center.1).atan2(p_start.0 - center.0);
-            let mut a1 = (p_end.1 - center.1).atan2(p_end.0 - center.0);
+            let a0 = crate::det_math::atan2(p_start.1 - center.1, p_start.0 - center.0);
+            let mut a1 = crate::det_math::atan2(p_end.1 - center.1, p_end.0 - center.0);
             let mut da = a1 - a0;
             while da > PI {
                 da -= 2.0 * PI;
@@ -476,12 +476,13 @@ fn fillet_loop_2d(poly: &[(f64, f64)], radius: f64, segments: usize, xy_scale: f
             for s in 0..=segments {
                 let t = (s as f64) / (segments as f64);
                 let a = a0 + (a1 - a0) * t;
-                push_pt(&mut rounded, (center.0 + arc_r * a.cos(), center.1 + arc_r * a.sin()));
+                let (sa, ca) = crate::det_math::sin_cos(a);
+                push_pt(&mut rounded, (center.0 + arc_r * ca, center.1 + arc_r * sa));
             }
         }
     }
     while rounded.len() > 3
-        && (rounded[0].0 - rounded.last().unwrap().0).hypot(rounded[0].1 - rounded.last().unwrap().1) <= dup_tol
+        && crate::det_math::hypot(rounded[0].0 - rounded.last().unwrap().0, rounded[0].1 - rounded.last().unwrap().1) <= dup_tol
     {
         rounded.pop();
     }
@@ -643,8 +644,8 @@ fn inset_ccw_poly(poly: &[(f64, f64)], inset_d: f64) -> Vec<(f64, f64)> {
         let next = poly[(i + 1) % n];
         let e1 = (curr.0 - prev.0, curr.1 - prev.1);
         let e2 = (next.0 - curr.0, next.1 - curr.1);
-        let l1 = e1.0.hypot(e1.1).max(1e-9);
-        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        let l1 = crate::det_math::hypot(e1.0, e1.1).max(1e-9);
+        let l2 = crate::det_math::hypot(e2.0, e2.1).max(1e-9);
         // Inward normals for CCW polygon: (-ey, ex)
         let n1 = (-e1.1 / l1, e1.0 / l1);
         let n2 = (-e2.1 / l2, e2.0 / l2);
@@ -656,7 +657,7 @@ fn inset_ccw_poly(poly: &[(f64, f64)], inset_d: f64) -> Vec<(f64, f64)> {
         } else {
             let dx = cx - curr.0;
             let dy = cy - curr.1;
-            let dl = dx.hypot(dy).max(1e-9);
+            let dl = crate::det_math::hypot(dx, dy).max(1e-9);
             out.push((curr.0 + dx / dl * inset_d, curr.1 + dy / dl * inset_d));
         }
     }
@@ -687,8 +688,8 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
         let next = poly[(i + 1) % n];
         let e1 = (curr.0 - prev.0, curr.1 - prev.1);
         let e2 = (next.0 - curr.0, next.1 - curr.1);
-        let l1 = e1.0.hypot(e1.1).max(1e-9);
-        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        let l1 = crate::det_math::hypot(e1.0, e1.1).max(1e-9);
+        let l2 = crate::det_math::hypot(e2.0, e2.1).max(1e-9);
         let n1 = (-e1.1 / l1, e1.0 / l1);
         let n2 = (-e2.1 / l2, e2.0 / l2);
         let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
@@ -697,7 +698,7 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
         } else {
             let dx = cx - curr.0;
             let dy = cy - curr.1;
-            let dl = dx.hypot(dy).max(1e-9);
+            let dl = crate::det_math::hypot(dx, dy).max(1e-9);
             miters.push((dx / dl, dy / dl));
         }
     }
@@ -708,7 +709,7 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
         let j = (i + 1) % n;
         let ex = poly[j].0 - poly[i].0;
         let ey = poly[j].1 - poly[i].1;
-        let elen = ex.hypot(ey);
+        let elen = crate::det_math::hypot(ex, ey);
         if elen < 1e-12 {
             continue;
         }
@@ -726,12 +727,12 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
         let dy = b.1 - a.1;
         let l2 = dx * dx + dy * dy;
         if l2 < 1e-18 {
-            return (p.0 - a.0).hypot(p.1 - a.1);
+            return crate::det_math::hypot(p.0 - a.0, p.1 - a.1);
         }
         let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0);
         let qx = a.0 + dx * t;
         let qy = a.1 + dy * t;
-        (p.0 - qx).hypot(p.1 - qy)
+        crate::det_math::hypot(p.0 - qx, p.1 - qy)
     };
     if n <= 128 {
         for i in 0..n {
@@ -746,7 +747,7 @@ fn max_safe_poly_inset(poly: &[(f64, f64)]) -> f64 {
                 let b = poly[(e + 1) % n];
                 let ex = b.0 - a.0;
                 let ey = b.1 - a.1;
-                let el = ex.hypot(ey);
+                let el = crate::det_math::hypot(ex, ey);
                 if el < 1e-12 {
                     continue;
                 }
@@ -781,10 +782,10 @@ fn min_loop_distance_2d(a: &[(f64, f64)], b: &[(f64, f64)]) -> f64 {
         let dy = s1.1 - s0.1;
         let l2 = dx * dx + dy * dy;
         if l2 < 1e-24 {
-            return (p.0 - s0.0).hypot(p.1 - s0.1);
+            return crate::det_math::hypot(p.0 - s0.0, p.1 - s0.1);
         }
         let t = (((p.0 - s0.0) * dx + (p.1 - s0.1) * dy) / l2).clamp(0.0, 1.0);
-        (p.0 - (s0.0 + dx * t)).hypot(p.1 - (s0.1 + dy * t))
+        crate::det_math::hypot(p.0 - (s0.0 + dx * t), p.1 - (s0.1 + dy * t))
     };
     let mut best = f64::INFINITY;
     for &p in a {
@@ -812,8 +813,8 @@ fn max_safe_hole_expand(hole: &[(f64, f64)]) -> f64 {
         let next = hole[(i + 1) % n];
         let e1 = (curr.0 - prev.0, curr.1 - prev.1);
         let e2 = (next.0 - curr.0, next.1 - curr.1);
-        let l1 = e1.0.hypot(e1.1).max(1e-9);
-        let l2 = e2.0.hypot(e2.1).max(1e-9);
+        let l1 = crate::det_math::hypot(e1.0, e1.1).max(1e-9);
+        let l2 = crate::det_math::hypot(e2.0, e2.1).max(1e-9);
         let n1 = (-e1.1 / l1, e1.0 / l1);
         let n2 = (-e2.1 / l2, e2.0 / l2);
         let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
@@ -828,7 +829,7 @@ fn max_safe_hole_expand(hole: &[(f64, f64)]) -> f64 {
         let j = (i + 1) % n;
         let ex = hole[j].0 - hole[i].0;
         let ey = hole[j].1 - hole[i].1;
-        let elen = ex.hypot(ey);
+        let elen = crate::det_math::hypot(ex, ey);
         if elen < 1e-12 {
             continue;
         }
@@ -856,10 +857,11 @@ fn push_bevel_end_rings(
             if is_top { (w * t, w * (1.0 - t)) } else { (w * (1.0 - t), w * t) }
         } else {
             let a = t * PI * 0.5;
+            let (sa, ca) = crate::det_math::sin_cos(a);
             if is_top {
-                (w * (1.0 - a.cos()), w * (1.0 - a.sin()))
+                (w * (1.0 - ca), w * (1.0 - sa))
             } else {
-                (w * (1.0 - a.sin()), w * (1.0 - a.cos()))
+                (w * (1.0 - sa), w * (1.0 - ca))
             }
         };
         let z = if is_top { z_end - dz } else { z_end + dz };
@@ -876,7 +878,7 @@ fn dedup_z_rings<'a>(
     for r in rings {
         if let Some(prev) = clean.last() {
             if (prev.1 - r.1).abs() < 1e-7
-                && prev.0.iter().zip(r.0.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+                && prev.0.iter().zip(r.0.iter()).all(|(p, q)| crate::det_math::hypot(p.0 - q.0, p.1 - q.1) < xy_tol)
             {
                 continue;
             }
@@ -920,7 +922,7 @@ fn try_bevel_z_rims(
 
             // Helper: check if two consecutive rings have identical XY (i.e. a vertical side wall)
             let is_same_xy = |a: &[(f64, f64)], b: &[(f64, f64)]| -> bool {
-                a.iter().zip(b.iter()).all(|(p, q)| (p.0 - q.0).hypot(p.1 - q.1) < xy_tol)
+                a.iter().zip(b.iter()).all(|(p, q)| crate::det_math::hypot(p.0 - q.0, p.1 - q.1) < xy_tol)
             };
 
             let mut final_rings: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
@@ -1300,7 +1302,7 @@ fn bevel_general_polyhedron(
                 .filter_map(|&pid| {
                     let nvi = patch_corner_map[v].iter().find(|&&(p, _)| p == pid)?.1;
                     let d = out.verts[nvi] - center;
-                    Some((d.dot(v_ax).atan2(d.dot(u_ax)), nvi))
+                    Some((crate::det_math::atan2(d.dot(v_ax), d.dot(u_ax)), nvi))
                 })
                 .collect();
             corners.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1347,7 +1349,7 @@ pub fn subsurf_catmull_clark_creased(
     crease_deg: Option<f64>,
     op_id: u32,
 ) -> PolyMesh {
-    let cos_thresh = crease_deg.map(|d| d.to_radians().cos());
+    let cos_thresh = crease_deg.map(|d| crate::det_math::cos(d.to_radians()));
     let mut curr = mesh.clone();
     for _ in 0..levels.min(4) {
         curr = catmull_clark_step(&curr, cos_thresh, op_id);

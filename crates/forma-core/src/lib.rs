@@ -12,6 +12,7 @@
 pub mod boolean;
 pub mod curves;
 pub mod deform;
+pub mod det_math;
 pub mod dfm;
 pub mod export;
 pub mod import;

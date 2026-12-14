@@ -317,7 +317,7 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> 
             }
         }
     }
-    let cos_thresh = 22.0f64.to_radians().cos();
+    let cos_thresh = crate::det_math::cos(22.0f64.to_radians());
     let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
     for ((u, v), inc) in edge_map {
         let is_sharp = if inc.len() != 2 {
@@ -721,7 +721,7 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
             }
         }
     }
-    let cos_thresh = 22.0f64.to_radians().cos();
+    let cos_thresh = crate::det_math::cos(22.0f64.to_radians());
     let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
     for ((u, v), inc) in edge_map {
         if inc.len() != 2 || face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh {
@@ -778,7 +778,7 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
             max_x = max_x.max(x0).max(x1);
             min_y = min_y.min(y0).min(y1);
             max_y = max_y.max(y0).max(y1);
-            if (x1 - x0).hypot(y1 - y0) > 0.3 {
+            if crate::det_math::hypot(x1 - x0, y1 - y0) > 0.3 {
                 svg.push_str(&format!(
                     r#"<line x1="{x0:.2}" y1="{y0:.2}" x2="{x1:.2}" y2="{y1:.2}"/>"#
                 ));

@@ -113,7 +113,7 @@ impl FaceSelector {
             Self::Normal { dir, tol_deg } => {
                 let n = mesh.face_normal(fi);
                 let d = dir.normalized();
-                n.dot(d) >= tol_deg.to_radians().cos()
+                n.dot(d) >= crate::det_math::cos(tol_deg.to_radians())
             }
             Self::Tag(t) => mesh.faces[fi].has_tag(t),
             Self::Op(id) => mesh.faces[fi].op_id == *id,

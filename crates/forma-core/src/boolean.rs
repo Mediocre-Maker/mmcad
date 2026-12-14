@@ -194,7 +194,7 @@ fn bvh_point_inside_filtered(
             let lc = c.len();
             let det = a.dot(b.cross(c));
             let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-            sum += 2.0 * det.atan2(denom);
+            sum += 2.0 * crate::det_math::atan2(det, denom);
         }
         sum / (4.0 * PI)
     } else {
@@ -281,7 +281,7 @@ fn winding_number(tris: &[Tri], p: Vec3) -> f64 {
         let lc = c.len();
         let det = a.dot(b.cross(c));
         let denom = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-        sum += 2.0 * det.atan2(denom);
+        sum += 2.0 * crate::det_math::atan2(det, denom);
     }
     sum / (4.0 * PI)
 }

@@ -382,6 +382,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "intent" => &["part", "note", "kind", "with", "target"],
         _ => return None,
     })
 }
@@ -408,6 +409,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "unwrap" | "uv" => &["angle", "margin"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "intent" => &["note", "kind", "with", "target"],
         _ => return None,
     })
 }
@@ -464,6 +466,77 @@ impl<'a> Parser<'a> {
             Ok(())
         } else {
             Err(format!("line {}: expected {:?}, got {:?}", self.line(), expected, self.peek()))
+        }
+    }
+
+    fn mark_consumed_val(&mut self, val: &Val) {
+        match val {
+            Val::Mesh(arc) => self.scene.mark_part_consumed_arc(arc),
+            Val::List(items) => {
+                for it in items {
+                    if let Val::Mesh(arc) = it {
+                        self.scene.mark_part_consumed_arc(arc);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline(never)]
+    fn eval_intent_call(
+        &mut self,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let mut target_part: Option<String> = kw.get("part").map(|v| v.as_str(ctx).map(str::to_string)).transpose()?;
+        let mut raw_mesh: Option<PolyMesh> = None;
+        let mut note_val = kw.get("note").or_else(|| kw.get("kind")).cloned();
+        if target_part.is_none() {
+            match pos.first() {
+                Some(Val::Mesh(m)) => {
+                    target_part = self.scene.part_name_for_arc(m);
+                    if target_part.is_none() {
+                        raw_mesh = Some((**m).clone());
+                    }
+                    note_val = note_val.or_else(|| pos.get(1).cloned());
+                }
+                Some(Val::Str(s)) => {
+                    if let Some(second) = note_val.take().or_else(|| pos.get(1).cloned()) {
+                        target_part = Some(s.clone());
+                        note_val = Some(second);
+                    } else {
+                        note_val = Some(Val::Str(s.clone()));
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            note_val = note_val.or_else(|| pos.first().cloned());
+        }
+        let note_str = match note_val.as_ref() {
+            Some(v) => v.as_str(ctx)?.trim().to_string(),
+            None => return Err(format!("{ctx}: missing intent note")),
+        };
+        let tag = if let Some(w) = kw.get("with").or_else(|| kw.get("target")) {
+            format!("{note_str} (with {})", w.as_str(ctx)?.trim())
+        } else {
+            note_str
+        };
+        if let Some(pname) = target_part {
+            let updated = self.scene.add_part_intent(&pname, &tag).map_err(|e| format!("{ctx}: {e}"))?;
+            let v = Val::Mesh(updated);
+            if self.globals.contains_key(&pname) {
+                self.globals.insert(pname, v.clone());
+            }
+            Ok(v)
+        } else if let Some(mut nm) = raw_mesh {
+            nm.add_intent(&tag);
+            Ok(Val::Mesh(Arc::new(nm)))
+        } else {
+            self.scene.add_scene_intent(&tag);
+            Ok(Val::Str(tag))
         }
     }
 
@@ -727,11 +800,14 @@ impl<'a> Parser<'a> {
                     self.globals.insert(name, val);
                     return Ok(());
                 }
-                if let Val::Mesh(ref m) = val {
+                let val = if let Val::Mesh(ref m) = val {
                     self.scene
                         .set_part(name.clone(), (**m).clone())
                         .map_err(|e| e.to_string())?;
-                }
+                    Val::Mesh(Arc::clone(self.scene.get_part(&name).map_err(|e| e.to_string())?))
+                } else {
+                    val
+                };
                 self.globals.insert(name, val);
                 return Ok(());
             }
@@ -757,6 +833,10 @@ impl<'a> Parser<'a> {
         self.enter()?;
         let res = (|| {
             let mut cur = self.parse_add()?;
+            let mut pipe_origin = match &cur {
+                Val::Mesh(arc) => self.scene.part_name_for_arc(arc),
+                _ => None,
+            };
             while matches!(self.peek(), Tok::Pipe) {
                 self.bump();
                 let line = self.line();
@@ -771,7 +851,13 @@ impl<'a> Parser<'a> {
                         all_pos.push(cur);
                         all_pos.extend(pos_args);
                         cur = self.eval_macro_call(&op_name, mdef, all_pos, kw_args, line)?;
+                        pipe_origin = None;
                         continue;
+                    }
+                }
+                if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect") {
+                    if let Some(ref orig) = pipe_origin {
+                        self.scene.mark_part_consumed(orig);
                     }
                 }
                 let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
@@ -1239,12 +1325,12 @@ impl<'a> Parser<'a> {
         // Math helpers, range(), & spatial inspection queries
         match name {
             "sqrt" => return Ok(Val::Num(check_finite(get_1()?.sqrt(), "sqrt")?)),
-            "sin" => return Ok(Val::Num(check_finite(get_1()?.sin(), "sin")?)),
-            "cos" => return Ok(Val::Num(check_finite(get_1()?.cos(), "cos")?)),
-            "tan" => return Ok(Val::Num(check_finite(get_1()?.tan(), "tan")?)),
-            "asin" => return Ok(Val::Num(check_finite(get_1()?.asin(), "asin")?)),
-            "acos" => return Ok(Val::Num(check_finite(get_1()?.acos(), "acos")?)),
-            "atan" => return Ok(Val::Num(check_finite(get_1()?.atan(), "atan")?)),
+            "sin" => return Ok(Val::Num(check_finite(forma_core::det_math::sin(get_1()?), "sin")?)),
+            "cos" => return Ok(Val::Num(check_finite(forma_core::det_math::cos(get_1()?), "cos")?)),
+            "tan" => return Ok(Val::Num(check_finite(forma_core::det_math::tan(get_1()?), "tan")?)),
+            "asin" => return Ok(Val::Num(check_finite(forma_core::det_math::asin(get_1()?), "asin")?)),
+            "acos" => return Ok(Val::Num(check_finite(forma_core::det_math::acos(get_1()?), "acos")?)),
+            "atan" => return Ok(Val::Num(check_finite(forma_core::det_math::atan(get_1()?), "atan")?)),
             "abs" => return Ok(Val::Num(check_finite(get_1()?.abs(), "abs")?)),
             "deg" => return Ok(Val::Num(check_finite(get_1()?.to_degrees(), "deg")?)),
             "rad" => return Ok(Val::Num(check_finite(get_1()?.to_radians(), "rad")?)),
@@ -1257,7 +1343,7 @@ impl<'a> Parser<'a> {
                 }
                 let y = get_num(0, "y", None)?;
                 let x = get_num(1, "x", None)?;
-                return Ok(Val::Num(check_finite(y.atan2(x), "atan2")?));
+                return Ok(Val::Num(check_finite(forma_core::det_math::atan2(y, x), "atan2")?));
             }
             "pow" => {
                 if pos.len() > 2 {
@@ -1265,7 +1351,7 @@ impl<'a> Parser<'a> {
                 }
                 let base = get_num_any(0, &["base", "x"], None)?;
                 let exp = get_num_any(1, &["exp", "y", "p"], None)?;
-                return Ok(Val::Num(check_finite(base.powf(exp), "pow")?));
+                return Ok(Val::Num(check_finite(forma_core::det_math::powf(base, exp), "pow")?));
             }
             "clamp" => {
                 if pos.len() > 3 {
@@ -1422,24 +1508,38 @@ impl<'a> Parser<'a> {
                     && matches!(pos[0], Val::List(_))
                     && matches!(name, "add" | "union")
                 {
+                    self.mark_consumed_val(&pos[0]);
                     let mut meshes = pos[0].as_mesh_list(&ctx)?;
                     let first = meshes.remove(0);
                     if meshes.is_empty() {
                         return Ok(Val::Mesh(Arc::new(first)));
                     }
                     let op_id = self.scene.next_op();
-                    let out = forma_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
+                    let mut out = forma_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
+                    for s in &first.intents {
+                        out.add_intent(s);
+                    }
+                    for m in &meshes {
+                        for s in &m.intents {
+                            out.add_intent(s);
+                        }
+                    }
                     return Ok(Val::Mesh(Arc::new(out)));
                 }
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
                 let mut rest = pos;
-                let base = rest.remove(0).as_mesh(&ctx)?;
+                let base_val = rest.remove(0);
+                if matches!(name, "add" | "union" | "cut" | "sub" | "diff" | "intersect") {
+                    self.mark_consumed_val(&base_val);
+                }
+                let base = base_val.as_mesh(&ctx)?;
                 let out = self.apply_pipe_op(base, name, rest, kw, line)?;
                 return Ok(Val::Mesh(Arc::new(out)));
             }
+            "intent" => return self.eval_intent_call(pos, kw, &ctx),
             _ => {}
         }
 
@@ -1755,7 +1855,25 @@ impl<'a> Parser<'a> {
         Ok(Val::Mesh(Arc::new(mesh)))
     }
 
+    #[inline(never)]
     fn apply_pipe_op(
+        &mut self,
+        mesh: PolyMesh,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<PolyMesh, String> {
+        let intents = mesh.intents.clone();
+        let mut out = self.apply_pipe_op_inner(mesh, op_name, pos, kw, line)?;
+        for s in &intents {
+            out.add_intent(s);
+        }
+        Ok(out)
+    }
+
+    #[inline(never)]
+    fn apply_pipe_op_inner(
         &mut self,
         mut mesh: PolyMesh,
         op_name: &str,
@@ -1779,23 +1897,37 @@ impl<'a> Parser<'a> {
                     .first()
                     .or_else(|| kw.get("other"))
                     .ok_or(format!("{ctx}: missing operand"))?;
+                self.mark_consumed_val(operand);
                 if matches!(operand, Val::List(_)) {
                     if kw.contains_key("at") {
                         return Err(format!("{ctx}: solid list operand cannot be combined with at="));
                     }
                     let tools = operand.as_mesh_list(&ctx)?;
-                    if kind == BoolOp::Intersect {
+                    mesh = if kind == BoolOp::Intersect {
                         for t in &tools {
                             mesh = forma_core::boolean::boolean_op(&mesh, t, kind, None, op_id)
                                 .map_err(|e| format!("{ctx}: {e}"))?;
                         }
+                        mesh
                     } else {
-                        mesh = forma_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
-                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        forma_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
+                            .map_err(|e| format!("{ctx}: {e}"))?
+                    };
+                    if kind == BoolOp::Union {
+                        for t in &tools {
+                            for s in &t.intents {
+                                mesh.add_intent(s);
+                            }
+                        }
                     }
                     return Ok(mesh);
                 }
                 let other_mesh = operand.as_mesh(&ctx)?;
+                let union_intents = if kind == BoolOp::Union {
+                    other_mesh.intents.clone()
+                } else {
+                    Vec::new()
+                };
                 let placements = if let Some(at) = kw.get("at") {
                     let pts = at.as_vec3_list(&ctx)?;
                     if pts.len() > MAX_BATCH_POINTS {
@@ -1825,6 +1957,9 @@ impl<'a> Parser<'a> {
                     }
                     mesh = forma_core::boolean::boolean_op(&mesh, &inst, kind, None, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
+                }
+                for s in &union_intents {
+                    mesh.add_intent(s);
                 }
                 Ok(mesh)
             }
@@ -2098,6 +2233,21 @@ impl<'a> Parser<'a> {
                 let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "intent" => {
+                let note = kw
+                    .get("note")
+                    .or_else(|| kw.get("kind"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing intent string (e.g. 'press-fit')"))?
+                    .as_str(&ctx)?;
+                let tag = if let Some(w) = kw.get("with").or_else(|| kw.get("target")) {
+                    format!("{} (with {})", note.trim(), w.as_str(&ctx)?.trim())
+                } else {
+                    note.trim().to_string()
+                };
+                mesh.add_intent(&tag);
+                Ok(mesh)
             }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
         }

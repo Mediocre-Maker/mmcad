@@ -312,7 +312,7 @@ pub fn solidify_mesh(
             let next = mesh.verts[f.verts[(ci + 1) % k]];
             let e1 = (prev - p).normalized();
             let e2 = (next - p).normalized();
-            let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+            let ang = crate::det_math::acos(e1.dot(e2).clamp(-1.0, 1.0)).max(1e-4);
             v_norm[vi] += fnrm * ang;
             v_face_normals[vi].push(fnrm);
         }
@@ -569,7 +569,7 @@ pub fn deform_simple(
                     'y' | 'Y' => (v.y - min_t) / span_t - 0.5,
                     _ => (v.z - min_t) / span_t - 0.5,
                 };
-                let (s, cs) = (u * total_rad).sin_cos();
+                let (s, cs) = crate::det_math::sin_cos(u * total_rad);
                 *v = match axis {
                     'x' | 'X' => Vec3::new(v.x, c.y + rel.y * cs - rel.z * s, c.z + rel.y * s + rel.z * cs),
                     'y' | 'Y' => Vec3::new(c.x + rel.x * cs + rel.z * s, v.y, c.z - rel.x * s + rel.z * cs),
@@ -606,21 +606,21 @@ pub fn deform_simple(
                         'x' | 'X' => {
                             let theta = rel.x / radius;
                             let r = radius - rel.z;
-                            let (s, cs) = theta.sin_cos();
+                            let (s, cs) = crate::det_math::sin_cos(theta);
                             *v = Vec3::new(c.x + r * s, v.y, c.z + radius - r * cs);
                         }
                         // Bend along Y (curving toward +Z)
                         'y' | 'Y' => {
                             let theta = rel.y / radius;
                             let r = radius - rel.z;
-                            let (s, cs) = theta.sin_cos();
+                            let (s, cs) = crate::det_math::sin_cos(theta);
                             *v = Vec3::new(v.x, c.y + r * s, c.z + radius - r * cs);
                         }
                         // Bend along Z (curving toward +X)
                         _ => {
                             let theta = rel.z / radius;
                             let r = radius - rel.x;
-                            let (s, cs) = theta.sin_cos();
+                            let (s, cs) = crate::det_math::sin_cos(theta);
                             *v = Vec3::new(c.x + radius - r * cs, v.y, c.z + r * s);
                         }
                     }
@@ -690,8 +690,8 @@ pub fn deform_curve(
         let sa = ax.len();
         if sa > 1e-9 {
             let k = ax / sa;
-            let ang = sa.atan2(tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
-            let (s, cs) = ang.sin_cos();
+            let ang = crate::det_math::atan2(sa, tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
+            let (s, cs) = crate::det_math::sin_cos(ang);
             cur_n = (cur_n * cs + k.cross(cur_n) * s + k * (k.dot(cur_n) * (1.0 - cs))).normalized();
             cur_b = tangents[i].cross(cur_n).normalized();
         }

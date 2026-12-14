@@ -58,7 +58,7 @@ fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<
 /// a single connected, open topological disk with bounded angular drift (zero foldovers!).
 fn segment_charts(mesh: &PolyMesh, angle_deg: f64) -> Vec<Vec<usize>> {
     let nf = mesh.faces.len();
-    let cos_thresh = angle_deg.clamp(5.0, 179.0).to_radians().cos();
+    let cos_thresh = crate::det_math::cos(angle_deg.clamp(5.0, 179.0).to_radians());
     let face_n: Vec<Vec3> = (0..nf).map(|fi| mesh.face_normal(fi)).collect();
     let adj = mesh.build_adjacency();
 
@@ -439,8 +439,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
             if dx * dx + dy * dy < 1e-18 { continue; }
-            let ang = -dy.atan2(dx);
-            let (s, c) = ang.sin_cos();
+            let ang = crate::det_math::atan2(-dy, dx);
+            let (s, c) = crate::det_math::sin_cos(ang);
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
             for &[u, v] in test_pts {
@@ -458,7 +458,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
     } else {
         best_ang = 0.0;
     }
-    let (s, c) = best_ang.sin_cos();
+    let (s, c) = crate::det_math::sin_cos(best_ang);
     let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
     for uv in &mut uvs {

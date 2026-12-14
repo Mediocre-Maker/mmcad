@@ -47,7 +47,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform" | "unwrap" | "uv" | "remesh" | "bisect"
-             | "mat" | "material" | "color"
+             | "mat" | "material" | "color" | "intent"
 
 selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim"
               | "rim" | "sharp" | "boundary" | "all"
@@ -63,6 +63,7 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "dist" | "amt" | "depth" | "levels" | "union" | "mode" | "val" | "gap"
              | "lo" | "hi" | "exp" | "a" | "b"
              | "name" | "unit" | "color" | "metallic" | "roughness" | "tag" | "other" | "base"
+             | "part" | "note" | "kind" | "with" | "target"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

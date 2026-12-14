@@ -91,6 +91,20 @@ section(flange, 0.0)
   assert.ok(cliOut.includes("WT=ok") && cliOut.includes("NM=0"), cliOut);
   assert.ok(statSync(cliGlb).size > 500 && statSync(cliPng).size > 1000 && statSync(cliSvg).size > 500);
 
+  const rawGlb = await exportMesh(flangeCode, "glb", { strict: true });
+  const quantGlb = await exportMesh(flangeCode, "glb", { strict: true, quantize: true });
+  assert.ok(quantGlb.length < rawGlb.length, "quantized GLB smaller via exportMesh");
+
+  const cliQuantGlb = join(tmp, "cli_quant.glb");
+  execFileSync(process.execPath, [cli, "eval", "--strict", "--quantize", "--out", cliQuantGlb], {
+    input: "g = gear(16, module=1.5, h=5, bore=4, z0=0)",
+    encoding: "utf-8",
+  });
+  const qBuf = readFileSync(cliQuantGlb);
+  const qJlen = qBuf.readUInt32LE(12);
+  const qMeta = JSON.parse(qBuf.subarray(20, 20 + qJlen).toString("utf8"));
+  assert.deepEqual(qMeta.extensionsRequired, ["KHR_mesh_quantization"]);
+
   const cliDfmOut = execFileSync(
     process.execPath,
     [cli, "eval", "--strict", "--print-check", "--bed", "256x256x256", "--json"],

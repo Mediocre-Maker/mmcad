@@ -596,7 +596,7 @@ pub fn make_extrude_2d_with_holes(
         for i in 0..n {
             let (x0, y0) = pts[i];
             let (x1, y1) = pts[(i + 1) % n];
-            if (x1 - x0).hypot(y1 - y0) <= 1e-9 {
+            if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
                 return Err(format!(
                     "extrude2d {label} polygon contains duplicate consecutive or closing points"
                 ));
@@ -734,15 +734,15 @@ pub fn make_sweep_advanced(
             let sa = ax.len();
             if sa > 1e-9 {
                 let k = ax / sa;
-                let ang = sa.atan2(tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
-                let (s, cs) = ang.sin_cos();
+                let ang = crate::det_math::atan2(sa, tangents[i - 1].dot(tangents[i]).clamp(-1.0, 1.0));
+                let (s, cs) = crate::det_math::sin_cos(ang);
                 normal = (normal * cs + k.cross(normal) * s + k * (k.dot(normal) * (1.0 - cs))).normalized();
                 binormal = tangents[i].cross(normal).normalized();
             }
         }
         let u = (i as f64) / ((n - 1).max(1) as f64);
         let sc = 1.0 + (sc_end - 1.0) * u;
-        let (st, ct) = (twist_rad * u).sin_cos();
+        let (st, ct) = crate::det_math::sin_cos(twist_rad * u);
         let mut ring = Vec::with_capacity(prof.len());
         for &(px, py) in &prof {
             let rx = (px * ct - py * st) * sc;

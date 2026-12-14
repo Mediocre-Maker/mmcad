@@ -96,6 +96,8 @@ pub struct PolyMesh {
     pub smooth_angle_deg: Option<f64>,
     #[serde(default)]
     pub weighted_normals: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intents: Vec<String>,
     next_lineage: LineageId,
 }
 
@@ -113,7 +115,16 @@ impl PolyMesh {
             materials: Vec::new(),
             smooth_angle_deg: None,
             weighted_normals: false,
+            intents: Vec::new(),
             next_lineage: 1,
+        }
+    }
+
+    /// Record a canonical trimmed design-intent annotation (deduplicated, preserving insertion order).
+    pub fn add_intent(&mut self, note: &str) {
+        let trimmed = note.trim();
+        if !trimmed.is_empty() && !self.intents.iter().any(|s| s == trimmed) {
+            self.intents.push(trimmed.to_string());
         }
     }
 
@@ -128,7 +139,7 @@ impl PolyMesh {
                 .collect();
         };
 
-        let cos_thresh = angle_deg.clamp(0.0, 180.0).to_radians().cos();
+        let cos_thresh = crate::det_math::cos(angle_deg.clamp(0.0, 180.0).to_radians());
         let face_area: Vec<f64> = if self.weighted_normals {
             (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
         } else {
@@ -164,7 +175,7 @@ impl PolyMesh {
                                 let next = self.verts[nf_verts[(nci + 1) % k]];
                                 let e1 = (prev - p).normalized();
                                 let e2 = (next - p).normalized();
-                                let ang = e1.dot(e2).clamp(-1.0, 1.0).acos().max(1e-4);
+                                let ang = crate::det_math::acos(e1.dot(e2).clamp(-1.0, 1.0)).max(1e-4);
                                 w *= ang;
                             }
                             acc += fn1 * w;
@@ -350,7 +361,7 @@ impl PolyMesh {
         let n0 = self.face_normal(f0);
         let n1 = self.face_normal(f1);
         let d = n0.dot(n1).clamp(-1.0, 1.0);
-        d.acos()
+        crate::det_math::acos(d)
     }
 
     /// Triangulate a single face using fan (for convex) or ear-clipping (for concave n-gons).
@@ -640,6 +651,9 @@ impl PolyMesh {
             }
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);
+        }
+        for s in &other.intents {
+            self.add_intent(s);
         }
     }
 

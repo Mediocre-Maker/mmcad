@@ -265,7 +265,31 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     read_glb_bytes_with_opts(bytes, None)
 }
 
+#[inline(never)]
+fn decode_glb_comp(bin: &[u8], o: usize, ctype: u64, norm: bool) -> f64 {
+    match ctype {
+        5120 => {
+            let v = (bin[o] as i8) as f64;
+            if norm { (v / 127.0).max(-1.0) } else { v }
+        }
+        5121 => {
+            let v = bin[o] as f64;
+            if norm { v / 255.0 } else { v }
+        }
+        5122 => {
+            let v = i16::from_le_bytes([bin[o], bin[o + 1]]) as f64;
+            if norm { (v / 32767.0).max(-1.0) } else { v }
+        }
+        5123 => {
+            let v = u16::from_le_bytes([bin[o], bin[o + 1]]) as f64;
+            if norm { v / 65535.0 } else { v }
+        }
+        _ => f32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]) as f64,
+    }
+}
+
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
+#[inline(never)]
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -300,8 +324,24 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
         off += clen;
     }
     let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
-    let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
     let gltf: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("GLB JSON parse: {e}"))?;
+    if let Some(req_exts) = gltf.get("extensionsRequired").and_then(|v| v.as_array()) {
+        for ext_val in req_exts {
+            if let Some(ext_name) = ext_val.as_str() {
+                if ext_name == "KHR_meshopt_compression" || ext_name == "EXT_meshopt_compression" {
+                    return Err(format!(
+                        "GLB uses required extension '{ext_name}' which is not supported; decompress meshopt buffers before importing"
+                    ));
+                }
+                if ext_name != "KHR_mesh_quantization" {
+                    return Err(format!(
+                        "GLB requires unsupported glTF extension '{ext_name}'"
+                    ));
+                }
+            }
+        }
+    }
+    let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
 
     // Determine whether to convert glTF Y-up -> Forma Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy forma-core 0.2/0.4 GLBs without `asset.extras.forma_yup`
@@ -413,19 +453,36 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
             let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
             let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
             let pos_count = pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let pos_ctype = pos_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+            let pos_norm = pos_acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pos_elem_sz = match pos_ctype {
+                5120 | 5121 => 3usize,
+                5122 | 5123 => 6usize,
+                5126 => 12usize,
+                other => return Err(format!("GLB unsupported POSITION componentType {other}")),
+            };
             let pos_off = pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
                 + pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_stride = pos_bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
-            if pos_stride < 12 || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + 12 > bin.len() {
+            let pos_stride = pos_bv
+                .get("byteStride")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(pos_elem_sz as u64) as usize;
+            if pos_stride < pos_elem_sz || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + pos_elem_sz > bin.len() {
                 return Err("GLB POSITION buffer slice out of bounds".into());
             }
+
+            let comp_step = match pos_ctype {
+                5120 | 5121 => 1usize,
+                5122 | 5123 => 2usize,
+                _ => 4usize,
+            };
 
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
             for i in 0..pos_count {
                 let p_off = pos_off + i * pos_stride;
-                let x = f32::from_le_bytes([bin[p_off], bin[p_off + 1], bin[p_off + 2], bin[p_off + 3]]) as f64;
-                let y = f32::from_le_bytes([bin[p_off + 4], bin[p_off + 5], bin[p_off + 6], bin[p_off + 7]]) as f64;
-                let z = f32::from_le_bytes([bin[p_off + 8], bin[p_off + 9], bin[p_off + 10], bin[p_off + 11]]) as f64;
+                let x = decode_glb_comp(bin, p_off, pos_ctype, pos_norm);
+                let y = decode_glb_comp(bin, p_off + comp_step, pos_ctype, pos_norm);
+                let z = decode_glb_comp(bin, p_off + 2 * comp_step, pos_ctype, pos_norm);
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return Err("GLB contains non-finite vertex".into());
                 }
@@ -487,12 +544,16 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     5125 => 4usize,
                     other => return Err(format!("GLB unsupported index componentType {other}")),
                 };
-                if ioff + count * elem_sz > bin.len() {
+                let istride = idx_bv
+                    .get("byteStride")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(elem_sz as u64) as usize;
+                if istride < elem_sz || count == 0 || ioff + (count - 1) * istride + elem_sz > bin.len() {
                     return Err("GLB indices buffer out of bounds".into());
                 }
                 let mut v = Vec::with_capacity(count);
                 for i in 0..count {
-                    let o = ioff + i * elem_sz;
+                    let o = ioff + i * istride;
                     let ix = match ctype {
                         5121 => bin[o] as usize,
                         5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as usize,

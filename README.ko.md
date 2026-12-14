@@ -25,8 +25,9 @@
 - **길이 단위 보장 (`mm` 기본, `cm` / `m` / `in`):** `Forma-Pipe`의 `units(mm)` 또는 CLI `--unit` 옵션으로 물리 스케일을 일관되게 유지합니다.
   - **`.3mf`:** `<model unit="millimeter|centimeter|meter|inch">` 명시 기록
   - **`.step` / `.stp`:** ISO 10303-21 `SI_UNIT` (`mm`/`cm`/`m`) 및 `CONVERSION_BASED_UNIT('INCH', ...)` (`in`) 기록
-  - **`.glb` (glTF 2.0 Y-up):** 표준에 맞춰 미터(`m`) 단위로 자동 환산 (`mm` ×0.001, `cm` ×0.01, `m` ×1.0, `in` ×0.0254)
-- **Pure-Rust 3D 프린팅 DFM 게이트 (`--print-check`):** 슬라이서 투입 전 watertight/비다양체(`WT`/`NM=0`/`B=0`), 물리 치수 및 빌드 베드(`--bed WxDxH`) 수용 여부, BVH 기반 최소 벽 두께(`--min-wall`), 오버행 각도(`--max-overhang`), 다중 셸 중첩 및 공중 부양 파트를 네이티브 CLI·WASM CLI·Node ESM·MCP 전역에서 동일하게 검사합니다.
+  - **`.glb` (glTF 2.0 Y-up):** 표준에 맞춰 미터(`m`) 단위로 자동 환산 (`mm` ×0.001, `cm` ×0.01, `m` ×1.0, `in` ×0.0254) 및 선택적 `--quantize` (`KHR_mesh_quantization`) 압축 지원 (`KHR_meshopt_compression` 필수 파일 가져오기 시 명확한 진단 후 즉시 중단)
+- **크로스 플랫폼 `Native == WASM` 비트 일치 수학:** 호스트 `libm`/FMA 없이 순수 Rust IEEE-754 초월함수로 네이티브와 WASM이 동일한 `.glb` SHA-256 해시를 보장합니다.
+- **Pure-Rust 3D 프린팅·구조 DFM 게이트 (`check`, `lint`, `--print-check`):** 일반 `eval` 지연 `0 ms`로 지연 실행되며, watertight/비다양체(`WT`/`NM=0`/`B=0`), 빌드 베드(`--bed WxDxH`), 최소 벽 두께(`--min-wall`), 빌드 플레이트 접촉 제외 오버행 및 부양 아일랜드, 주축 단면 슬라이싱 기반 약한 목(weak-section)·응력 집중 노치(stress riser) 및 `intent("press-fit", ...)` 허용 간섭을 검사합니다.
 
 ---
 
