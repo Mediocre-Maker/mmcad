@@ -433,6 +433,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "branches" => &[
             "length", "len", "h", "d", "diameter", "r", "radius", "levels", "children",
             "attach", "angle", "azimuth", "length_ratio", "diameter_ratio", "tip_ratio",
+            "min_d", "min_diameter",
             "wander", "droop", "jitter", "segs", "segments", "facets", "crown_tip",
             "union", "seed", "rot", "rotate", "at", "center", "z0",
         ],
@@ -447,7 +448,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "merge" => &["parts", "other", "union"],
         "tufts" => &[
             "shape", "kind", "mode", "blades", "lobes", "n", "count", "height", "h",
-            "width", "w", "r", "radius", "spread", "lean", "lean_deg", "curl", "amp",
+            "width", "w", "r", "radius", "spread", "lean", "lean_deg", "curl", "amp", "tip_ratio",
             "facets", "segs", "segments", "detail", "seed", "rot", "rotate", "at", "center", "z0",
         ],
         "vary" => &["base", "spread", "index", "i", "seed"],
@@ -2990,6 +2991,7 @@ impl<'a> Parser<'a> {
                 if let Some(v) = kw.get("length_ratio") { bp.length_ratio = v.as_num(ctx)?; }
                 if let Some(v) = kw.get("diameter_ratio") { bp.diameter_ratio = v.as_num(ctx)?; }
                 if let Some(v) = kw.get("tip_ratio") { bp.tip_ratio = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("min_d").or_else(|| kw.get("min_diameter")) { bp.min_d = v.as_num(ctx)?; }
                 if let Some(v) = kw.get("wander") { bp.wander = v.as_num(ctx)?; }
                 if let Some(v) = kw.get("droop") { bp.droop = v.as_num(ctx)?; }
                 if let Some(v) = kw.get("jitter") { bp.jitter = v.as_num(ctx)?; }
@@ -3045,8 +3047,9 @@ impl<'a> Parser<'a> {
                         let facets_v = kw.get("facets").or_else(|| kw.get("segs")).or_else(|| kw.get("segments"))
                             .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(4.0);
                         let facets = crate::parse_count(facets_v, "facets", 3, ctx)?;
-                        forma_core::nature::make_tufts_cone(
-                            blades, height, width, spread, lean, curl, facets, s_u64, op_id,
+                        let tip_ratio = kw.get("tip_ratio").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                        forma_core::nature::make_tufts_cone_with_tip(
+                            blades, height, width, spread, lean, curl, facets, tip_ratio, s_u64, op_id,
                         ).map_err(|e| format!("{ctx}: {e}"))
                     }
                     other => Err(format!("{ctx}: unknown tufts shape '{other}' (use 'cone' or 'pad')")),

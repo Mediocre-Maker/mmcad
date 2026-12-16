@@ -7,9 +7,9 @@ use forma_core::invariants::MeshInvariants;
 use forma_core::math::Vec3;
 use forma_core::nature::{
     convex_hull_points, displace_mesh, filter_frames, jitter_vec3, make_branches, make_seeded_hull,
-    make_tufts_cone, make_tufts_pad, offset_frames, phyllotaxis, place_on_frames, raycast_down_z,
-    scatter_mesh, snap_mesh_to_target, subdivide_max_edge, vary, BranchParams, NoiseField,
-    NoiseKind, GOLDEN_ANGLE_DEG,
+    make_tufts_cone, make_tufts_cone_with_tip, make_tufts_pad, offset_frames, phyllotaxis,
+    place_on_frames, raycast_down_z, scatter_mesh, snap_mesh_to_target, subdivide_max_edge, vary,
+    BranchParams, NoiseField, NoiseKind, GOLDEN_ANGLE_DEG,
 };
 use forma_core::primitives::make_box;
 use forma_core::MeshInvariants as Inv;
@@ -87,6 +87,7 @@ fn test_principle2_branches_closed_tubes_and_tip_frames() {
         length_ratio: 0.55,
         diameter_ratio: 0.55,
         tip_ratio: 0.22,
+        min_d: 0.0,
         wander: 0.25,
         droop: 0.05,
         jitter: 0.12,
@@ -259,4 +260,143 @@ fn test_principle6_spatial_shader_uv_bake_and_untextured_invariance() {
         let area2 = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
         assert!(area2 > 1e-12, "flipped/degenerate UV tri area2={area2}");
     }
+}
+
+#[test]
+fn test_branches_min_d_floor_and_tufts_cone_blunt_tip() {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+    let radial_segs = 10usize;
+    let params_floor = BranchParams {
+        length: 2.8,
+        diameter: 0.24,
+        levels: 3,
+        children: 3,
+        attach_min: 0.40,
+        attach_max: 0.88,
+        angle_deg: 48.0,
+        azimuth_deg: GOLDEN_ANGLE_DEG,
+        length_ratio: 0.50,
+        diameter_ratio: 0.40,
+        tip_ratio: 0.20,
+        min_d: 0.12,
+        wander: 0.20,
+        droop: 0.06,
+        jitter: 0.15,
+        radial_segs,
+        crown_tip: true,
+        union_shells: false,
+        seed: 301,
+    };
+    let tree = make_branches(&params_floor, 90).unwrap();
+    let inv = MeshInvariants::compute(&tree);
+    assert_strict_manifold(&inv, "branches_min_d");
+    assert!(tree.tip_frames.iter().all(|f| f.scale >= 0.06 - 1e-9));
+
+    // Partition face shells via shared vertices and verify every ring diameter across all shells
+    let nf = tree.faces.len();
+    let mut parent: Vec<usize> = (0..nf).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut v2f: BTreeMap<usize, usize> = BTreeMap::new();
+    for (fi, f) in tree.faces.iter().enumerate() {
+        for &vi in &f.verts {
+            if let Some(&prev) = v2f.get(&vi) {
+                let ra = find(&mut parent, fi);
+                let rb = find(&mut parent, prev);
+                if ra != rb {
+                    parent[rb] = ra;
+                }
+            } else {
+                v2f.insert(vi, fi);
+            }
+        }
+    }
+    let mut shells: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for fi in 0..nf {
+        let r = find(&mut parent, fi);
+        shells.entry(r).or_default().push(fi);
+    }
+    assert!(shells.len() >= 10, "expected >= 10 branch shells, got {}", shells.len());
+
+    let mut checked_rings = 0usize;
+    for face_ids in shells.values() {
+        let mut adj: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let mut bark_verts: BTreeSet<usize> = BTreeSet::new();
+        for &fi in face_ids {
+            let f = &tree.faces[fi];
+            if f.tags.iter().any(|t| t == "bark") {
+                for &vi in &f.verts {
+                    bark_verts.insert(vi);
+                }
+            }
+            let vs = &f.verts;
+            for k in 0..vs.len() {
+                let a = vs[k];
+                let b = vs[(k + 1) % vs.len()];
+                adj.entry(a).or_default().insert(b);
+                adj.entry(b).or_default().insert(a);
+            }
+        }
+        let apexes: Vec<usize> = adj.iter().filter(|(_, s)| s.len() == radial_segs).map(|(&v, _)| v).collect();
+        assert_eq!(apexes.len(), 2, "expected 2 apexes per closed branch shell");
+        let start = apexes[0];
+        let mut dist: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut q = VecDeque::new();
+        dist.insert(start, 0);
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            let d = dist[&u];
+            for &v in &adj[&u] {
+                if !dist.contains_key(&v) {
+                    dist.insert(v, d + 1);
+                    q.push_back(v);
+                }
+            }
+        }
+        let mut layers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (v, d) in dist {
+            layers.entry(d).or_default().push(v);
+        }
+        for ring in layers.values() {
+            if ring.len() != radial_segs || !ring.iter().all(|v| bark_verts.contains(v)) {
+                continue;
+            }
+            let mut center = Vec3::ZERO;
+            for &vi in ring {
+                center += tree.verts[vi];
+            }
+            center = center / (radial_segs as f64);
+            let r_mean: f64 = ring.iter().map(|&vi| (tree.verts[vi] - center).len()).sum::<f64>()
+                / (radial_segs as f64);
+            assert!(
+                2.0 * r_mean >= 0.12 - 1e-6,
+                "ring diameter {} below min_d 0.12",
+                2.0 * r_mean
+            );
+            checked_rings += 1;
+        }
+    }
+    assert!(checked_rings > 40);
+
+    // Backwards-compatible default min_d=0.0 permits slender tips < 0.03 radius
+    let mut params_default = params_floor;
+    params_default.min_d = 0.0;
+    let tree_thin = make_branches(&params_default, 91).unwrap();
+    assert!(tree_thin.tip_frames.iter().any(|f| f.scale < 0.03));
+
+    // Blunt-tip cone tufts
+    let pointed = make_tufts_cone(6, 0.40, 0.13, 0.08, 20.0, 0.15, 5, 301, 92).unwrap();
+    let pointed_zero = make_tufts_cone_with_tip(6, 0.40, 0.13, 0.08, 20.0, 0.15, 5, 0.0, 301, 92).unwrap();
+    assert_eq!(pointed.verts.len(), pointed_zero.verts.len());
+    assert_eq!(pointed.faces.len(), pointed_zero.faces.len());
+    let blunt = make_tufts_cone_with_tip(6, 0.40, 0.13, 0.08, 20.0, 0.15, 5, 0.26, 301, 93).unwrap();
+    let blunt_inv = MeshInvariants::compute(&blunt);
+    assert_strict_manifold(&blunt_inv, "tufts_cone_blunt");
+    assert!(blunt.faces.len() > pointed.faces.len());
 }

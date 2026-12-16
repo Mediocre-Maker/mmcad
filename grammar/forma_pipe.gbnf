@@ -79,7 +79,7 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "prop" | "upright" | "z_min" | "scale_var" | "scale_by_frame" | "yaw_jitter" | "parts"
              | "shape" | "blades" | "lobes" | "height" | "spread" | "lean" | "lean_deg" | "curl" | "detail"
              | "index" | "i" | "pos" | "dome" | "accent" | "moss" | "moss_nz" | "moss_blend" | "moss_noise"
-             | "m" | "threshold" | "blend" | "noise" | "tex_size" | "res"
+             | "m" | "threshold" | "blend" | "noise" | "tex_size" | "res" | "min_d" | "min_diameter"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

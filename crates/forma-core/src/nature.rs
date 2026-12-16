@@ -1071,6 +1071,7 @@ pub struct BranchParams {
     pub length_ratio: f64,
     pub diameter_ratio: f64,
     pub tip_ratio: f64,
+    pub min_d: f64,
     pub wander: f64,
     pub droop: f64,
     pub jitter: f64,
@@ -1094,6 +1095,7 @@ impl Default for BranchParams {
             length_ratio: 0.62,
             diameter_ratio: 0.56,
             tip_ratio: 0.34,
+            min_d: 0.0,
             wander: 0.14,
             droop: 0.08,
             jitter: 0.22,
@@ -1250,7 +1252,11 @@ fn grow_branch_rec(
 ) {
     let steps = if level == 0 { 8usize } else { 6usize };
     let is_trunk = level == 0;
-    let r_end = (r_base * params.tip_ratio).max(0.005 * length.max(0.1));
+    let min_r = 0.5 * params.min_d.max(0.0);
+    let r_start = r_base.max(min_r);
+    let r_end = (r_start * params.tip_ratio)
+        .max(0.005 * length.max(0.1))
+        .max(min_r);
 
     // Socket-embed child branches slightly inside parent cross-section
     let dir_u = if dir.len_sq() > 1e-18 {
@@ -1258,12 +1264,17 @@ fn grow_branch_rec(
     } else {
         Vec3::Z
     };
+    let embed = if params.min_d > 0.0 {
+        (0.28 * parent_r_at_attach).max(0.45 * r_start.min(parent_r_at_attach))
+    } else {
+        0.28 * parent_r_at_attach
+    };
     let origin = if is_trunk {
         Vec3::new(start.x, start.y, 0.0)
     } else {
-        start - dir_u * (0.28 * parent_r_at_attach)
+        start - dir_u * embed
     };
-    let total_len = length + if is_trunk { 0.0 } else { 0.28 * parent_r_at_attach };
+    let total_len = length + if is_trunk { 0.0 } else { embed };
 
     let mut cur_p = origin;
     let mut cur_d = dir_u;
@@ -1271,7 +1282,7 @@ fn grow_branch_rec(
         origin,
         cur_d,
         vary(0.0, PI, branch_uid, params.seed ^ 0x777),
-        r_base,
+        r_start,
     );
     let ax_u = frame_base.tangent;
     let ax_v = frame_base.binormal;
@@ -1290,13 +1301,15 @@ fn grow_branch_rec(
         } else {
             1.0
         };
-        let r = (r_base + (r_end - r_base) * det_math::powf(u, 0.85)) * flare;
+        let r = ((r_start + (r_end - r_start) * det_math::powf(u, 0.85)) * flare)
+            .max(0.004)
+            .max(min_r);
         pts.push(canon_vec3(cur_p));
-        radii.push(r.max(0.004));
+        radii.push(r);
         if s == steps {
             break;
         }
-        // Organic curvature + gentle droop/phototropism, clamped to <= 22 deg per segment
+        // Organic curvature + gentle droop/phototropism, clamped to avoid inner-bend self-intersection
         let bend_u = params.wander
             * det_math::sin(u * 4.2 + phase_u)
             + vary(0.0, params.wander * 0.45, branch_uid * 17 + s as i64, params.seed);
@@ -1308,13 +1321,18 @@ fn grow_branch_rec(
             next_d.z += params.droop * (0.35 - u) * 0.55;
         }
         next_d = next_d.normalized();
-        // Clamp step bend angle so wide tube rings never fold/self-intersect
         let cos_a = cur_d.dot(next_d).clamp(-1.0, 1.0);
-        let max_cos = 0.927; // cos(22 deg)
+        let (max_deg, max_cos) = if params.min_d > 0.0 {
+            let d = det_math::to_degrees(det_math::atan2(0.75 * seg_len, r_start.max(1e-6)))
+                .clamp(6.0, 22.0);
+            (d, det_math::cos(det_math::to_radians(d)))
+        } else {
+            (22.0, 0.927)
+        };
         if cos_a < max_cos {
             let ax = cur_d.cross(next_d);
             if ax.len_sq() > 1e-18 {
-                next_d = rodrigues(cur_d, ax.normalized(), det_math::to_radians(22.0)).normalized();
+                next_d = rodrigues(cur_d, ax.normalized(), det_math::to_radians(max_deg)).normalized();
             }
         }
         cur_d = next_d;
@@ -1374,7 +1392,7 @@ fn grow_branch_rec(
             * params.length_ratio
             * (0.72 + 0.32 * (1.0 - t))
             * vary(1.0, 0.20 * params.jitter, c_uid, params.seed ^ 0x919);
-        let child_r = (parent_r * params.diameter_ratio).max(0.008);
+        let child_r = (parent_r * params.diameter_ratio).max(0.008).max(min_r);
 
         grow_branch_rec(
             params,
@@ -1401,6 +1419,9 @@ pub fn make_branches(params: &BranchParams, op_id: u32) -> Result<PolyMesh, Stri
     if !params.diameter.is_finite() || params.diameter <= 1e-6 {
         return Err(format!("branches requires d > 0 (got {})", params.diameter));
     }
+    if !params.min_d.is_finite() || params.min_d < 0.0 {
+        return Err(format!("branches requires min_d >= 0 (got {})", params.min_d));
+    }
     let levels = params.levels.clamp(1, 5);
     let children = params.children.min(12);
     let radial_segs = params.radial_segs.clamp(5, 24);
@@ -1416,6 +1437,7 @@ pub fn make_branches(params: &BranchParams, op_id: u32) -> Result<PolyMesh, Stri
     let lean_x = vary(0.0, p.wander * 0.35, 1, p.seed ^ 0x1234);
     let lean_y = vary(0.0, p.wander * 0.35, 2, p.seed ^ 0x5678);
     let root_dir = Vec3::new(lean_x, lean_y, 1.0).normalized();
+    let root_r = (p.diameter * 0.5).max(0.5 * p.min_d);
 
     grow_branch_rec(
         &p,
@@ -1424,8 +1446,8 @@ pub fn make_branches(params: &BranchParams, op_id: u32) -> Result<PolyMesh, Stri
         Vec3::ZERO,
         root_dir,
         p.length,
-        p.diameter * 0.5,
-        p.diameter * 0.5,
+        root_r,
+        root_r,
         op_id,
         &mut shells,
         &mut tips,
@@ -1781,7 +1803,7 @@ pub fn place_on_frames(
 // ---------------------------------------------------------------------------
 
 /// Build a closed manifold grass/herb blade cluster (`shape = "cone"`).
-/// Every blade is a closed 3-ring tapered polygonal spindle (`WT=ok, NM=0, B=0`).
+/// Every blade is a closed tapered polygonal spindle (`WT=ok, NM=0, B=0`).
 #[allow(clippy::too_many_arguments)]
 pub fn make_tufts_cone(
     blades: usize,
@@ -1794,8 +1816,30 @@ pub fn make_tufts_cone(
     seed: u64,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_tufts_cone_with_tip(blades, height, width, spread, lean_deg, curl, facets, 0.0, seed, op_id)
+}
+
+/// Build a closed manifold grass/herb blade cluster (`shape = "cone"`) with optional
+/// blunt tip width ratio `tip_ratio` in `0.0..=0.85` (`0.0` produces pointed spindles;
+/// `> 0.0` terminates each blade in a closed bevel cap, avoiding hairline spikes).
+#[allow(clippy::too_many_arguments)]
+pub fn make_tufts_cone_with_tip(
+    blades: usize,
+    height: f64,
+    width: f64,
+    spread: f64,
+    lean_deg: f64,
+    curl: f64,
+    facets: usize,
+    tip_ratio: f64,
+    seed: u64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if !height.is_finite() || height <= 1e-6 || !width.is_finite() || width <= 1e-6 {
         return Err("tufts('cone') requires positive height and width".into());
+    }
+    if !tip_ratio.is_finite() || !(0.0..=0.85).contains(&tip_ratio) {
+        return Err(format!("tufts('cone') requires tip_ratio in 0.0..=0.85 (got {tip_ratio})"));
     }
     let blades = blades.clamp(1, 32);
     let facets = facets.clamp(3, 12);
@@ -1822,24 +1866,39 @@ pub fn make_tufts_cone(
 
         // Spine with gentle outward lean and tip arch
         let lean_vec = rad_dir * det_math::sin(lean) + Vec3::new(0.0, 0.0, det_math::cos(lean));
-        let p0 = base_c;
-        let p1 = base_c + lean_vec * (bh * 0.34);
-        let p2 = base_c + lean_vec * (bh * 0.68) + rad_dir * (curl * bh * 0.22);
-        let p3 = base_c + lean_vec * (bh * 0.90) + rad_dir * (curl * bh * 0.45);
-        let p_tip = base_c + lean_vec * bh + rad_dir * (curl * bh * 0.58);
-
         let mut single = PolyMesh::new();
-        let v_root = single.add_vert(canon_vec3(p0));
-        let radii_xy = [
-            (bw * 0.48, bthick * 0.48),
-            (bw * 0.42, bthick * 0.42),
-            (bw * 0.18, bthick * 0.18),
-        ];
-        let centers = [p1, p2, p3];
-        let mut rings = Vec::with_capacity(3);
-        for (ri, &cp) in centers.iter().enumerate() {
-            let (rx, ry) = radii_xy[ri];
-            let next_p = if ri + 1 < 3 { centers[ri + 1] } else { p_tip };
+        let v_root = single.add_vert(canon_vec3(base_c));
+        let (rings_data, p_tip): (Vec<(Vec3, (f64, f64))>, Vec3) = if tip_ratio > 1e-6 {
+            let tr = tip_ratio;
+            let p1 = base_c + lean_vec * (bh * 0.30);
+            let p2 = base_c + lean_vec * (bh * 0.62) + rad_dir * (curl * bh * 0.20);
+            let p3 = base_c + lean_vec * (bh * 0.85) + rad_dir * (curl * bh * 0.42);
+            let p4 = base_c + lean_vec * (bh * 0.96) + rad_dir * (curl * bh * 0.54);
+            let tip = base_c + lean_vec * bh + rad_dir * (curl * bh * 0.58);
+            let data = vec![
+                (p1, (bw * 0.48, bthick * 0.48)),
+                (p2, (bw * (0.40 + 0.08 * tr), bthick * (0.40 + 0.08 * tr))),
+                (p3, (bw * (0.20 + 0.22 * tr), bthick * (0.20 + 0.22 * tr))),
+                (p4, (bw * (0.50 * tr), bthick * (0.50 * tr))),
+            ];
+            (data, tip)
+        } else {
+            let p1 = base_c + lean_vec * (bh * 0.34);
+            let p2 = base_c + lean_vec * (bh * 0.68) + rad_dir * (curl * bh * 0.22);
+            let p3 = base_c + lean_vec * (bh * 0.90) + rad_dir * (curl * bh * 0.45);
+            let tip = base_c + lean_vec * bh + rad_dir * (curl * bh * 0.58);
+            let data = vec![
+                (p1, (bw * 0.48, bthick * 0.48)),
+                (p2, (bw * 0.42, bthick * 0.42)),
+                (p3, (bw * 0.18, bthick * 0.18)),
+            ];
+            (data, tip)
+        };
+
+        let n_rings = rings_data.len();
+        let mut rings = Vec::with_capacity(n_rings);
+        for (ri, &(cp, (rx, ry))) in rings_data.iter().enumerate() {
+            let next_p = if ri + 1 < n_rings { rings_data[ri + 1].0 } else { p_tip };
             let tan_z = (next_p - cp).normalized();
             let b_rad = lat_dir.cross(tan_z).normalized();
             let mut ring = Vec::with_capacity(facets);
@@ -1856,14 +1915,14 @@ pub fn make_tufts_cone(
         for fi in 0..facets {
             let nf = (fi + 1) % facets;
             single.add_face(smallvec![v_root, rings[0][nf], rings[0][fi]], op_id, Some("foliage"));
-            for ri in 0..2 {
+            for ri in 0..(n_rings - 1) {
                 single.add_face(
                     smallvec![rings[ri][fi], rings[ri][nf], rings[ri + 1][nf], rings[ri + 1][fi]],
                     op_id,
                     Some("foliage"),
                 );
             }
-            single.add_face(smallvec![rings[2][fi], rings[2][nf], v_tip], op_id, Some("foliage"));
+            single.add_face(smallvec![rings[n_rings - 1][fi], rings[n_rings - 1][nf], v_tip], op_id, Some("foliage"));
         }
         single.ensure_outward_winding();
         out.append_mesh(&single);

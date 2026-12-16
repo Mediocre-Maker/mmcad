@@ -147,9 +147,9 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         "nature" | "organic" => Ok(
             "Forma-Pipe // Procedural Nature & Organic Props:\n\
              - Fields & Hull: `noise|fbm|ridged|strata|waves(freq=, octaves=, warp=, seed=)` ; `subdivide(step)` ; `displace(field, amp=, step=, fade=(z0,z1), pin_bottom=true)` ; `hull(pts|count=, r=(rx,ry,rz), jitter=, flat_bottom=true, seed=)`\n\
-             - Branching & Tips: `branches(length=, d=, levels=, children=, attach=(t0,t1), angle=, azimuth=, length_ratio=, diameter_ratio=, tip_ratio=, wander=, droop=, jitter=, facets=, segs=, seed=)` -> tapered closed tubes; `tips(tree)` -> terminal branch Frames\n\
+             - Branching & Tips: `branches(length=, d=, levels=, children=, attach=(t0,t1), angle=, azimuth=, length_ratio=, diameter_ratio=, tip_ratio=, min_d=, wander=, droop=, jitter=, facets=, segs=, seed=)` -> tapered closed tubes (optional `min_d` floor); `tips(tree)` -> terminal branch Frames\n\
              - Placement & Sampling: `scatter(target, count=, min_dist=, seed=)` -> Frames; `filter(min_normal_z=, max_normal_z=, min_z=, max_z=, limit=)` ; `offset(dist)` ; `snap(prop|pts, target, at=, offset=, upright=, z_min=)` ; `place(prop, frames, offset=, upright=, scale_var=, scale_by_frame=, yaw_jitter=, z_min=, seed=)` ; `merge([parts...], union=false)`\n\
-             - Vegetation & Variation: `tufts(shape='cone'|'pad', blades=, lobes=, h=, w=, spread=, lean=, curl=, amp=, detail=, seed=)` ; `vary(base, spread, index, seed=)` ; `jitter(...)` ; `phyllotaxis(count, r=, h=, z0=, dome=, seed=)`\n\
+             - Vegetation & Variation: `tufts(shape='cone'|'pad', blades=, lobes=, h=, w=, spread=, lean=, curl=, amp=, tip_ratio=, detail=, seed=)` ; `vary(base, spread, index, seed=)` ; `jitter(...)` ; `phyllotaxis(count, r=, h=, z0=, dome=, seed=)`\n\
              - Spatial Shading & GLB Texture Bake: `shade(mode='strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + PNG baseColorTexture into GLB."
         ),
         other => Err(format!("unknown spec topic '{other}' (valid: nature, deform, curves, uv, remesh, scene, print)")),
