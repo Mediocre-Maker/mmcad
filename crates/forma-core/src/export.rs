@@ -56,15 +56,46 @@ pub fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+struct GltfMatEntry {
+    name: String,
+    col: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    tex_idx: Option<usize>,
+}
+
 #[derive(Default)]
 struct GltfMaterialRegistry {
-    entries: Vec<(String, [f32; 4], f32, f32)>,
+    entries: Vec<GltfMatEntry>,
     dedup: BTreeMap<(String, [u32; 6]), usize>,
     used_names: BTreeSet<String>,
     warnings: Vec<String>,
+    images: Vec<(usize, &'static str)>,
+    textures: Vec<(usize, usize)>,
 }
 
 impl GltfMaterialRegistry {
+    fn unique_name(&mut self, base: &str) -> String {
+        if !self.used_names.contains(base) {
+            self.used_names.insert(base.to_string());
+            base.to_string()
+        } else {
+            let mut k = 2usize;
+            let disambiguated = loop {
+                let cand = format!("{base}_{k}");
+                if !self.used_names.contains(&cand) {
+                    break cand;
+                }
+                k += 1;
+            };
+            self.warnings.push(format!(
+                "material '{base}' reused with different parameters; disambiguated as '{disambiguated}'"
+            ));
+            self.used_names.insert(disambiguated.clone());
+            disambiguated
+        }
+    }
+
     fn register(&mut self, mat: &Material) -> usize {
         let lin = srgb_rgba_to_linear(mat.color);
         let metallic = mat.metallic.clamp(0.0, 1.0);
@@ -84,27 +115,33 @@ impl GltfMaterialRegistry {
         if let Some(&slot) = self.dedup.get(&key) {
             return slot;
         }
-        let emit_name = if !self.used_names.contains(&mat.name) {
-            mat.name.clone()
-        } else {
-            let mut k = 2usize;
-            let disambiguated = loop {
-                let cand = format!("{}_{k}", mat.name);
-                if !self.used_names.contains(&cand) {
-                    break cand;
-                }
-                k += 1;
-            };
-            self.warnings.push(format!(
-                "material '{}' reused with different parameters; disambiguated as '{}'",
-                mat.name, disambiguated
-            ));
-            disambiguated
-        };
+        let emit_name = self.unique_name(&mat.name);
         let slot = self.entries.len();
-        self.used_names.insert(emit_name.clone());
-        self.entries.push((emit_name, lin, metallic, roughness));
+        self.entries.push(GltfMatEntry {
+            name: emit_name,
+            col: lin,
+            metallic,
+            roughness,
+            tex_idx: None,
+        });
         self.dedup.insert(key, slot);
+        slot
+    }
+
+    fn register_textured(&mut self, name: &str, metallic: f32, roughness: f32, bv_idx: usize) -> usize {
+        let img_idx = self.images.len();
+        self.images.push((bv_idx, "image/png"));
+        let tex_idx = self.textures.len();
+        self.textures.push((0, img_idx));
+        let emit_name = self.unique_name(name);
+        let slot = self.entries.len();
+        self.entries.push(GltfMatEntry {
+            name: emit_name,
+            col: [1.0, 1.0, 1.0, 1.0],
+            metallic: metallic.clamp(0.0, 1.0),
+            roughness: roughness.clamp(0.0, 1.0),
+            tex_idx: Some(tex_idx),
+        });
         slot
     }
 }
@@ -257,7 +294,10 @@ fn push_bv(t: &mut GlbTables, off: usize, len: usize, stride: usize, target: u32
     if stride > 0 {
         let _ = write!(t.bviews, ",\"byteStride\":{stride}");
     }
-    let _ = write!(t.bviews, ",\"target\":{target}}}");
+    if target != 0 {
+        let _ = write!(t.bviews, ",\"target\":{target}");
+    }
+    t.bviews.push('}');
     id
 }
 
@@ -295,7 +335,7 @@ struct EncodedGlbMesh {
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn encode_glb_mesh_data(
-    mesh: &PolyMesh,
+    raw_mesh: &PolyMesh,
     yup: bool,
     unit: LengthUnit,
     quantize: bool,
@@ -304,6 +344,19 @@ fn encode_glb_mesh_data(
     tables: &mut GlbTables,
     mat_reg: &mut GltfMaterialRegistry,
 ) -> Result<EncodedGlbMesh, String> {
+    let baked_owned: Option<PolyMesh>;
+    let mesh: &PolyMesh = if raw_mesh.baked_texture.is_some() {
+        raw_mesh
+    } else if raw_mesh.materials.iter().any(|m| m.shader.is_some()) {
+        let mut cloned = raw_mesh.clone();
+        crate::bake::bake_mesh_texture(&mut cloned, 512)?;
+        baked_owned = Some(cloned);
+        baked_owned.as_ref().unwrap()
+    } else {
+        raw_mesh
+    };
+    let baked_tex = mesh.baked_texture.as_ref();
+
     let scale = unit.to_meters();
     let conv_pos_f64 = |p: Vec3| -> [f64; 3] {
         let sp = p * scale;
@@ -337,7 +390,7 @@ fn encode_glb_mesh_data(
         }
     };
 
-    let has_mats = !mesh.materials.is_empty();
+    let has_mats = baked_tex.is_none() && !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
@@ -545,6 +598,18 @@ fn encode_glb_mesh_data(
         (pos_acc, nrm_acc, uv_acc, 1.0)
     };
 
+    let tex_mat_slot = if let Some(tex) = baked_tex {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&tex.png_bytes);
+        let img_bv = push_bv(tables, img_off, tex.png_bytes.len(), 0, 0);
+        Some(mat_reg.register_textured("baked_pbr", tex.metallic, tex.roughness, img_bv))
+    } else {
+        None
+    };
+
     let use_u16_idx = quantize && positions.len() <= 65535;
     let mut prims_json = String::new();
     for (gid, idxs) in group_indices.iter().enumerate() {
@@ -573,7 +638,9 @@ fn encode_glb_mesh_data(
             prims_json,
             "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}}},\"indices\":{iacc},\"mode\":4"
         );
-        if has_mats {
+        if let Some(mslot) = tex_mat_slot {
+            let _ = write!(prims_json, ",\"material\":{mslot}");
+        } else if has_mats {
             let mslot = mat_reg.register(&mesh.materials[gid]);
             let _ = write!(prims_json, ",\"material\":{mslot}");
         }
@@ -623,22 +690,47 @@ fn finish_glb_container(
         tables.bviews,
         bin.len()
     );
+    if !mat_reg.textures.is_empty() {
+        js.push_str(",\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}]");
+        js.push_str(",\"images\":[");
+        for (i, (bv_idx, mime)) in mat_reg.images.iter().enumerate() {
+            if i > 0 {
+                js.push(',');
+            }
+            let _ = write!(js, "{{\"bufferView\":{bv_idx},\"mimeType\":\"{mime}\"}}");
+        }
+        js.push_str("],\"textures\":[");
+        for (i, (samp, src)) in mat_reg.textures.iter().enumerate() {
+            if i > 0 {
+                js.push(',');
+            }
+            let _ = write!(js, "{{\"sampler\":{samp},\"source\":{src}}}");
+        }
+        js.push(']');
+    }
     if !mat_reg.entries.is_empty() {
         js.push_str(",\"materials\":[");
-        for (i, (name, col, metallic, roughness)) in mat_reg.entries.iter().enumerate() {
+        for (i, m) in mat_reg.entries.iter().enumerate() {
             if i > 0 {
                 js.push(',');
             }
             let _ = write!(
                 js,
-                "{{\"name\":{},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}],\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
-                json_str(name),
-                crate::det_math::canon_f32(col[0]),
-                crate::det_math::canon_f32(col[1]),
-                crate::det_math::canon_f32(col[2]),
-                crate::det_math::canon_f32(col[3]),
-                crate::det_math::canon_f32(*metallic),
-                crate::det_math::canon_f32(*roughness),
+                "{{\"name\":{},\"pbrMetallicRoughness\":{{\"baseColorFactor\":[{},{},{},{}]",
+                json_str(&m.name),
+                crate::det_math::canon_f32(m.col[0]),
+                crate::det_math::canon_f32(m.col[1]),
+                crate::det_math::canon_f32(m.col[2]),
+                crate::det_math::canon_f32(m.col[3]),
+            );
+            if let Some(ti) = m.tex_idx {
+                let _ = write!(js, ",\"baseColorTexture\":{{\"index\":{ti}}}");
+            }
+            let _ = write!(
+                js,
+                ",\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
+                crate::det_math::canon_f32(m.metallic),
+                crate::det_math::canon_f32(m.roughness),
             );
         }
         js.push(']');

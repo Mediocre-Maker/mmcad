@@ -304,7 +304,12 @@ struct ShellSummary {
     face_comp: Vec<u32>,
 }
 
-fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> ShellSummary {
+fn summarize_component_shells(
+    mesh: &PolyMesh,
+    mesh_scale: f64,
+    to_mm: f64,
+    allow_connected_overlap: bool,
+) -> ShellSummary {
     let (nc, face_comp) = face_components(mesh);
     if nc == 0 {
         return ShellSummary {
@@ -319,10 +324,13 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
 
     let mut comp_min_z = vec![f64::INFINITY; nc];
     let mut comp_vol6 = vec![0.0; nc];
+    let mut comp_bb = vec![Aabb::empty(); nc];
     for fi in 0..mesh.faces.len() {
         let cid = face_comp[fi] as usize;
         for &vi in &mesh.faces[fi].verts {
-            comp_min_z[cid] = comp_min_z[cid].min(mesh.verts[vi].z);
+            let p = mesh.verts[vi];
+            comp_min_z[cid] = comp_min_z[cid].min(p.z);
+            comp_bb[cid].include(p);
         }
         for [a, b, c] in mesh.triangulate_face(fi) {
             comp_vol6[cid] += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
@@ -342,8 +350,35 @@ fn summarize_component_shells(mesh: &PolyMesh, mesh_scale: f64, to_mm: f64) -> S
     let mut max_floating_gap_mm = 0.0f64;
     if solid_shells > 1 && solid_min_z.is_finite() {
         let float_tol_model = (0.1 / to_mm).max(1e-6 * mesh_scale);
+        let mut grounded: Vec<bool> = (0..nc)
+            .map(|k| {
+                comp_vol6[k] > 0.0
+                    && comp_min_z[k].is_finite()
+                    && comp_min_z[k] <= solid_min_z + float_tol_model
+            })
+            .collect();
+        if allow_connected_overlap {
+            for _ in 0..nc {
+                let mut changed = false;
+                for i in 0..nc {
+                    if grounded[i] || comp_vol6[i] <= 0.0 || !comp_bb[i].is_valid() {
+                        continue;
+                    }
+                    for j in 0..nc {
+                        if grounded[j] && comp_bb[j].is_valid() && comp_bb[i].overlaps(&comp_bb[j], float_tol_model) {
+                            grounded[i] = true;
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         for (k, &v6) in comp_vol6.iter().enumerate() {
-            if v6 > 0.0 && comp_min_z[k].is_finite() && comp_min_z[k] > solid_min_z + float_tol_model {
+            if v6 > 0.0 && comp_min_z[k].is_finite() && !grounded[k] && comp_min_z[k] > solid_min_z + float_tol_model {
                 floating_shells += 1;
                 max_floating_gap_mm = max_floating_gap_mm.max((comp_min_z[k] - solid_min_z) * to_mm);
             }
@@ -766,9 +801,9 @@ pub fn intent_allows_interference(note: &str, part_a: &str, part_b: &str) -> boo
             }
         }
     }
-    const KEYS: [&str; 11] = [
+    const KEYS: [&str; 13] = [
         "press", "interfer", "snap", "thread", "fit", "knurl", "shrink", "friction", "engage",
-        "overlap", "mate",
+        "overlap", "mate", "socket", "organic",
     ];
     KEYS.iter().any(|k| contains_ascii_ci(trimmed, k))
         || (!part_a.is_empty() && contains_ascii_ci(trimmed, part_a))
@@ -1043,7 +1078,7 @@ pub fn count_solid_shells(mesh: &PolyMesh) -> usize {
     if mesh.faces.is_empty() || mesh.verts.is_empty() || mesh.verts.iter().any(|v| !v.is_finite()) {
         return 0;
     }
-    summarize_component_shells(mesh, 1.0, 1.0).solid_shells
+    summarize_component_shells(mesh, 1.0, 1.0, false).solid_shells
 }
 
 /// Inspect a `PolyMesh` against 3D-printing manufacturability rules in pure Rust.
@@ -1199,6 +1234,11 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
 
     // Build triangles, vertex-to-face adjacency, and BVH for wall thickness + overhangs.
     let mesh_scale = inv.size[0].max(inv.size[1]).max(inv.size[2]).max(1e-9);
+    let allow_socket_overlap = mesh
+        .intents
+        .iter()
+        .any(|s| intent_allows_interference(s, "", ""));
+    let shells = summarize_component_shells(mesh, mesh_scale, to_mm, allow_socket_overlap);
     let min_area_model = 1e-10 * mesh_scale * mesh_scale;
     let mut tris: Vec<DfmTri> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut vert_faces: Vec<SmallVec<[u32; 6]>> = vec![SmallVec::new(); mesh.verts.len()];
@@ -1274,6 +1314,13 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
                             let hit = &tris[cand_idx as usize];
                             if hit.face_idx == src.face_idx {
                                 continue;
+                            }
+                            if allow_socket_overlap {
+                                let hc = shells.face_comp[hit.face_idx];
+                                let sc = shells.face_comp[src.face_idx];
+                                if hc != sc && shells.comp_vol6.get(hc as usize).copied().unwrap_or(0.0) > 0.0 {
+                                    continue;
+                                }
                             }
                             let cos_opp = hit.normal.dot(ray_dir);
                             if cos_opp <= 0.25 {
@@ -1395,15 +1442,14 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
     }
 
     // Check 5: Multi-shell overlap, floating shells/islands above z ≈ min_z, and structural slicing.
-    let shells = summarize_component_shells(mesh, mesh_scale, to_mm);
     let solid_shells = shells.solid_shells;
     let floating_shells = shells.floating_shells;
     let max_floating_gap_mm = shells.max_floating_gap_mm;
 
     let (floating_islands, attached_islands, floating_island_locations_mm) =
         detect_floating_islands(mesh, &shells, global_min_z, mesh_scale, to_mm);
-    let floating_island_warning = floating_islands > 0;
-        if attached_islands > 0 {
+    let floating_island_warning = !allow_socket_overlap && floating_islands > 0;
+        if !allow_socket_overlap && attached_islands > 0 {
             warnings.push(DfmIssue {
                 severity: "warning".into(),
                 code: "floating_island".into(),
@@ -1413,7 +1459,11 @@ pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCh
             });
         }
 
-    let (raw_overlap, raw_self_isect) = crate::boolean::check_overlap_and_self(mesh, inv.components);
+    let (raw_overlap, raw_self_isect) = if allow_socket_overlap {
+        (false, crate::boolean::has_intra_component_self_intersections(mesh))
+    } else {
+        crate::boolean::check_overlap_and_self(mesh, inv.components)
+    };
     let overlapping_shells = inv.components > 1 && raw_overlap;
     if overlapping_shells {
         errors.push(DfmIssue {

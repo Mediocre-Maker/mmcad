@@ -154,6 +154,9 @@ enum Val {
     Str(String),
     List(Vec<Val>),
     Mesh(Arc<PolyMesh>),
+    Frame(Box<forma_core::nature::Frame>),
+    Frames(Vec<forma_core::nature::Frame>),
+    Field(Box<forma_core::nature::NoiseField>),
 }
 
 impl Val {
@@ -184,16 +187,19 @@ impl Val {
     }
     fn as_vec3(&self, ctx: &str) -> Result<Vec3, String> {
         match self {
+            Val::Frame(f) => Ok(f.origin),
             Val::List(v) if v.len() == 3 => Ok(Vec3::new(
                 v[0].as_num(ctx)?,
                 v[1].as_num(ctx)?,
                 v[2].as_num(ctx)?,
             )),
-            _ => Err(format!("{ctx}: expected 3-tuple (x, y, z)")),
+            _ => Err(format!("{ctx}: expected 3-tuple (x, y, z) or Frame")),
         }
     }
     fn as_vec3_list(&self, ctx: &str) -> Result<Vec<Vec3>, String> {
         match self {
+            Val::Frame(f) => Ok(vec![f.origin]),
+            Val::Frames(fs) => Ok(fs.iter().map(|f| f.origin).collect()),
             Val::List(v) if v.len() == 3 && matches!(v[0], Val::Num(_)) => {
                 Ok(vec![self.as_vec3(ctx)?])
             }
@@ -204,7 +210,42 @@ impl Val {
                 }
                 Ok(out)
             }
-            _ => Err(format!("{ctx}: expected (x,y,z) or [(x,y,z), ...]")),
+            _ => Err(format!("{ctx}: expected (x,y,z), [(x,y,z), ...], or Frames")),
+        }
+    }
+    fn as_frames(&self, ctx: &str) -> Result<Vec<forma_core::nature::Frame>, String> {
+        match self {
+            Val::Frame(f) => Ok(vec![**f]),
+            Val::Frames(fs) => Ok(fs.clone()),
+            Val::List(v) if v.len() == 3 && matches!(v[0], Val::Num(_)) => {
+                let p = self.as_vec3(ctx)?;
+                Ok(vec![forma_core::nature::Frame::from_origin_normal_yaw(
+                    p,
+                    Vec3::Z,
+                    0.0,
+                    1.0,
+                )])
+            }
+            Val::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        Val::Frame(f) => out.push(**f),
+                        Val::Frames(fs) => out.extend_from_slice(fs),
+                        _ => {
+                            let p = it.as_vec3(ctx)?;
+                            out.push(forma_core::nature::Frame::from_origin_normal_yaw(
+                                p,
+                                Vec3::Z,
+                                0.0,
+                                1.0,
+                            ));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            _ => Err(format!("{ctx}: expected Frame, Frames, or list of points")),
         }
     }
     fn as_vec2_list(&self, ctx: &str) -> Result<Vec<(f64, f64)>, String> {
@@ -250,7 +291,7 @@ impl Val {
 }
 
 const MAX_PARSE_DEPTH: usize = 128;
-const MAX_BATCH_POINTS: usize = 512;
+const MAX_BATCH_POINTS: usize = 1024;
 const MAX_RANGE_ITERS: usize = 4_096;
 const MAX_MACRO_DEPTH: usize = 48;
 const MAX_MACRO_CALLS: usize = 4_096;
@@ -383,6 +424,42 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "intent" => &["part", "note", "kind", "with", "target"],
+        // 6 Procedural Nature Principles
+        "noise" | "fbm" | "ridged" | "strata" => &["freq", "scale", "octaves", "warp", "lacunarity", "gain", "seed", "at"],
+        "waves" => &["freq", "scale", "octaves", "warp", "dir", "axis", "seed", "at"],
+        "hull" => &["points", "pts", "mesh", "count", "n", "r", "radius", "rx", "ry", "rz", "size", "jitter", "flat_bottom", "seed", "rot", "rotate", "at", "center", "z0"],
+        "subdivide" => &["mesh", "step", "max_edge", "size"],
+        "displace" => &["mesh", "field", "mode", "amp", "amplitude", "step", "fade", "pin_bottom", "dir", "axis", "freq", "scale", "octaves", "warp", "seed"],
+        "branches" => &[
+            "length", "len", "h", "d", "diameter", "r", "radius", "levels", "children",
+            "attach", "angle", "azimuth", "length_ratio", "diameter_ratio", "tip_ratio",
+            "wander", "droop", "jitter", "segs", "segments", "facets", "crown_tip",
+            "union", "seed", "rot", "rotate", "at", "center", "z0",
+        ],
+        "tips" => &["mesh", "tree"],
+        "frame" => &["origin", "at", "normal", "tangent", "yaw", "scale"],
+        "frames" => &["points", "pts", "items"],
+        "scatter" => &["mesh", "target", "count", "n", "min_dist", "seed"],
+        "filter" => &["frames", "min_normal_z", "max_normal_z", "max_slope", "min_z", "max_z", "limit"],
+        "offset" => &["frames", "dist", "d", "delta"],
+        "snap" => &["prop", "target", "at", "pts", "points", "offset", "upright", "z_min"],
+        "place" => &["prop", "frames", "at", "offset", "upright", "scale_var", "scale_by_frame", "yaw_jitter", "z_min", "union", "seed"],
+        "merge" => &["parts", "other", "union"],
+        "tufts" => &[
+            "shape", "kind", "mode", "blades", "lobes", "n", "count", "height", "h",
+            "width", "w", "r", "radius", "spread", "lean", "lean_deg", "curl", "amp",
+            "facets", "segs", "segments", "detail", "seed", "rot", "rotate", "at", "center", "z0",
+        ],
+        "vary" => &["base", "spread", "index", "i", "seed"],
+        "jitter" => &["target", "spread", "pos", "angle", "yaw", "scale", "index", "i", "seed", "pin_bottom"],
+        "phyllotaxis" => &["count", "n", "r", "radius", "h", "height", "z0", "angle", "dome", "seed"],
+        "shade" | "paint" => &[
+            "mesh", "mode", "name", "color", "accent", "freq", "scale", "warp", "moss",
+            "moss_nz", "moss_blend", "moss_noise", "metallic", "m", "roughness", "r",
+            "faces", "tag", "seed",
+        ],
+        "moss" => &["mesh", "color", "min_normal_z", "threshold", "blend", "noise", "seed"],
+        "bake" | "bake_texture" => &["mesh", "size", "tex_size", "res"],
         _ => return None,
     })
 }
@@ -410,6 +487,25 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "intent" => &["note", "kind", "with", "target"],
+        // 6 Procedural Nature Pipe Ops
+        "hull" => &[],
+        "subdivide" => &["step", "max_edge", "size"],
+        "displace" => &["field", "mode", "amp", "amplitude", "step", "fade", "pin_bottom", "dir", "axis", "freq", "scale", "octaves", "warp", "seed"],
+        "tips" => &[],
+        "scatter" => &["count", "n", "min_dist", "seed"],
+        "filter" => &["min_normal_z", "max_normal_z", "max_slope", "min_z", "max_z", "limit"],
+        "offset" => &["dist", "d", "delta"],
+        "snap" => &["target", "at", "offset", "upright", "z_min"],
+        "place" => &["frames", "at", "prop", "offset", "upright", "scale_var", "scale_by_frame", "yaw_jitter", "z_min", "union", "seed"],
+        "merge" => &["other", "parts", "union"],
+        "jitter" => &["spread", "pos", "angle", "yaw", "scale", "index", "i", "seed", "pin_bottom"],
+        "shade" | "paint" => &[
+            "mode", "name", "color", "accent", "freq", "scale", "warp", "moss",
+            "moss_nz", "moss_blend", "moss_noise", "metallic", "m", "roughness", "r",
+            "faces", "tag", "seed",
+        ],
+        "moss" => &["color", "min_normal_z", "threshold", "blend", "noise", "seed"],
+        "bake" | "bake_texture" => &["size", "tex_size", "res"],
         _ => return None,
     })
 }
@@ -855,14 +951,13 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                 }
-                if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect") {
+                if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "merge") {
                     if let Some(ref orig) = pipe_origin {
                         self.scene.mark_part_consumed(orig);
                     }
                 }
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
-                let next_mesh = self.apply_pipe_op(base, &op_name, pos_args, kw_args, line)?;
-                cur = Val::Mesh(Arc::new(next_mesh));
+                cur = self.apply_pipe_val(cur, &op_name, pos_args, kw_args, line)?;
+                pipe_origin = None;
             }
             Ok(cur)
         })();
@@ -870,11 +965,44 @@ impl<'a> Parser<'a> {
         res
     }
 
+    #[inline(never)]
+    fn try_concat_vals(lhs: &Val, rhs: &Val) -> Option<Val> {
+        match (lhs, rhs) {
+            (Val::Frames(a), Val::Frames(b)) => {
+                let mut c = a.clone();
+                c.extend_from_slice(b);
+                Some(Val::Frames(c))
+            }
+            (Val::Frames(a), Val::Frame(b)) => {
+                let mut c = a.clone();
+                c.push(**b);
+                Some(Val::Frames(c))
+            }
+            (Val::Frame(a), Val::Frames(b)) => {
+                let mut c = vec![**a];
+                c.extend_from_slice(b);
+                Some(Val::Frames(c))
+            }
+            (Val::List(a), Val::List(b)) => {
+                let mut c = a.clone();
+                c.extend_from_slice(b);
+                Some(Val::List(c))
+            }
+            _ => None,
+        }
+    }
+
     fn parse_add(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_mul()?;
         while matches!(self.peek(), Tok::Plus | Tok::Minus) {
             let op = self.bump();
             let rhs = self.parse_mul()?;
+            if op == Tok::Plus {
+                if let Some(joined) = Self::try_concat_vals(&lhs, &rhs) {
+                    lhs = joined;
+                    continue;
+                }
+            }
             let a = lhs.as_num("arithmetic")?;
             let b = rhs.as_num("arithmetic")?;
             let r = if op == Tok::Plus { a + b } else { a - b };
@@ -938,8 +1066,14 @@ impl<'a> Parser<'a> {
     ) -> Result<(), String> {
         let (ref var_name, is, ie) = clauses[ci];
         let iter_val = self.eval_span(is, ie)?;
-        let Val::List(items) = iter_val else {
-            return Err(format!("line {line}: list comprehension requires list or range() after 'in'"));
+        let items = match iter_val {
+            Val::List(items) => items,
+            Val::Frames(fs) => fs.into_iter().map(|f| Val::Frame(Box::new(f))).collect(),
+            _ => {
+                return Err(format!(
+                    "line {line}: list comprehension requires list, range(), or Frames after 'in'"
+                ))
+            }
         };
         let prev = self.get_current_frame_var(var_name);
         let mut res = Ok(());
@@ -1167,6 +1301,14 @@ impl<'a> Parser<'a> {
                                 | "cm"
                                 | "m"
                                 | "in"
+                                | "fbm"
+                                | "ridged"
+                                | "strata"
+                                | "waves"
+                                | "bark"
+                                | "canopy"
+                                | "foliage"
+                                | "pad"
                         ) {
                             Ok(Val::Str(id))
                         } else {
@@ -1291,6 +1433,17 @@ impl<'a> Parser<'a> {
         if let Some(mdef) = self.macros.get(name).cloned() {
             return self.eval_macro_call(name, mdef, pos, kw, line);
         }
+        self.eval_builtin_call(name, pos, kw, line)
+    }
+
+    #[inline(never)]
+    fn eval_builtin_call(
+        &mut self,
+        name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<Val, String> {
         let ctx = format!("line {line}: {name}()");
         if let Some(allowed) = allowed_call_kwargs(name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
@@ -1497,12 +1650,19 @@ impl<'a> Parser<'a> {
                 self.scene.unit = u;
                 return Ok(Val::Str(u.as_str().to_string()));
             }
+            // Procedural Nature: Noise Fields, Variation, Frames & Placement
+            "noise" | "fbm" | "ridged" | "strata" | "waves"
+            | "vary" | "phyllotaxis" | "frame" | "frames" | "tips"
+            | "scatter" | "filter" | "offset" | "jitter" | "snap" | "place" | "merge" => {
+                return self.eval_nature_val_call(name, pos, kw, line, &ctx);
+            }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), union([m1, m2, ...])
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "mat" | "material" | "color" => {
+            | "mat" | "material" | "color" | "subdivide" | "displace" | "shade" | "paint"
+            | "moss" | "bake" | "bake_texture" => {
                 if pos.len() == 1
                     && kw.is_empty()
                     && matches!(pos[0], Val::List(_))
@@ -1810,6 +1970,7 @@ impl<'a> Parser<'a> {
                     .load_asset_mesh_with_opts(path_or_key, yup)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
+            "hull" | "branches" | "tufts" => self.eval_nature_mesh_call(name, &pos, &kw, op_id, &ctx)?,
             _ => return Err(format!("{ctx}: unknown function '{name}'")),
         };
 
@@ -1853,6 +2014,215 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Val::Mesh(Arc::new(mesh)))
+    }
+
+    #[inline(never)]
+    fn apply_pipe_val(
+        &mut self,
+        cur: Val,
+        op_name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+    ) -> Result<Val, String> {
+        let ctx = format!("line {line}: | {op_name}()");
+        if let Some(allowed) = allowed_pipe_kwargs(op_name) {
+            check_allowed_kwargs(&kw, allowed, &ctx)?;
+        }
+        let op_id = self.scene.next_op();
+        match op_name {
+            "tips" => {
+                let m = cur.as_mesh(&ctx)?;
+                Ok(Val::Frames(m.tip_frames))
+            }
+            "scatter" => {
+                let m = cur.as_mesh(&ctx)?;
+                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(24.0);
+                let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
+                let min_dist = kw.get("min_dist").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let seed = kw.get("seed").or_else(|| pos.get(2))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let frames = forma_core::nature::scatter_mesh(
+                    &m,
+                    cnt,
+                    min_dist,
+                    forma_core::nature::seed_u64(seed),
+                ).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(Val::Frames(frames))
+            }
+            "filter" => {
+                let frames = cur.as_frames(&ctx)?;
+                let min_nz_slope = kw.get("max_slope")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .map(|deg| forma_core::det_math::cos(forma_core::det_math::to_radians(deg.clamp(0.0, 180.0))));
+                let min_nz = kw.get("min_normal_z")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .or(min_nz_slope);
+                let max_nz = kw.get("max_normal_z").map(|v| v.as_num(&ctx)).transpose()?;
+                let min_z = kw.get("min_z").map(|v| v.as_num(&ctx)).transpose()?;
+                let max_z = kw.get("max_z").map(|v| v.as_num(&ctx)).transpose()?;
+                let limit = kw.get("limit")
+                    .map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "limit", 0, &ctx)))
+                    .transpose()?;
+                Ok(Val::Frames(forma_core::nature::filter_frames(
+                    &frames, min_nz, max_nz, min_z, max_z, limit,
+                )))
+            }
+            "offset" => {
+                let frames = cur.as_frames(&ctx)?;
+                let (dist, delta) = if let Some(dv) = kw.get("delta") {
+                    (kw.get("dist").or_else(|| kw.get("d")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0), Some(dv.as_vec3(&ctx)?))
+                } else if let Some(Val::List(_)) = pos.first() {
+                    (0.0, Some(pos[0].as_vec3(&ctx)?))
+                } else {
+                    let d = kw.get("dist").or_else(|| kw.get("d")).or_else(|| pos.first())
+                        .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                    (d, None)
+                };
+                Ok(Val::Frames(forma_core::nature::offset_frames(&frames, dist, delta)))
+            }
+            "jitter" => {
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let s_u64 = forma_core::nature::seed_u64(seed);
+                match cur {
+                    Val::Frames(_) | Val::Frame(_) => {
+                        let frames = cur.as_frames(&ctx)?;
+                        let pos_v = match kw.get("pos").or_else(|| kw.get("spread")).or_else(|| pos.first()) {
+                            Some(Val::List(_)) => kw.get("pos").or_else(|| kw.get("spread")).or_else(|| pos.first()).unwrap().as_vec3(&ctx)?,
+                            Some(v) => Vec3::splat(v.as_num(&ctx)?),
+                            None => Vec3::ZERO,
+                        };
+                        let angle = kw.get("angle").or_else(|| kw.get("yaw")).or_else(|| pos.get(1))
+                            .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                        let scale_sp = kw.get("scale").or_else(|| pos.get(2))
+                            .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                        Ok(Val::Frames(forma_core::nature::jitter_frames(&frames, pos_v, angle, scale_sp, s_u64)))
+                    }
+                    Val::Num(base) => {
+                        let spread = kw.get("spread").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1);
+                        let idx = kw.get("index").or_else(|| kw.get("i")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0).round() as i64;
+                        Ok(Val::Num(forma_core::nature::vary(base, spread, idx, s_u64)))
+                    }
+                    Val::List(ref items) if items.len() == 3 && matches!(items[0], Val::Num(_)) => {
+                        let p = cur.as_vec3(&ctx)?;
+                        let spread = match kw.get("spread").or_else(|| kw.get("pos")).or_else(|| pos.first()) {
+                            Some(Val::List(_)) => kw.get("spread").or_else(|| kw.get("pos")).or_else(|| pos.first()).unwrap().as_vec3(&ctx)?,
+                            Some(v) => Vec3::splat(v.as_num(&ctx)?),
+                            None => Vec3::splat(0.1),
+                        };
+                        let idx = kw.get("index").or_else(|| kw.get("i")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0).round() as i64;
+                        let j = forma_core::nature::jitter_vec3(p, spread, idx, s_u64);
+                        Ok(Val::List(vec![Val::Num(j.x), Val::Num(j.y), Val::Num(j.z)]))
+                    }
+                    Val::List(_) => {
+                        let pts = cur.as_vec3_list(&ctx)?;
+                        let spread = match kw.get("spread").or_else(|| kw.get("pos")).or_else(|| pos.first()) {
+                            Some(Val::List(_)) => kw.get("spread").or_else(|| kw.get("pos")).or_else(|| pos.first()).unwrap().as_vec3(&ctx)?,
+                            Some(v) => Vec3::splat(v.as_num(&ctx)?),
+                            None => Vec3::splat(0.1),
+                        };
+                        let mut out = Vec::with_capacity(pts.len());
+                        for (i, p) in pts.into_iter().enumerate() {
+                            let j = forma_core::nature::jitter_vec3(p, spread, i as i64, s_u64);
+                            out.push(Val::List(vec![Val::Num(j.x), Val::Num(j.y), Val::Num(j.z)]));
+                        }
+                        Ok(Val::List(out))
+                    }
+                    Val::Mesh(m) => {
+                        let spread = kw.get("spread").or_else(|| kw.get("pos")).or_else(|| pos.first())
+                            .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.05);
+                        let pin_bottom = kw.get("pin_bottom").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                        let field = forma_core::nature::NoiseField::new(
+                            forma_core::nature::NoiseKind::Fbm,
+                            2.4,
+                            3,
+                            1.0,
+                            Vec3::X,
+                            s_u64,
+                        );
+                        let out = forma_core::nature::displace_mesh(&m, &field, spread, None, None, None, pin_bottom, op_id)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        Ok(Val::Mesh(Arc::new(out)))
+                    }
+                    _ => Err(format!("{ctx}: jitter requires number, point(s), Frame(s), or mesh")),
+                }
+            }
+            "snap" => {
+                let target = pos.first().or_else(|| kw.get("target"))
+                    .ok_or(format!("{ctx}: missing target mesh"))?.as_mesh(&ctx)?;
+                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                match cur {
+                    Val::Mesh(prop) => {
+                        let upright = kw.get("upright").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                        let z_min = kw.get("z_min").map(|v| v.as_num(&ctx)).transpose()?;
+                        let xy = match kw.get("at") {
+                            Some(Val::List(v)) if v.len() >= 2 => {
+                                Some((v[0].as_num(&ctx)?, v[1].as_num(&ctx)?))
+                            }
+                            Some(Val::Frame(f)) => Some((f.origin.x, f.origin.y)),
+                            Some(_) => {
+                                return Err(format!("{ctx}: at expects (x, y), (x, y, z), or Frame"));
+                            }
+                            None => None,
+                        };
+                        let out = forma_core::nature::snap_mesh_to_target(&prop, &target, xy, offset, upright, z_min)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        Ok(Val::Mesh(Arc::new(out)))
+                    }
+                    _ => {
+                        let frames = cur.as_frames(&ctx)?;
+                        let pts: Vec<Vec3> = frames.iter().map(|f| f.origin).collect();
+                        Ok(Val::Frames(forma_core::nature::snap_points_to_mesh(&target, &pts, offset)))
+                    }
+                }
+            }
+            "place" => {
+                let (prop, frames) = match cur {
+                    Val::Mesh(m) => {
+                        let fr_v = kw.get("frames").or_else(|| kw.get("at")).or_else(|| pos.first())
+                            .ok_or(format!("{ctx}: missing frames or points"))?;
+                        ((*m).clone(), fr_v.as_frames(&ctx)?)
+                    }
+                    _ => {
+                        let fr = cur.as_frames(&ctx)?;
+                        let pr = kw.get("prop").or_else(|| pos.first())
+                            .ok_or(format!("{ctx}: missing prop mesh"))?.as_mesh(&ctx)?;
+                        (pr, fr)
+                    }
+                };
+                let offset = kw.get("offset").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let upright = kw.get("upright").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let scale_var = kw.get("scale_var").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let scale_by_frame = kw.get("scale_by_frame").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let yaw_jitter = kw.get("yaw_jitter").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let z_min = kw.get("z_min").map(|v| v.as_num(&ctx)).transpose()?;
+                let union_all = kw.get("union").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let out = forma_core::nature::place_on_frames(
+                    &prop,
+                    &frames,
+                    offset,
+                    upright,
+                    scale_var,
+                    scale_by_frame,
+                    yaw_jitter,
+                    z_min,
+                    union_all,
+                    forma_core::nature::seed_u64(seed),
+                    op_id,
+                ).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(Val::Mesh(Arc::new(out)))
+            }
+            _ => {
+                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
+                let next_mesh = self.apply_pipe_op(base, op_name, pos, kw, line)?;
+                Ok(Val::Mesh(Arc::new(next_mesh)))
+            }
+        }
     }
 
     #[inline(never)]
@@ -2099,6 +2469,7 @@ impl<'a> Parser<'a> {
                     ],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
+                    shader: None,
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -2121,6 +2492,7 @@ impl<'a> Parser<'a> {
                     color: [r, g, b, 1.0],
                     metallic: 0.1,
                     roughness: 0.5,
+                    shader: None,
                 };
                 mesh.assign_material(mat, None);
                 Ok(mesh)
@@ -2249,7 +2621,662 @@ impl<'a> Parser<'a> {
                 mesh.add_intent(&tag);
                 Ok(mesh)
             }
+            "hull" | "subdivide" | "displace" | "merge" | "shade" | "paint" | "moss" | "bake" | "bake_texture" => {
+                self.apply_nature_pipe_op(mesh, op_name, &pos, &kw, op_id, &ctx)
+            }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_nature_val_call(
+        &mut self,
+        name: &str,
+        pos: Vec<Val>,
+        kw: HashMap<String, Val>,
+        line: usize,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
+            for &k in keys {
+                if let Some(v) = kw.get(k) {
+                    if idx < pos.len() {
+                        return Err(format!("{ctx}: duplicate argument '{k}'"));
+                    }
+                    return v.as_num(ctx);
+                }
+            }
+            if idx < pos.len() {
+                pos[idx].as_num(ctx)
+            } else if let Some(d) = def {
+                Ok(d)
+            } else {
+                Err(format!("{ctx}: missing argument '{}' (pos {idx})", keys[0]))
+            }
+        };
+        let get_num = |idx: usize, key: &str, def: Option<f64>| -> Result<f64, String> {
+            get_num_any(idx, &[key], def)
+        };
+        match name {
+            "noise" | "fbm" | "ridged" | "strata" | "waves" => {
+                let kind = match name {
+                    "ridged" => forma_core::nature::NoiseKind::Ridged,
+                    "strata" => forma_core::nature::NoiseKind::Strata,
+                    "waves" => forma_core::nature::NoiseKind::Waves,
+                    _ => forma_core::nature::NoiseKind::Fbm,
+                };
+                let freq = kw
+                    .get("freq")
+                    .or_else(|| kw.get("scale"))
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_num(ctx))
+                    .transpose()?
+                    .unwrap_or(1.5);
+                let octaves_v = kw
+                    .get("octaves")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_num(ctx))
+                    .transpose()?
+                    .unwrap_or(4.0);
+                let octaves = crate::parse_count(octaves_v, "octaves", 1, ctx)?;
+                let warp = kw.get("warp").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.4);
+                let lacunarity = kw.get("lacunarity").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(2.05);
+                let gain = kw.get("gain").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.5);
+                let seed_f = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                let dir = if let Some(dv) = kw.get("dir") {
+                    dv.as_vec3(ctx)?
+                } else if let Some(axv) = kw.get("axis") {
+                    match axv.as_str(ctx)?.to_ascii_lowercase().as_str() {
+                        "y" => Vec3::Y,
+                        "z" => Vec3::Z,
+                        _ => Vec3::X,
+                    }
+                } else {
+                    Vec3::X
+                };
+                let mut field = forma_core::nature::NoiseField::new(
+                    kind,
+                    freq,
+                    octaves,
+                    warp,
+                    dir,
+                    forma_core::nature::seed_u64(seed_f),
+                );
+                field.lacunarity = lacunarity;
+                field.gain = gain;
+                if let Some(at_v) = kw.get("at") {
+                    let p = at_v.as_vec3(ctx)?;
+                    return Ok(Val::Num(check_finite(field.eval(p), name)?));
+                }
+                Ok(Val::Field(Box::new(field)))
+            }
+            "vary" => {
+                let base = get_num(0, "base", None)?;
+                let spread = get_num(1, "spread", Some(0.1))?;
+                let index = kw.get("index").or_else(|| kw.get("i")).or_else(|| pos.get(2))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0).round() as i64;
+                let seed = kw.get("seed").or_else(|| pos.get(3))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let res = forma_core::nature::vary(
+                    base,
+                    spread,
+                    index,
+                    forma_core::nature::seed_u64(seed),
+                );
+                Ok(Val::Num(check_finite(res, "vary")?))
+            }
+            "phyllotaxis" => {
+                let count_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing count"))?.as_num(ctx)?;
+                let count = crate::parse_count(count_v, "count", 1, ctx)?;
+                let radius = get_num_any(1, &["r", "radius"], Some(1.0))?;
+                let height = get_num_any(2, &["h", "height"], Some(0.0))?;
+                let z0 = kw.get("z0").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let angle = kw.get("angle").map(|v| v.as_num(ctx)).transpose()?
+                    .unwrap_or(forma_core::nature::GOLDEN_ANGLE_DEG);
+                let dome = kw.get("dome").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let seed = kw.get("seed").or_else(|| pos.get(3))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let frames = forma_core::nature::phyllotaxis(
+                    count,
+                    radius,
+                    height,
+                    z0,
+                    angle,
+                    dome,
+                    forma_core::nature::seed_u64(seed),
+                ).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(Val::Frames(frames))
+            }
+            "frame" => {
+                let origin = kw.get("origin").or_else(|| kw.get("at")).or_else(|| pos.first())
+                    .map(|v| v.as_vec3(ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let normal = kw.get("normal").or_else(|| pos.get(1))
+                    .map(|v| v.as_vec3(ctx)).transpose()?.unwrap_or(Vec3::Z);
+                let yaw = kw.get("yaw").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let scale = kw.get("scale").or_else(|| pos.get(2))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                let f = if let Some(tv) = kw.get("tangent") {
+                    forma_core::nature::Frame::from_axes(origin, normal, tv.as_vec3(ctx)?, scale)
+                } else {
+                    forma_core::nature::Frame::from_origin_normal_yaw(
+                        origin,
+                        normal,
+                        forma_core::det_math::to_radians(yaw),
+                        scale,
+                    )
+                };
+                Ok(Val::Frame(Box::new(f)))
+            }
+            "frames" => {
+                let src = kw.get("points").or_else(|| kw.get("pts")).or_else(|| kw.get("items"))
+                    .or_else(|| pos.first()).ok_or(format!("{ctx}: missing points/frames"))?;
+                Ok(Val::Frames(src.as_frames(ctx)?))
+            }
+            "tips" => {
+                let m = pos.first().or_else(|| kw.get("mesh")).or_else(|| kw.get("tree"))
+                    .ok_or(format!("{ctx}: missing branches mesh"))?.as_mesh(ctx)?;
+                Ok(Val::Frames(m.tip_frames))
+            }
+            "scatter" => {
+                let m = pos.first().or_else(|| kw.get("mesh")).or_else(|| kw.get("target"))
+                    .ok_or(format!("{ctx}: missing target mesh"))?.as_mesh(ctx)?;
+                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.get(1))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(24.0);
+                let cnt = crate::parse_count(cnt_v, "count", 1, ctx)?;
+                let min_dist = kw.get("min_dist").or_else(|| pos.get(2))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                let seed = kw.get("seed").or_else(|| pos.get(3))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                let frames = forma_core::nature::scatter_mesh(
+                    &m,
+                    cnt,
+                    min_dist,
+                    forma_core::nature::seed_u64(seed),
+                ).map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(Val::Frames(frames))
+            }
+            "filter" | "offset" | "jitter" => {
+                if pos.is_empty() && kw.is_empty() {
+                    return Err(format!("{ctx}: missing target argument"));
+                }
+                let (base_val, rest_pos) = if let Some(v) = kw.get("frames").or_else(|| kw.get("target")) {
+                    (v.clone(), pos)
+                } else {
+                    let mut r = pos;
+                    let first = r.remove(0);
+                    (first, r)
+                };
+                self.apply_pipe_val(base_val, name, rest_pos, kw, line)
+            }
+            "snap" => {
+                if let Some(pts_v) = kw.get("at").or_else(|| kw.get("pts")).or_else(|| kw.get("points")) {
+                    let target = pos.first().or_else(|| kw.get("target"))
+                        .ok_or(format!("{ctx}: missing target mesh"))?.as_mesh(ctx)?;
+                    let frames = pts_v.as_frames(ctx)?;
+                    let pts: Vec<Vec3> = frames.iter().map(|f| f.origin).collect();
+                    let offset = kw.get("offset").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+                    return Ok(Val::Frames(forma_core::nature::snap_points_to_mesh(&target, &pts, offset)));
+                }
+                if pos.is_empty() {
+                    return Err(format!("{ctx}: missing prop or points"));
+                }
+                let mut r = pos;
+                let first = r.remove(0);
+                self.apply_pipe_val(first, "snap", r, kw, line)
+            }
+            "place" => {
+                let prop = kw.get("prop").or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing prop mesh"))?.as_mesh(ctx)?;
+                let rest = if kw.contains_key("prop") { pos } else { pos.into_iter().skip(1).collect() };
+                self.apply_pipe_val(Val::Mesh(Arc::new(prop)), "place", rest, kw, line)
+            }
+            "merge" => {
+                let union_all = kw.get("union").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false);
+                let mut meshes: Vec<PolyMesh> = Vec::new();
+                if let Some(pv) = kw.get("parts") {
+                    self.mark_consumed_val(pv);
+                    meshes.extend(pv.as_mesh_list(ctx)?);
+                } else if pos.len() == 1 && matches!(pos[0], Val::List(_)) {
+                    self.mark_consumed_val(&pos[0]);
+                    meshes.extend(pos[0].as_mesh_list(ctx)?);
+                } else {
+                    for p in &pos {
+                        self.mark_consumed_val(p);
+                        meshes.push(p.as_mesh(ctx)?);
+                    }
+                    if let Some(ov) = kw.get("other") {
+                        self.mark_consumed_val(ov);
+                        if matches!(ov, Val::List(_)) {
+                            meshes.extend(ov.as_mesh_list(ctx)?);
+                        } else {
+                            meshes.push(ov.as_mesh(ctx)?);
+                        }
+                    }
+                }
+                if meshes.is_empty() {
+                    return Err(format!("{ctx}: merge requires at least 1 mesh"));
+                }
+                let first = meshes.remove(0);
+                if meshes.is_empty() {
+                    return Ok(Val::Mesh(Arc::new(first)));
+                }
+                let op_id = self.scene.next_op();
+                let out = if union_all {
+                    let mut u = forma_core::boolean::boolean_batch(&first, &meshes, BoolOp::Union, None, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    for s in &first.intents { u.add_intent(s); }
+                    for m in &meshes { for s in &m.intents { u.add_intent(s); } }
+                    u
+                } else {
+                    let mut combined = first;
+                    for m in meshes {
+                        combined.append_mesh(&m);
+                    }
+                    combined.add_intent("socket-organic");
+                    combined
+                };
+                Ok(Val::Mesh(Arc::new(out)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn eval_nature_mesh_call(
+        &self,
+        name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &str,
+    ) -> Result<PolyMesh, String> {
+        match name {
+            "hull" => {
+                if let Some(Val::Mesh(m)) = kw.get("mesh").or_else(|| pos.first()) {
+                    forma_core::nature::convex_hull_points(&m.verts, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))
+                } else if let Some(pv) = kw.get("points").or_else(|| kw.get("pts")) {
+                    let pts = pv.as_vec3_list(ctx)?;
+                    forma_core::nature::convex_hull_points(&pts, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))
+                } else if pos.first().is_some_and(|v| matches!(v, Val::List(_))) {
+                    if let Val::List(items) = &pos[0] {
+                        if items.first().is_some_and(|x| matches!(x, Val::Mesh(_))) {
+                            let mut all_pts = Vec::new();
+                            for it in items {
+                                let m = it.as_mesh(ctx)?;
+                                all_pts.extend_from_slice(&m.verts);
+                            }
+                            forma_core::nature::convex_hull_points(&all_pts, op_id)
+                                .map_err(|e| format!("{ctx}: {e}"))
+                        } else {
+                            let pts = pos[0].as_vec3_list(ctx)?;
+                            forma_core::nature::convex_hull_points(&pts, op_id)
+                                .map_err(|e| format!("{ctx}: {e}"))
+                        }
+                    } else {
+                        unreachable!()
+                    }
+                } else {
+                    let count_v = kw.get("count").or_else(|| kw.get("n"))
+                        .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(28.0);
+                    let count = crate::parse_count(count_v, "count", 8, ctx)?;
+                    let r_vec_opt = match kw.get("r").or_else(|| kw.get("radius")) {
+                        Some(v @ Val::List(_)) => Some(v.as_vec3(ctx)?),
+                        _ => None,
+                    };
+                    let default_r = if r_vec_opt.is_some() {
+                        1.0
+                    } else {
+                        kw.get("r").or_else(|| kw.get("radius"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0)
+                    };
+                    let sz_opt = kw.get("size").map(|v| v.as_vec3(ctx)).transpose()?.or(r_vec_opt);
+                    let rx = kw.get("rx").map(|v| v.as_num(ctx)).transpose()?
+                        .or_else(|| sz_opt.map(|s| s.x))
+                        .or_else(|| pos.first().and_then(|v| v.as_num(ctx).ok()))
+                        .unwrap_or(default_r);
+                    let ry = kw.get("ry").map(|v| v.as_num(ctx)).transpose()?
+                        .or_else(|| sz_opt.map(|s| s.y))
+                        .or_else(|| pos.get(1).and_then(|v| v.as_num(ctx).ok()))
+                        .unwrap_or(rx * 0.85);
+                    let rz = kw.get("rz").map(|v| v.as_num(ctx)).transpose()?
+                        .or_else(|| sz_opt.map(|s| s.z))
+                        .or_else(|| pos.get(2).and_then(|v| v.as_num(ctx).ok()))
+                        .unwrap_or(rx * 0.9);
+                    let jitter = kw.get("jitter").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.28);
+                    let flat_bottom = kw.get("flat_bottom").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(true);
+                    let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                    forma_core::nature::make_seeded_hull(
+                        count,
+                        Vec3::new(rx, ry, rz),
+                        jitter,
+                        flat_bottom,
+                        forma_core::nature::seed_u64(seed),
+                        op_id,
+                    ).map_err(|e| format!("{ctx}: {e}"))
+                }
+            }
+            "branches" => {
+                let mut bp = forma_core::nature::BranchParams::default();
+                bp.length = kw.get("length").or_else(|| kw.get("len")).or_else(|| kw.get("h"))
+                    .or_else(|| pos.first()).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(bp.length);
+                if let Some(dv) = kw.get("d").or_else(|| kw.get("diameter")).or_else(|| pos.get(1)) {
+                    bp.diameter = dv.as_num(ctx)?;
+                } else if let Some(rv) = kw.get("r").or_else(|| kw.get("radius")) {
+                    bp.diameter = 2.0 * rv.as_num(ctx)?;
+                }
+                if let Some(lv) = kw.get("levels").or_else(|| pos.get(2)) {
+                    bp.levels = crate::parse_count(lv.as_num(ctx)?, "levels", 1, ctx)?;
+                }
+                if let Some(cv) = kw.get("children").or_else(|| pos.get(3)) {
+                    bp.children = crate::parse_count(cv.as_num(ctx)?, "children", 0, ctx)?;
+                }
+                if let Some(av) = kw.get("attach") {
+                    if let Val::List(pair) = av {
+                        if pair.len() == 2 {
+                            bp.attach_min = pair[0].as_num(ctx)?;
+                            bp.attach_max = pair[1].as_num(ctx)?;
+                        } else {
+                            return Err(format!("{ctx}: attach requires (min, max) 2-tuple"));
+                        }
+                    } else {
+                        return Err(format!("{ctx}: attach requires (min, max) 2-tuple"));
+                    }
+                }
+                if let Some(v) = kw.get("angle") { bp.angle_deg = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("azimuth") { bp.azimuth_deg = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("length_ratio") { bp.length_ratio = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("diameter_ratio") { bp.diameter_ratio = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("tip_ratio") { bp.tip_ratio = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("wander") { bp.wander = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("droop") { bp.droop = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("jitter") { bp.jitter = v.as_num(ctx)?; }
+                if let Some(v) = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| kw.get("facets")) {
+                    bp.radial_segs = crate::parse_count(v.as_num(ctx)?, "segs", 5, ctx)?;
+                }
+                if let Some(v) = kw.get("crown_tip") { bp.crown_tip = v.as_bool(ctx)?; }
+                if let Some(v) = kw.get("union") { bp.union_shells = v.as_bool(ctx)?; }
+                if let Some(v) = kw.get("seed") { bp.seed = forma_core::nature::seed_u64(v.as_num(ctx)?); }
+                forma_core::nature::make_branches(&bp, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "tufts" => {
+                let shape = kw.get("shape").or_else(|| kw.get("kind")).or_else(|| kw.get("mode"))
+                    .or_else(|| pos.first().filter(|v| matches!(v, Val::Str(_))))
+                    .map(|v| v.as_str(ctx))
+                    .transpose()?
+                    .unwrap_or("cone")
+                    .to_ascii_lowercase();
+                let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                let s_u64 = forma_core::nature::seed_u64(seed);
+                match shape.as_str() {
+                    "pad" | "cushion" | "cloud" | "canopy" => {
+                        let lobes_v = kw.get("lobes").or_else(|| kw.get("n")).or_else(|| kw.get("count"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(5.0);
+                        let lobes = crate::parse_count(lobes_v, "lobes", 1, ctx)?;
+                        let width = kw.get("width").or_else(|| kw.get("w")).or_else(|| kw.get("r"))
+                            .map(|v| v.as_num(ctx)).transpose()?
+                            .or_else(|| kw.get("radius").and_then(|v| v.as_num(ctx).ok()).map(|r| 2.0 * r))
+                            .unwrap_or(1.2);
+                        let height = kw.get("height").or_else(|| kw.get("h"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.45);
+                        let amp = kw.get("amp").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.11);
+                        let detail_v = kw.get("detail").or_else(|| kw.get("segs")).or_else(|| kw.get("segments"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(2.0);
+                        let detail = crate::parse_count(detail_v, "detail", 1, ctx)?;
+                        forma_core::nature::make_tufts_pad(lobes, width, height, amp, detail, s_u64, op_id)
+                            .map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    "cone" | "grass" | "blades" => {
+                        let blades_v = kw.get("blades").or_else(|| kw.get("n")).or_else(|| kw.get("count"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(7.0);
+                        let blades = crate::parse_count(blades_v, "blades", 1, ctx)?;
+                        let height = kw.get("height").or_else(|| kw.get("h"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.36);
+                        let width = kw.get("width").or_else(|| kw.get("w"))
+                            .map(|v| v.as_num(ctx)).transpose()?
+                            .or_else(|| kw.get("r").or_else(|| kw.get("radius")).and_then(|v| v.as_num(ctx).ok()).map(|r| 2.0 * r))
+                            .unwrap_or(0.085);
+                        let spread = kw.get("spread").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.07);
+                        let lean = kw.get("lean").or_else(|| kw.get("lean_deg"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(28.0);
+                        let curl = kw.get("curl").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.18);
+                        let facets_v = kw.get("facets").or_else(|| kw.get("segs")).or_else(|| kw.get("segments"))
+                            .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(4.0);
+                        let facets = crate::parse_count(facets_v, "facets", 3, ctx)?;
+                        forma_core::nature::make_tufts_cone(
+                            blades, height, width, spread, lean, curl, facets, s_u64, op_id,
+                        ).map_err(|e| format!("{ctx}: {e}"))
+                    }
+                    other => Err(format!("{ctx}: unknown tufts shape '{other}' (use 'cone' or 'pad')")),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn apply_nature_pipe_op(
+        &mut self,
+        mut mesh: PolyMesh,
+        op_name: &str,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &str,
+    ) -> Result<PolyMesh, String> {
+        match op_name {
+            "hull" => {
+                forma_core::nature::convex_hull_points(&mesh.verts, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "subdivide" => {
+                let step = kw.get("step").or_else(|| kw.get("max_edge")).or_else(|| kw.get("size"))
+                    .or_else(|| pos.first()).ok_or(format!("{ctx}: missing step"))?.as_num(ctx)?;
+                forma_core::nature::subdivide_max_edge(&mesh, step, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "displace" => {
+                let mut field = if let Some(fv) = kw.get("field").or_else(|| pos.first()) {
+                    match fv {
+                        Val::Field(f) => **f,
+                        Val::Str(s) => {
+                            let kind = forma_core::nature::NoiseKind::parse(s)
+                                .map_err(|e| format!("{ctx}: {e}"))?;
+                            forma_core::nature::NoiseField::new(kind, 1.5, 4, 1.4, Vec3::X, 1)
+                        }
+                        _ => return Err(format!("{ctx}: displace field must be noise/fbm/ridged/strata/waves or mode string")),
+                    }
+                } else if let Some(ms) = kw.get("mode") {
+                    let kind = forma_core::nature::NoiseKind::parse(ms.as_str(ctx)?)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    forma_core::nature::NoiseField::new(kind, 1.5, 4, 1.4, Vec3::X, 1)
+                } else {
+                    forma_core::nature::NoiseField::default()
+                };
+                if let Some(v) = kw.get("freq").or_else(|| kw.get("scale")) {
+                    field.freq = v.as_num(ctx)?.abs().max(1e-4);
+                }
+                if let Some(v) = kw.get("octaves") {
+                    field.octaves = crate::parse_count(v.as_num(ctx)?, "octaves", 1, ctx)?;
+                }
+                if let Some(v) = kw.get("warp") {
+                    field.warp = v.as_num(ctx)?;
+                }
+                if let Some(v) = kw.get("seed") {
+                    field.seed = forma_core::nature::seed_u64(v.as_num(ctx)?);
+                }
+                let amp = kw.get("amp").or_else(|| kw.get("amplitude")).or_else(|| pos.get(1))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.1);
+                let step_opt = kw.get("step").map(|v| v.as_num(ctx)).transpose()?;
+                let dir_opt = if let Some(dv) = kw.get("dir") {
+                    Some(dv.as_vec3(ctx)?)
+                } else if let Some(axv) = kw.get("axis") {
+                    Some(match axv.as_str(ctx)?.to_ascii_lowercase().as_str() {
+                        "x" => Vec3::X,
+                        "y" => Vec3::Y,
+                        _ => Vec3::Z,
+                    })
+                } else {
+                    None
+                };
+                let mut pin_bottom = kw.get("pin_bottom").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(true);
+                let fade_opt = if let Some(fv) = kw.get("fade") {
+                    match fv {
+                        Val::Bool(false) => {
+                            if !kw.contains_key("pin_bottom") {
+                                pin_bottom = false;
+                            }
+                            None
+                        }
+                        Val::Num(zmax) => {
+                            let bb = mesh.aabb();
+                            Some((bb.min.z, *zmax))
+                        }
+                        Val::List(pair) if pair.len() == 2 => {
+                            Some((pair[0].as_num(ctx)?, pair[1].as_num(ctx)?))
+                        }
+                        _ => return Err(format!("{ctx}: fade must be (z_min, z_max), z_max, or false")),
+                    }
+                } else {
+                    None
+                };
+                forma_core::nature::displace_mesh(&mesh, &field, amp, step_opt, dir_opt, fade_opt, pin_bottom, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
+            }
+            "merge" => {
+                let union_all = kw.get("union").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false);
+                let operand = pos.first().or_else(|| kw.get("other")).or_else(|| kw.get("parts"))
+                    .ok_or(format!("{ctx}: missing mesh or list to merge"))?;
+                self.mark_consumed_val(operand);
+                let mut others = if matches!(operand, Val::List(_)) {
+                    operand.as_mesh_list(ctx)?
+                } else {
+                    let mut v = vec![operand.as_mesh(ctx)?];
+                    for extra in pos.iter().skip(1) {
+                        self.mark_consumed_val(extra);
+                        v.push(extra.as_mesh(ctx)?);
+                    }
+                    v
+                };
+                if union_all {
+                    let mut u = forma_core::boolean::boolean_batch(&mesh, &others, BoolOp::Union, None, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    for m in &others { for s in &m.intents { u.add_intent(s); } }
+                    Ok(u)
+                } else {
+                    for m in others.drain(..) {
+                        mesh.append_mesh(&m);
+                    }
+                    mesh.add_intent("socket-organic");
+                    Ok(mesh)
+                }
+            }
+            "shade" | "paint" => {
+                let mode_s = kw.get("mode").or_else(|| pos.first())
+                    .map(|v| v.as_str(ctx)).transpose()?.unwrap_or("strata");
+                let mode = forma_core::bake::ShadeMode::parse(mode_s).map_err(|e| format!("{ctx}: {e}"))?;
+                let (def_base, def_acc) = match mode {
+                    forma_core::bake::ShadeMode::Strata => (Vec3::new(0.34, 0.32, 0.29), Vec3::new(0.58, 0.54, 0.47)),
+                    forma_core::bake::ShadeMode::Bark => (Vec3::new(0.22, 0.14, 0.09), Vec3::new(0.42, 0.29, 0.18)),
+                    forma_core::bake::ShadeMode::Canopy => (Vec3::new(0.11, 0.28, 0.14), Vec3::new(0.28, 0.52, 0.22)),
+                    forma_core::bake::ShadeMode::Foliage => (Vec3::new(0.13, 0.33, 0.12), Vec3::new(0.32, 0.56, 0.19)),
+                    forma_core::bake::ShadeMode::Noise => (Vec3::new(0.42, 0.42, 0.42), Vec3::new(0.62, 0.62, 0.62)),
+                };
+                let c_base = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
+                    cv.as_vec3(ctx)?
+                } else {
+                    def_base
+                };
+                let c_acc = if let Some(av) = kw.get("accent").or_else(|| pos.get(2)) {
+                    av.as_vec3(ctx)?
+                } else {
+                    def_acc
+                };
+                let freq = kw.get("freq").or_else(|| kw.get("scale")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(2.2);
+                let warp = kw.get("warp").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.3);
+                let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                let metallic = kw.get("metallic").or_else(|| kw.get("m")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let roughness = kw.get("roughness").or_else(|| kw.get("r")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.84) as f32;
+                let mname = kw.get("name").map(|v| v.as_str(ctx)).transpose()?.unwrap_or(mode_s);
+                let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(ctx)).transpose()?;
+
+                let mut sh = forma_core::bake::SpatialShader::new(
+                    mode,
+                    [
+                        (c_base.x as f32).clamp(0.0, 1.0),
+                        (c_base.y as f32).clamp(0.0, 1.0),
+                        (c_base.z as f32).clamp(0.0, 1.0),
+                    ],
+                    [
+                        (c_acc.x as f32).clamp(0.0, 1.0),
+                        (c_acc.y as f32).clamp(0.0, 1.0),
+                        (c_acc.z as f32).clamp(0.0, 1.0),
+                    ],
+                    freq,
+                    warp,
+                    forma_core::nature::seed_u64(seed),
+                );
+                if let Some(mv) = kw.get("moss") {
+                    match mv {
+                        Val::Bool(false) => sh.overlay_color = None,
+                        Val::Bool(true) => sh.overlay_color = Some([0.22, 0.42, 0.16]),
+                        _ => {
+                            let mc = mv.as_vec3(ctx)?;
+                            sh.overlay_color = Some([
+                                (mc.x as f32).clamp(0.0, 1.0),
+                                (mc.y as f32).clamp(0.0, 1.0),
+                                (mc.z as f32).clamp(0.0, 1.0),
+                            ]);
+                        }
+                    }
+                    if let Some(v) = kw.get("moss_nz") { sh.overlay_min_nz = v.as_num(ctx)?; }
+                    if let Some(v) = kw.get("moss_blend") { sh.overlay_blend = v.as_num(ctx)?; }
+                    if let Some(v) = kw.get("moss_noise") { sh.overlay_noise = v.as_num(ctx)?; }
+                }
+                forma_core::bake::apply_spatial_shader(&mut mesh, mname, sh, metallic, roughness, tag_filter);
+                Ok(mesh)
+            }
+            "moss" => {
+                let mc = if let Some(cv) = kw.get("color").or_else(|| pos.first()) {
+                    cv.as_vec3(ctx)?
+                } else {
+                    Vec3::new(0.22, 0.42, 0.16)
+                };
+                let min_nz = kw.get("min_normal_z").or_else(|| kw.get("threshold")).or_else(|| pos.get(1))
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.55);
+                let blend = kw.get("blend").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.18);
+                let noise = kw.get("noise").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.16);
+                let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
+                forma_core::bake::apply_slope_overlay(
+                    &mut mesh,
+                    [
+                        (mc.x as f32).clamp(0.0, 1.0),
+                        (mc.y as f32).clamp(0.0, 1.0),
+                        (mc.z as f32).clamp(0.0, 1.0),
+                    ],
+                    min_nz,
+                    blend,
+                    noise,
+                    forma_core::nature::seed_u64(seed),
+                );
+                Ok(mesh)
+            }
+            "bake" | "bake_texture" => {
+                let sz_v = kw.get("size").or_else(|| kw.get("tex_size")).or_else(|| kw.get("res"))
+                    .or_else(|| pos.first()).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(512.0);
+                let tex_size = crate::parse_count(sz_v, "size", 64, ctx)? as u32;
+                let stats = forma_core::bake::bake_mesh_texture(&mut mesh, tex_size)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                self.scene.push_note(format!(
+                    "bake: {}x{} charts={} tris={} png={}B inv={} ov={}",
+                    stats.tex_size, stats.tex_size, stats.charts, stats.tris, stats.png_bytes,
+                    stats.inverted_tris, stats.overlapping_charts
+                ));
+                Ok(mesh)
+            }
+            _ => unreachable!(),
         }
     }
 }

@@ -2110,18 +2110,24 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
 /// Uses a shell-level BVH + single global triangle BVH with bounded work budgets;
 /// cleanly permits valid negative-volume inner cavities whose triangles do not intersect the outer shell.
 pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
-    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false).0
+    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), true, false).0
 }
 
 /// Combined overlap and intra-component self-intersection check sharing `face_components`,
 /// component AABBs, and scratch buffers so clean multi-shell parts never build redundant BVHs.
 pub(crate) fn check_overlap_and_self(mesh: &PolyMesh, components_hint: usize) -> (bool, bool) {
-    check_overlap_and_self_impl(mesh, components_hint, true)
+    check_overlap_and_self_impl(mesh, components_hint, true, true)
+}
+
+/// Check intra-component self-intersections only (permitting intentional socket-embedded multi-shell overlap).
+pub(crate) fn has_intra_component_self_intersections(mesh: &PolyMesh) -> bool {
+    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false, true).1
 }
 
 fn check_overlap_and_self_impl(
     mesh: &PolyMesh,
     components_hint: usize,
+    check_overlap: bool,
     check_self: bool,
 ) -> (bool, bool) {
     let n_faces = mesh.faces.len();
@@ -2166,109 +2172,111 @@ fn check_overlap_and_self_impl(
     let min_solid_vol = (1e-15 * mesh_scale.powi(3)).max(1e-45);
 
     // 3. Shell-level BVH query: find candidate component pairs with overlapping AABBs
-    let shell_bvh = AabbBvh::build(&comp_bbs);
-    let mut shell_budget: usize = 500_000;
-    let mut overlap_pairs: Vec<(usize, usize)> = Vec::new();
-    let mut active = vec![false; nc];
     let mut cand: Vec<u32> = Vec::new();
-    for ci in 0..nc {
-        if shell_budget == 0 {
-            break;
-        }
-        shell_bvh.query_aabb(&comp_bbs[ci], aabb_eps, shell_budget, &mut cand);
-        shell_budget = shell_budget.saturating_sub(cand.len());
-        for &cj_u32 in &cand {
-            let cj = cj_u32 as usize;
-            if cj > ci {
-                overlap_pairs.push((ci, cj));
-                active[ci] = true;
-                active[cj] = true;
+    if check_overlap {
+        let shell_bvh = AabbBvh::build(&comp_bbs);
+        let mut shell_budget: usize = 500_000;
+        let mut overlap_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut active = vec![false; nc];
+        for ci in 0..nc {
+            if shell_budget == 0 {
+                break;
             }
-        }
-    }
-
-    // 4. Inter-component triangle overlap + lazy containment for active shell pairs
-    if !overlap_pairs.is_empty() {
-        let mut active_faces: Vec<(u32, usize)> = Vec::new();
-        for (fi, &cid32) in face_comp.iter().enumerate() {
-            if active[cid32 as usize] {
-                active_faces.push((cid32, fi));
-            }
-        }
-        active_faces.sort_unstable();
-
-        let mut tris: Vec<Tri> = Vec::with_capacity(active_faces.len() * 2);
-        let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(active_faces.len() * 2);
-        let mut tri_comp: Vec<u32> = Vec::with_capacity(active_faces.len() * 2);
-        let mut comp_range: Vec<(usize, usize)> = vec![(0, 0); nc];
-        let mut comp_sample: Vec<Option<Vec3>> = vec![None; nc];
-        let mut idx = 0usize;
-        while idx < active_faces.len() {
-            let cid32 = active_faces[idx].0;
-            let cid = cid32 as usize;
-            let tri_start = tris.len();
-            while idx < active_faces.len() && active_faces[idx].0 == cid32 {
-                let fi = active_faces[idx].1;
-                for [a, b, c] in mesh.triangulate_face(fi) {
-                    if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
-                        if comp_sample[cid].is_none() {
-                            comp_sample[cid] = Some(t.centroid);
-                        }
-                        tri_aabbs.push(t.aabb);
-                        tris.push(t);
-                        tri_comp.push(cid32);
-                    }
+            shell_bvh.query_aabb(&comp_bbs[ci], aabb_eps, shell_budget, &mut cand);
+            shell_budget = shell_budget.saturating_sub(cand.len());
+            for &cj_u32 in &cand {
+                let cj = cj_u32 as usize;
+                if cj > ci {
+                    overlap_pairs.push((ci, cj));
+                    active[ci] = true;
+                    active[cj] = true;
                 }
-                idx += 1;
             }
-            comp_range[cid] = (tri_start, tris.len());
         }
-        let nt = tris.len();
-        if nt >= 2 {
-            let tri_bvh = AabbBvh::build(&tri_aabbs);
-            let mut tri_budget: usize = 500_000;
-            let mut visit_budget: usize = 1_000_000;
-            for i in 0..nt {
-                if tri_budget == 0 || visit_budget == 0 {
-                    break;
+
+        // 4. Inter-component triangle overlap + lazy containment for active shell pairs
+        if !overlap_pairs.is_empty() {
+            let mut active_faces: Vec<(u32, usize)> = Vec::new();
+            for (fi, &cid32) in face_comp.iter().enumerate() {
+                if active[cid32 as usize] {
+                    active_faces.push((cid32, fi));
                 }
-                let ci = tri_comp[i];
-                let ti = &tris[i];
-                tri_bvh.query_aabb(&ti.aabb, aabb_eps, visit_budget.min(4096), &mut cand);
-                visit_budget = visit_budget.saturating_sub(cand.len());
-                for &j_u32 in &cand {
-                    let j = j_u32 as usize;
-                    if j > i && tri_comp[j] != ci {
-                        if tri_budget == 0 {
-                            break;
-                        }
-                        tri_budget -= 1;
-                        if tris_overlap_3d(ti, &tris[j], mesh_scale) {
-                            return (true, false);
+            }
+            active_faces.sort_unstable();
+
+            let mut tris: Vec<Tri> = Vec::with_capacity(active_faces.len() * 2);
+            let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(active_faces.len() * 2);
+            let mut tri_comp: Vec<u32> = Vec::with_capacity(active_faces.len() * 2);
+            let mut comp_range: Vec<(usize, usize)> = vec![(0, 0); nc];
+            let mut comp_sample: Vec<Option<Vec3>> = vec![None; nc];
+            let mut idx = 0usize;
+            while idx < active_faces.len() {
+                let cid32 = active_faces[idx].0;
+                let cid = cid32 as usize;
+                let tri_start = tris.len();
+                while idx < active_faces.len() && active_faces[idx].0 == cid32 {
+                    let fi = active_faces[idx].1;
+                    for [a, b, c] in mesh.triangulate_face(fi) {
+                        if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
+                            if comp_sample[cid].is_none() {
+                                comp_sample[cid] = Some(t.centroid);
+                            }
+                            tri_aabbs.push(t.aabb);
+                            tris.push(t);
+                            tri_comp.push(cid32);
                         }
                     }
+                    idx += 1;
                 }
+                comp_range[cid] = (tri_start, tris.len());
             }
-
-            // Solid-inside-solid full containment (skip valid negative-volume inner cavities)
-            let mut comp_bvhs: Vec<Option<AabbBvh>> = (0..nc).map(|_| None).collect();
-            for &(ci, cj) in &overlap_pairs {
-                if comp_vols[ci] > min_solid_vol && comp_vols[cj] > min_solid_vol {
-                    if let Some(p) = comp_sample[ci] {
-                        if comp_bbs[cj].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
-                            let (s, e) = comp_range[cj];
-                            let bvh_j = comp_bvhs[cj].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
-                            if bvh_point_inside_filtered(bvh_j, &comp_bbs[cj], &tris[s..e], None, 0, p) {
+            let nt = tris.len();
+            if nt >= 2 {
+                let tri_bvh = AabbBvh::build(&tri_aabbs);
+                let mut tri_budget: usize = 500_000;
+                let mut visit_budget: usize = 1_000_000;
+                for i in 0..nt {
+                    if tri_budget == 0 || visit_budget == 0 {
+                        break;
+                    }
+                    let ci = tri_comp[i];
+                    let ti = &tris[i];
+                    tri_bvh.query_aabb(&ti.aabb, aabb_eps, visit_budget.min(4096), &mut cand);
+                    visit_budget = visit_budget.saturating_sub(cand.len());
+                    for &j_u32 in &cand {
+                        let j = j_u32 as usize;
+                        if j > i && tri_comp[j] != ci {
+                            if tri_budget == 0 {
+                                break;
+                            }
+                            tri_budget -= 1;
+                            if tris_overlap_3d(ti, &tris[j], mesh_scale) {
                                 return (true, false);
                             }
                         }
                     }
-                    if let Some(p) = comp_sample[cj] {
-                        if comp_bbs[ci].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
-                            let (s, e) = comp_range[ci];
-                            let bvh_i = comp_bvhs[ci].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
-                            if bvh_point_inside_filtered(bvh_i, &comp_bbs[ci], &tris[s..e], None, 0, p) {
-                                return (true, false);
+                }
+
+                // Solid-inside-solid full containment (skip valid negative-volume inner cavities)
+                let mut comp_bvhs: Vec<Option<AabbBvh>> = (0..nc).map(|_| None).collect();
+                for &(ci, cj) in &overlap_pairs {
+                    if comp_vols[ci] > min_solid_vol && comp_vols[cj] > min_solid_vol {
+                        if let Some(p) = comp_sample[ci] {
+                            if comp_bbs[cj].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
+                                let (s, e) = comp_range[cj];
+                                let bvh_j = comp_bvhs[cj].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                                if bvh_point_inside_filtered(bvh_j, &comp_bbs[cj], &tris[s..e], None, 0, p) {
+                                    return (true, false);
+                                }
+                            }
+                        }
+                        if let Some(p) = comp_sample[cj] {
+                            if comp_bbs[ci].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
+                                let (s, e) = comp_range[ci];
+                                let bvh_i = comp_bvhs[ci].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                                if bvh_point_inside_filtered(bvh_i, &comp_bbs[ci], &tris[s..e], None, 0, p) {
+                                    return (true, false);
+                                }
                             }
                         }
                     }

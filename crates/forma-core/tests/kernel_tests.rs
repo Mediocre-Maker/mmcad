@@ -293,6 +293,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
             color: [0.72, 0.76, 0.82, 1.0],
             metallic: 0.9,
             roughness: 0.25,
+            shader: None,
         },
         None,
     );
@@ -885,6 +886,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             color: [0.5, 0.5, 0.5, 1.0],
             metallic: 0.25,
             roughness: 0.6,
+            shader: None,
         },
         None,
     );
@@ -925,6 +927,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
         color: [0.2, 0.5, 0.8, 1.0],
         metallic: 0.8,
         roughness: 0.3,
+        shader: None,
     };
     let mut b1 = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     b1.assign_material(shared_mat.clone(), None);
@@ -951,6 +954,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             color: [0.8, 0.2, 0.2, 1.0],
             metallic: 0.0,
             roughness: 0.4,
+            shader: None,
         },
         None,
     );
@@ -962,6 +966,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             color: [0.2, 0.4, 0.9, 1.0],
             metallic: 0.0,
             roughness: 0.4,
+            shader: None,
         },
         None,
     );

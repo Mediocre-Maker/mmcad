@@ -295,13 +295,24 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = mesh.face_normal(fi);
         face_normals.push(n);
-        let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
+        let mat_opt = mesh.materials.get(f.mat_id as usize);
+        let base_rgb = if let Some(mat) = mat_opt {
             [mat.color[0], mat.color[1], mat.color[2]]
         } else {
             [0.66, 0.75, 0.86]
         };
+        let shader_opt = mat_opt.and_then(|m| m.shader.as_ref());
         for [a, b, c] in mesh.triangulate_face(fi) {
-            tris.push(([mesh.verts[a], mesh.verts[b], mesh.verts[c]], n, base_rgb));
+            let va = mesh.verts[a];
+            let vb = mesh.verts[b];
+            let vc = mesh.verts[c];
+            let tri_rgb = if let Some(sh) = shader_opt {
+                let tri_c = (va + vb + vc) * (1.0 / 3.0);
+                crate::bake::eval_spatial_shader(sh, tri_c, n)
+            } else {
+                base_rgb
+            };
+            tris.push(([va, vb, vc], n, tri_rgb));
         }
     }
 
@@ -596,7 +607,7 @@ impl BitWriter {
 
 /// Zero-dependency pure-Rust PNG encoder with PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE
 /// deflate (~15-25x smaller than uncompressed PNGs while staying <2 ms).
-fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let row_len = (w as usize) * 3;
     let stride = 1 + row_len;
     let raw_len = (h as usize) * stride;

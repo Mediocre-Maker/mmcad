@@ -417,8 +417,15 @@ impl Scene {
                     reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
                 });
             }
-            let (has_overlap, has_self_isect) =
-                crate::boolean::check_overlap_and_self(&mesh, inv.components);
+            let allow_socket = mesh
+                .intents
+                .iter()
+                .any(|s| crate::dfm::intent_allows_interference(s, &name, ""));
+            let (has_overlap, has_self_isect) = if allow_socket {
+                (false, crate::boolean::has_intra_component_self_intersections(&mesh))
+            } else {
+                crate::boolean::check_overlap_and_self(&mesh, inv.components)
+            };
             checked_overlap = Some(has_overlap);
             checked_self_isect = Some(has_self_isect);
             if has_overlap {
@@ -796,8 +803,13 @@ impl Scene {
                     inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
                 ));
             }
+            let allow_socket = mesh
+                .intents
+                .iter()
+                .any(|s| crate::dfm::intent_allows_interference(s, name, ""));
             let (has_overlap, has_self_isect) = match (entry.checked_overlap, entry.checked_self_isect) {
-                (Some(ov), Some(si)) => (ov, si),
+                (Some(ov), Some(si)) => (ov && !allow_socket, si),
+                _ if allow_socket => (false, crate::boolean::has_intra_component_self_intersections(mesh)),
                 _ => crate::boolean::check_overlap_and_self(mesh, inv.components),
             };
             if has_overlap {

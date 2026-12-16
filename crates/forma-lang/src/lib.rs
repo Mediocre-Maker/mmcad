@@ -94,12 +94,13 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 
 /// Concise system prompt spec for Candidate A (Forma-Pipe).
 /// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local, last part exports):
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local, last exports):
 name = expr | op ; def f(a,b=1) = expr ; [expr for i in range(n|a,b|a,b,s)]
-Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad
-Prims (at=(x,y,z)|[...], z0=Z): box(sx,sy,sz,at=,z0=) | cyl(r,h,segs=32,axis=z,at=,z0=) (segs=6: k*60deg) | cone(r0,r1,h) | sphere(r) | torus(R,r) | pipe(ro,ri,h) | thread(r0,r1,pitch,turns) | gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0) | extrude2d([(x,y),...],z0,z1,holes=) | revolve([(r,z),...],segs=32) | loft([(z,pts2),...]) | arc_tube(center=,rx=,rz=,start=-90,end=90,r=0.08) | tube(pts3,r=0.08)
-Ops (add/cut/union:[...]): add(b,at=) | cut(b,at=) | intersect(b) | mirror(x|y|z) | array(n,step) | radial(n,r=,axis=z) | shell(t,open_top=true) | subsurf(1,crease=false) | bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1) | extrude(faces,d) | inset(faces,amt,depth=0) | move(x,y,z) | rot(rx,ry,rz) | scale(sx,sy,sz) | align(x|y|z,min|center|max,val) | on(base) | align_z0(z) | mat(name,color=(r,g,b),metallic=0.1,roughness=0.5) | color(r,g,b) | intent(s) | clearance(a,b) | section(p,z)
-More: inspect(topic='deform|curves|uv|remesh|scene|print')"#;
+Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=32,axis=z)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0)|extrude2d(pts2,z0,z1,holes=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
+Ops(add/cut/union:[...]): add(b,at=)|cut(b,at=)|intersect(b)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=z)|shell(t,open_top=true)|subsurf(1,crease=false)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1)|extrude(faces,d)|inset(faces,amt,depth=0)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,val)|on(base)|align_z0(z)|mat(name,color=(r,g,b),metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
+Nature: hull|branches|tips|tufts|subdivide|displace(noise|ridged|strata|waves)|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake
+More: inspect(topic='nature|deform|curves|uv|remesh|scene|print')"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -143,7 +144,15 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - CLI: `forma check|lint` or `forma eval --print-check [--unit mm|cm|m|in] [--min-wall 0.8] [--max-overhang 45] [--bed WxDxH]` checks wall thickness, bed-contact/overhangs, floating islands, axial weak-section bottlenecks, and concave stress risers.\n\
              - MCP: `inspect(print_check=true)` runs DFM checks; `export(path, unit=...)` overrides export unit."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, print)")),
+        "nature" | "organic" => Ok(
+            "Forma-Pipe // Procedural Nature & Organic Props:\n\
+             - Fields & Hull: `noise|fbm|ridged|strata|waves(freq=, octaves=, warp=, seed=)` ; `subdivide(step)` ; `displace(field, amp=, step=, fade=(z0,z1), pin_bottom=true)` ; `hull(pts|count=, r=(rx,ry,rz), jitter=, flat_bottom=true, seed=)`\n\
+             - Branching & Tips: `branches(length=, d=, levels=, children=, attach=(t0,t1), angle=, azimuth=, length_ratio=, diameter_ratio=, tip_ratio=, wander=, droop=, jitter=, facets=, segs=, seed=)` -> tapered closed tubes; `tips(tree)` -> terminal branch Frames\n\
+             - Placement & Sampling: `scatter(target, count=, min_dist=, seed=)` -> Frames; `filter(min_normal_z=, max_normal_z=, min_z=, max_z=, limit=)` ; `offset(dist)` ; `snap(prop|pts, target, at=, offset=, upright=, z_min=)` ; `place(prop, frames, offset=, upright=, scale_var=, scale_by_frame=, yaw_jitter=, z_min=, seed=)` ; `merge([parts...], union=false)`\n\
+             - Vegetation & Variation: `tufts(shape='cone'|'pad', blades=, lobes=, h=, w=, spread=, lean=, curl=, amp=, detail=, seed=)` ; `vary(base, spread, index, seed=)` ; `jitter(...)` ; `phyllotaxis(count, r=, h=, z0=, dome=, seed=)`\n\
+             - Spatial Shading & GLB Texture Bake: `shade(mode='strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + PNG baseColorTexture into GLB."
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: nature, deform, curves, uv, remesh, scene, print)")),
     }
 }
 

@@ -14,6 +14,8 @@ pub struct Material {
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<crate::bake::SpatialShader>,
 }
 
 impl Default for Material {
@@ -23,6 +25,7 @@ impl Default for Material {
             color: [0.78, 0.80, 0.84, 1.0],
             metallic: 0.1,
             roughness: 0.55,
+            shader: None,
         }
     }
 }
@@ -98,6 +101,10 @@ pub struct PolyMesh {
     pub weighted_normals: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub intents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tip_frames: Vec<crate::nature::Frame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baked_texture: Option<crate::bake::BakedTexture>,
     next_lineage: LineageId,
 }
 
@@ -116,6 +123,8 @@ impl PolyMesh {
             smooth_angle_deg: None,
             weighted_normals: false,
             intents: Vec::new(),
+            tip_frames: Vec::new(),
+            baked_texture: None,
             next_lineage: 1,
         }
     }
@@ -476,6 +485,9 @@ impl PolyMesh {
         for v in &mut self.verts {
             *v = *v + delta;
         }
+        for tf in &mut self.tip_frames {
+            tf.translate(delta);
+        }
     }
 
     pub fn scale(&mut self, s: Vec3) {
@@ -483,6 +495,9 @@ impl PolyMesh {
             v.x *= s.x;
             v.y *= s.y;
             v.z *= s.z;
+        }
+        for tf in &mut self.tip_frames {
+            tf.scale_nonuniform(s);
         }
         // Flip winding if odd number of negative scale axes
         if s.x * s.y * s.z < 0.0 {
@@ -493,6 +508,9 @@ impl PolyMesh {
     pub fn rotate_deg(&mut self, rx: f64, ry: f64, rz: f64) {
         for v in &mut self.verts {
             *v = v.rotate_euler_xyz_deg(rx, ry, rz);
+        }
+        for tf in &mut self.tip_frames {
+            tf.rotate_deg(rx, ry, rz);
         }
     }
 
@@ -652,9 +670,11 @@ impl PolyMesh {
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);
         }
+        self.baked_texture = None;
         for s in &other.intents {
             self.add_intent(s);
         }
+        self.tip_frames.extend_from_slice(&other.tip_frames);
     }
 
     pub fn tag_histogram(&self) -> BTreeMap<String, usize> {

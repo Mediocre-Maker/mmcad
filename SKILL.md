@@ -143,6 +143,23 @@ drive_gear = gear(24, module=2.0, h=6.0, pressure_angle=20, bore=8.0, backlash=0
   | cut(_pin, at=bolt_circle(6, 13.0, z=3.0))
 ```
 
+### Stratified Rock & Canopy Prop (Seeded Organic Nature)
+```forma
+units(m)
+_rock = hull(count=20, r=(0.9, 0.7, 0.6), flat_bottom=true, seed=42)
+  | subdivide(0.28)
+  | displace(strata(freq=3.5, warp=0.4, seed=42), amp=0.05, fade=(0.08, 0.35), pin_bottom=true)
+  | align_z0(0)
+  | shade("strata", color=(0.30, 0.29, 0.27), accent=(0.55, 0.52, 0.47), moss=(0.28, 0.44, 0.20), moss_nz=0.58, seed=42)
+_tree = branches(length=1.4, d=0.18, levels=2, children=3, attach=(0.45, 0.92), angle=42, wander=0.14, facets=6, segs=6, seed=42)
+  | shade("bark", color=(0.24, 0.16, 0.11), accent=(0.43, 0.30, 0.21), seed=42)
+  | move(0, 0, 0.75)
+_pad = tufts(shape="pad", lobes=4, w=0.65, h=0.22, detail=1, seed=42)
+  | shade("canopy", color=(0.12, 0.29, 0.14), accent=(0.30, 0.50, 0.24), seed=42)
+_canopy = place(_pad, tips(_tree), offset=-0.04, upright=0.85, seed=42)
+crag = merge([_rock, _tree, _canopy]) | align_z0(0) | intent("organic_socket_assembly") | bake(128)
+```
+
 ---
 
 ## 5. Troubleshooting & Best Practices

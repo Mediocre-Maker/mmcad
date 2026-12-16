@@ -9,6 +9,7 @@
 //! - Compact (~100-token) spatial/topological observation & delta channel
 //! - Native binary GLB (glTF 2.0 Y-up), faceted STEP AP214, 3MF, OBJ, and binary STL export
 
+pub mod bake;
 pub mod boolean;
 pub mod curves;
 pub mod deform;
@@ -19,6 +20,7 @@ pub mod import;
 pub mod invariants;
 pub mod math;
 pub mod mesh;
+pub mod nature;
 pub mod ops;
 pub mod primitives;
 pub mod remesh;
@@ -28,10 +30,12 @@ pub mod selector;
 pub mod spatial;
 pub mod uv;
 
+pub use bake::{BakedTexture, BakeStats, ShadeMode, SpatialShader};
 pub use dfm::{check_printability, parse_bed_mm, DfmIssue, PrintCheckConfig, PrintCheckReport};
 pub use export::LengthUnit;
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};
+pub use nature::{Frame, NoiseField, NoiseKind};
 pub use render::RenderView;
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};

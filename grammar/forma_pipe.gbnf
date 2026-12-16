@@ -39,6 +39,8 @@ func-name  ::= "box" | "cyl" | "cylinder" | "prism" | "pipe" | "hollow_cyl" | "g
              | "clearance" | "section" | "units" | "unit" | "checkpoint" | "rollback" | "undo" | "del"
              | "range" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
              | "abs" | "deg" | "rad" | "floor" | "ceil" | "round" | "min" | "max" | "clamp" | "pow"
+             | "noise" | "fbm" | "ridged" | "strata" | "waves"
+             | "branches" | "frame" | "frames" | "tufts" | "vary" | "phyllotaxis"
              | pipe-op
 
 pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
@@ -48,6 +50,9 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform" | "unwrap" | "uv" | "remesh" | "bisect"
              | "mat" | "material" | "color" | "intent"
+             | "hull" | "subdivide" | "displace" | "tips"
+             | "scatter" | "filter" | "offset" | "snap" | "place" | "merge" | "jitter"
+             | "shade" | "paint" | "moss" | "bake" | "bake_texture"
 
 selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim"
               | "rim" | "sharp" | "boundary" | "all"
@@ -64,6 +69,17 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "lo" | "hi" | "exp" | "a" | "b"
              | "name" | "unit" | "color" | "metallic" | "roughness" | "tag" | "other" | "base"
              | "part" | "note" | "kind" | "with" | "target"
+             | "seed" | "freq" | "scale" | "octaves" | "warp" | "lacunarity" | "gain" | "dir"
+             | "step" | "max_edge" | "size" | "mesh" | "field" | "amp" | "amplitude" | "fade" | "pin_bottom"
+             | "pts" | "count" | "n" | "radius" | "ry" | "jitter" | "flat_bottom"
+             | "length" | "len" | "d" | "diameter" | "children" | "attach" | "angle" | "azimuth"
+             | "length_ratio" | "diameter_ratio" | "tip_ratio" | "wander" | "droop" | "facets" | "crown_tip" | "tree"
+             | "origin" | "normal" | "tangent" | "yaw" | "items" | "min_dist" | "frames"
+             | "min_normal_z" | "max_normal_z" | "max_slope" | "min_z" | "max_z" | "limit" | "delta"
+             | "prop" | "upright" | "z_min" | "scale_var" | "scale_by_frame" | "yaw_jitter" | "parts"
+             | "shape" | "blades" | "lobes" | "height" | "spread" | "lean" | "lean_deg" | "curl" | "detail"
+             | "index" | "i" | "pos" | "dome" | "accent" | "moss" | "moss_nz" | "moss_blend" | "moss_noise"
+             | "m" | "threshold" | "blend" | "noise" | "tex_size" | "res"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*
