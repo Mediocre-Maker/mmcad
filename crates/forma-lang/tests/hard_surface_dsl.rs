@@ -59,5 +59,9 @@ fn test_all_benchmark_examples_strict() {
         let m = scene.get_part(&name).unwrap();
         let inv = forma_core::MeshInvariants::compute(m);
         assert!(inv.watertight && inv.boundary_edges == 0 && inv.non_manifold_edges == 0, "{fname}: {inv:?}");
+        if fname.contains("halberd") {
+            assert!((inv.size[2] - 6.30).abs() < 1e-4, "{fname}: size={:?}", inv.size);
+            assert!(inv.bbox_min[2].abs() < 1e-6, "{fname}: bbox_min={:?}", inv.bbox_min);
+        }
     }
 }

@@ -3302,7 +3302,7 @@ impl<'a> Parser<'a> {
                     forma_core::bake::ShadeMode::Canopy => (Vec3::new(0.11, 0.28, 0.14), Vec3::new(0.28, 0.52, 0.22), 0.0, 0.84),
                     forma_core::bake::ShadeMode::Foliage => (Vec3::new(0.13, 0.33, 0.12), Vec3::new(0.32, 0.56, 0.19), 0.0, 0.84),
                     forma_core::bake::ShadeMode::Noise => (Vec3::new(0.42, 0.42, 0.42), Vec3::new(0.62, 0.62, 0.62), 0.0, 0.84),
-                    forma_core::bake::ShadeMode::Steel => (Vec3::new(0.66, 0.69, 0.73), Vec3::new(0.86, 0.89, 0.93), 0.85, 0.22),
+                    forma_core::bake::ShadeMode::Steel => (Vec3::new(0.28, 0.31, 0.36), Vec3::new(0.55, 0.59, 0.66), 0.85, 0.22),
                     forma_core::bake::ShadeMode::Wood => (Vec3::new(0.30, 0.18, 0.10), Vec3::new(0.48, 0.31, 0.17), 0.0, 0.72),
                     forma_core::bake::ShadeMode::Bronze => (Vec3::new(0.68, 0.50, 0.24), Vec3::new(0.88, 0.71, 0.38), 0.84, 0.24),
                     forma_core::bake::ShadeMode::Stone => (Vec3::new(0.40, 0.39, 0.37), Vec3::new(0.58, 0.56, 0.53), 0.0, 0.82),

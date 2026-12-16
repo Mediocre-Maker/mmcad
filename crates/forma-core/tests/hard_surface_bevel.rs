@@ -182,12 +182,29 @@ fn test_multi_pbr_shared_baked_texture_atlas_and_zero_uv_overlap() {
         ridge_vals.iter().any(|&v| v > 0.15),
         "diamond ridge must yield positive dihedral convex-ridge weight"
     );
-    let sh_steel = SpatialShader::new(ShadeMode::Steel, [0.66, 0.69, 0.73], [0.88, 0.91, 0.94], 3.0, 1.2, 7);
+    let mut sh_steel = SpatialShader::new(ShadeMode::Steel, [0.27, 0.30, 0.35], [0.54, 0.58, 0.65], 3.6, 1.4, 33);
+    sh_steel.edge_accent = 0.72;
     let c_flat = eval_spatial_shader_with_ridge(&sh_steel, Vec3::new(0.05, 0.2, 0.04), Vec3::Z, 0.0);
     let c_ridge = eval_spatial_shader_with_ridge(&sh_steel, Vec3::new(0.05, 0.2, 0.04), Vec3::Z, 0.8);
     assert!(
-        c_ridge[0] > c_flat[0] && c_ridge[1] > c_flat[1],
+        c_ridge[0] > c_flat[0] && c_ridge[1] > c_flat[1] && c_ridge[2] > c_flat[2],
         "convex ridge weight must brighten bevel ridge highlights"
+    );
+    assert!(
+        c_ridge[0] * 255.0 <= 235.0 && c_ridge[1] * 255.0 <= 235.0 && c_ridge[2] * 255.0 <= 235.0,
+        "gunmetal steel ridge highlight must never exceed RGB 235: {c_ridge:?}"
+    );
+    let mut luma_sum = 0.0f64;
+    for ix in 0..32 {
+        let p = Vec3::new((ix as f64) * 0.04, (ix as f64) * 0.03, ((ix % 5) as f64) * 0.02);
+        let c = eval_spatial_shader_with_ridge(&sh_steel, p, Vec3::Z, if ix % 4 == 0 { 0.35 } else { 0.0 });
+        assert!(c[0] * 255.0 <= 235.0 && c[1] * 255.0 <= 235.0 && c[2] * 255.0 <= 235.0);
+        luma_sum += (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) as f64 * 255.0;
+    }
+    let mean_luma = luma_sum / 32.0;
+    assert!(
+        (100.0..=170.0).contains(&mean_luma),
+        "expected dark cool gunmetal steel luminance, got {mean_luma:.2}"
     );
     apply_spatial_shader(&mut blade, "steel_blade", sh_steel, 0.85, 0.22, None);
 
@@ -283,4 +300,87 @@ fn test_backward_compat_untextured_default_cad_glb() {
     assert_eq!(gltf["materials"].as_array().unwrap().len(), 1);
     assert!(gltf.get("textures").is_none());
     assert!(gltf.get("images").is_none());
+}
+
+#[test]
+fn test_broad_axe_wing_50_percent_chord_dual_slope_diamond_ridge() {
+    let wing_pts = vec![
+        (0.15, -0.33),
+        (0.36, -0.48),
+        (0.56, -0.59),
+        (0.76, -0.65),
+        (0.84, -0.44),
+        (0.79, -0.14),
+        (0.76, 0.10),
+        (0.81, 0.36),
+        (0.86, 0.56),
+        (0.64, 0.52),
+        (0.42, 0.40),
+        (0.24, 0.27),
+        (0.15, 0.20),
+    ];
+    let mut wing = make_bevel_extrude_2d(
+        &wing_pts,
+        &BevelExtrudeParams {
+            z0: -0.08,
+            z1: 0.08,
+            mode: BevelExtrudeMode::Diamond,
+            angle_deg: Some(38.0),
+            ..Default::default()
+        },
+        1,
+    )
+    .unwrap();
+    wing.set_crease_angle(Some(28.0), true);
+    let inv = MeshInvariants::compute(&wing);
+    assert!(inv.watertight && inv.boundary_edges == 0 && inv.non_manifold_edges == 0);
+    assert!(inv.signed_volume > 0.0);
+
+    let mut inner_area = 0.0;
+    let mut outer_area = 0.0;
+    let mut flat_area = 0.0;
+    let mut inner_slope_w = 0.0;
+    let mut outer_slope_w = 0.0;
+    for fi in 0..wing.faces.len() {
+        let a = wing.face_area(fi);
+        let n = wing.face_normal(fi);
+        let slope = det_math::to_degrees(det_math::acos(n.z.abs().clamp(0.0, 1.0)));
+        if slope < 2.0 {
+            flat_area += a;
+        } else if n.x < -0.1 {
+            inner_area += a;
+            inner_slope_w += slope * a;
+        } else if n.x > 0.1 {
+            outer_area += a;
+            outer_slope_w += slope * a;
+        }
+    }
+    let total = inner_area + outer_area + flat_area;
+    assert_eq!(flat_area, 0.0, "diamond wing must have zero flat plateau");
+    assert!(inner_area / total >= 0.35 && outer_area / total >= 0.35);
+    let inner_mean = inner_slope_w / inner_area;
+    let outer_mean = outer_slope_w / outer_area;
+    assert!((35.0..=42.0).contains(&inner_mean), "inner_mean={inner_mean}");
+    assert!((35.0..=42.0).contains(&outer_mean), "outer_mean={outer_mean}");
+
+    let glb = write_glb_bytes_with_unit(&wing, true, LengthUnit::M).unwrap();
+    let (gltf, bin) = parse_glb(&glb);
+    let prim = &gltf["meshes"][0]["primitives"][0];
+    let pos = read_vec3_acc(&gltf, bin, prim["attributes"]["POSITION"].as_u64().unwrap() as usize);
+    let nrm = read_vec3_acc(&gltf, bin, prim["attributes"]["NORMAL"].as_u64().unwrap() as usize);
+    let mut by_pos: BTreeMap<[u32; 3], Vec<[f32; 3]>> = BTreeMap::new();
+    for (p, n) in pos.iter().zip(nrm.iter()) {
+        by_pos
+            .entry([p[0].to_bits(), p[1].to_bits(), p[2].to_bits()])
+            .or_default()
+            .push(*n);
+    }
+    let split_pts = by_pos
+        .values()
+        .filter(|ns| {
+            ns.len() > 1
+                && ns.iter().any(|b| ns[0][0] * b[0] + ns[0][1] * b[1] + ns[0][2] * b[2] < 0.80)
+        })
+        .count();
+    assert!(split_pts >= 8, "expected split normals along diamond ridge, got {split_pts}");
 }

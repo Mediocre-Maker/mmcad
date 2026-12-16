@@ -308,7 +308,8 @@ pub fn eval_spatial_shader_with_ridge(
                         0.5,
                         sh.seed ^ 0x1357,
                     );
-            let t = (damascus * 0.48 + brush * 0.30 + forged_fold * 0.22).clamp(0.0, 1.0);
+            let raw_t = (damascus * 0.52 + brush * 0.24 + forged_fold * 0.24).clamp(0.0, 1.0);
+            let t = (raw_t * raw_t * (3.0 - 2.0 * raw_t)).clamp(0.0, 1.0);
             lerp_rgb(sh.base_color, sh.accent_color, t)
         }
         ShadeMode::Wood => {
@@ -359,13 +360,25 @@ pub fn eval_spatial_shader_with_ridge(
 
     let edge_sig = (sh.edge_accent * ridge_cavity).clamp(-0.85, 0.85);
     if edge_sig > 0.005 {
-        let hi = match sh.mode {
-            ShadeMode::Bronze => [0.99f32, 0.89, 0.58],
-            ShadeMode::Wood => [0.72, 0.52, 0.32],
-            ShadeMode::Stone => [0.82, 0.81, 0.78],
-            _ => [0.96, 0.97, 0.99],
-        };
-        rgb = lerp_rgb(rgb, hi, edge_sig);
+        match sh.mode {
+            ShadeMode::Steel => {
+                let hi = [
+                    (rgb[0] + 0.22).min(0.84),
+                    (rgb[1] + 0.23).min(0.87),
+                    (rgb[2] + 0.25).min(0.90),
+                ];
+                rgb = lerp_rgb(rgb, hi, edge_sig);
+            }
+            _ => {
+                let hi = match sh.mode {
+                    ShadeMode::Bronze => [0.99f32, 0.89, 0.58],
+                    ShadeMode::Wood => [0.72, 0.52, 0.32],
+                    ShadeMode::Stone => [0.82, 0.81, 0.78],
+                    _ => [0.96, 0.97, 0.99],
+                };
+                rgb = lerp_rgb(rgb, hi, edge_sig);
+            }
+        }
     } else if edge_sig < -0.005 {
         let cav = (-edge_sig).clamp(0.0, 0.80);
         let lo = match sh.mode {

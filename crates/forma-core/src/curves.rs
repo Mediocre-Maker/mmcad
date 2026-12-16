@@ -1202,10 +1202,30 @@ fn subdivide_chordal_axis(
                 let m01 = m[0].unwrap();
                 let m12 = m[1].unwrap();
                 let m20 = m[2].unwrap();
-                let c = (
-                    (pts[t[0]].0 + pts[t[1]].0 + pts[t[2]].0) / 3.0,
-                    (pts[t[0]].1 + pts[t[1]].1 + pts[t[2]].1) / 3.0,
+                let (pa, pb, pc) = (pts[t[0]], pts[t[1]], pts[t[2]]);
+                let mut c = (
+                    (pts[m01].0 + pts[m12].0 + pts[m20].0) / 3.0,
+                    (pts[m01].1 + pts[m12].1 + pts[m20].1) / 3.0,
                 );
+                let mut best_d = min_dist_to_segs_2d(c, all_segs);
+                let mut best_bias = 1usize;
+                let eps_d = 1e-11 * scale;
+                for i in 1usize..=10 {
+                    for j in 1usize..=(11 - i) {
+                        let k = 12 - i - j;
+                        let q = (
+                            (pa.0 * (i as f64) + pb.0 * (j as f64) + pc.0 * (k as f64)) / 12.0,
+                            (pa.1 * (i as f64) + pb.1 * (j as f64) + pc.1 * (k as f64)) / 12.0,
+                        );
+                        let dq = min_dist_to_segs_2d(q, all_segs);
+                        let bias = i.abs_diff(4) + j.abs_diff(4) + k.abs_diff(4);
+                        if dq > best_d + eps_d || ((dq - best_d).abs() <= eps_d && bias < best_bias) {
+                            best_d = dq;
+                            best_bias = bias;
+                            c = q;
+                        }
+                    }
+                }
                 let cid = pts.len();
                 pts.push(c);
                 tris.push([t[0], m01, cid]);
