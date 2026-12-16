@@ -571,6 +571,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
         for tri in mesh.triangulate_face(fi) {
             let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
+            cur.faces[nf].crease_encode = f.crease_encode;
             cur.faces[nf].tags = f.tags.clone();
         }
     }
@@ -624,6 +625,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
             let push_tri = |dst: &mut PolyMesh, tri: [usize; 3]| {
                 let nf = dst.add_face(SmallVec::from_slice(&tri), op_id, None);
                 dst.faces[nf].mat_id = f.mat_id;
+                dst.faces[nf].crease_encode = f.crease_encode;
                 dst.faces[nf].tags = f.tags.clone();
             };
             match split_cnt {

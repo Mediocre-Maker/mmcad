@@ -54,13 +54,16 @@ impl Framebuffer {
         self.rgb[idx + 2] = b;
     }
 
-    fn raster_tri(
+    #[allow(clippy::too_many_arguments)]
+    fn raster_tri_shaded(
         &mut self,
         p0: [f32; 3],
         p1: [f32; 3],
         p2: [f32; 3],
-        color: [u8; 3],
-        vp: (i32, i32, i32, i32), // (x0, y0, x1, y1)
+        tri: &TriRenderData<'_>,
+        diff: [f32; 3],
+        spec: [f32; 3],
+        vp: (i32, i32, i32, i32),
     ) {
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         if area.abs() < 1e-4 {
@@ -84,9 +87,6 @@ impl Framebuffer {
         let sign = if area > 0.0 { 1.0 } else { -1.0 };
         let inv_area_s = inv_area * sign;
 
-        // Precompute exact partial derivatives of w0, w1, w2 wrt px and py (Pineda half-space rasterizer)
-        // w0(px,py) = ((p1.x - px)*(p2.y - py) - (p2.x - px)*(p1.y - py)) * sign
-        //   dw0/dpx = (p1.y - p2.y) * sign,  dw0/dpy = (p2.x - p1.x) * sign
         let e0_dx = (p1[1] - p2[1]) * sign;
         let e0_dy = (p2[0] - p1[0]) * sign;
         let e1_dx = (p2[1] - p0[1]) * sign;
@@ -111,16 +111,44 @@ impl Framebuffer {
             let mut w2 = w2_row;
             for x in x0..=x1 {
                 if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    let b = w1 * inv_area_s;
-                    let c = w2 * inv_area_s;
+                    let b = (w1 * inv_area_s).clamp(0.0, 1.0);
+                    let c = (w2 * inv_area_s).clamp(0.0, 1.0);
+                    let a = (1.0 - b - c).clamp(0.0, 1.0);
                     let z = z0_s + b * dz_da + c * dz_db;
                     let pi = row + x as usize;
                     if z < self.zbuf[pi] {
                         self.zbuf[pi] = z;
+                        let df = a * diff[0] + b * diff[1] + c * diff[2];
+                        let sp = a * spec[0] + b * spec[1] + c * spec[2];
+                        let ridge = a as f64 * tri.c_ridge[0]
+                            + b as f64 * tri.c_ridge[1]
+                            + c as f64 * tri.c_ridge[2];
+                        let albedo = if let Some(sh) = tri.shader {
+                            let pw = tri.verts[0] * (a as f64)
+                                + tri.verts[1] * (b as f64)
+                                + tri.verts[2] * (c as f64);
+                            let nw = (tri.c_normals[0] * (a as f64)
+                                + tri.c_normals[1] * (b as f64)
+                                + tri.c_normals[2] * (c as f64))
+                                .normalized();
+                            crate::bake::eval_spatial_shader_with_ridge(sh, pw, nw, ridge)
+                        } else if tri.metallic > 0.4 {
+                            let rf = (1.0 + 0.12 * ridge) as f32;
+                            [
+                                (tri.base_rgb[0] * rf).clamp(0.0, 1.0),
+                                (tri.base_rgb[1] * rf).clamp(0.0, 1.0),
+                                (tri.base_rgb[2] * rf).clamp(0.0, 1.0),
+                            ]
+                        } else {
+                            tri.base_rgb
+                        };
+                        let m = tri.metallic.clamp(0.0, 1.0);
                         let ci = pi * 3;
-                        self.rgb[ci] = color[0];
-                        self.rgb[ci + 1] = color[1];
-                        self.rgb[ci + 2] = color[2];
+                        for ch in 0..3 {
+                            let st = 1.0 - m + m * albedo[ch];
+                            let v = (albedo[ch] * df + sp * st) * 255.0;
+                            self.rgb[ci + ch] = v.clamp(0.0, 255.0) as u8;
+                        }
                     }
                 }
                 w0 += e0_dx;
@@ -154,9 +182,9 @@ impl Framebuffer {
             if x < vp.0 || x >= vp.2 || y < vp.1 || y >= vp.3 {
                 continue;
             }
-            let z = p0[2] + (p1[2] - p0[2]) * t - 0.008;
+            let z = p0[2] + (p1[2] - p0[2]) * t - 0.0006;
             let pi = y as usize * self.w + x as usize;
-            if z <= self.zbuf[pi] + 0.002 {
+            if z <= self.zbuf[pi] + 0.0002 {
                 let ci = pi * 3;
                 // Crisp dark blend
                 self.rgb[ci] = ((self.rgb[ci] as u16 * 3 + color[0] as u16 * 5) / 8) as u8;
@@ -256,6 +284,35 @@ impl RenderView {
     }
 }
 
+/// Camera & framing options for studio PNG rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderOpts {
+    pub view: RenderView,
+    pub zoom: f64,
+    pub focus: Option<Vec3>,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self {
+            view: RenderView::Quad,
+            zoom: 1.0,
+            focus: None,
+        }
+    }
+}
+
+struct TriRenderData<'a> {
+    verts: [Vec3; 3],
+    c_normals: [Vec3; 3],
+    c_ridge: [f64; 3],
+    face_n: Vec3,
+    base_rgb: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    shader: Option<&'a crate::bake::SpatialShader>,
+}
+
 /// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
 /// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
 pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
@@ -264,7 +321,25 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
 
 /// Render a studio preview of `mesh` for a specific `RenderView` into a PNG file.
 pub fn render_view_png(mesh: &PolyMesh, path: &Path, size: usize, view: RenderView) -> Result<(), String> {
-    let bytes = render_view_png_bytes(mesh, size, view)?;
+    render_view_png_with_opts(
+        mesh,
+        path,
+        size,
+        RenderOpts {
+            view,
+            ..Default::default()
+        },
+    )
+}
+
+/// Render a studio preview of `mesh` with explicit camera `RenderOpts` into a PNG file.
+pub fn render_view_png_with_opts(
+    mesh: &PolyMesh,
+    path: &Path,
+    size: usize,
+    opts: RenderOpts,
+) -> Result<(), String> {
+    let bytes = render_view_png_bytes_with_opts(mesh, size, opts)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = BufWriter::new(f);
     w.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -278,51 +353,88 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
 
 /// Render a single or 2x2 studio preview of `mesh` directly to PNG bytes in memory.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> Result<Vec<u8>, String> {
+    render_view_png_bytes_with_opts(
+        mesh,
+        size,
+        RenderOpts {
+            view,
+            ..Default::default()
+        },
+    )
+}
+
+/// Render a single or 2x2 studio preview of `mesh` with camera `RenderOpts` directly to PNG bytes.
+pub fn render_view_png_bytes_with_opts(
+    mesh: &PolyMesh,
+    size: usize,
+    opts: RenderOpts,
+) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot render empty mesh".into());
     }
+    let view = opts.view;
     let size = size.clamp(128, 2048);
     let half = size / 2;
     let mut fb = Framebuffer::new(size, size);
 
     let bb = mesh.aabb();
-    let center = bb.center();
+    let focus = opts.focus.unwrap_or_else(|| bb.center());
     let radius = (bb.size().len() * 0.5).max(1e-4);
+    let zoom = if opts.zoom.is_finite() {
+        opts.zoom.clamp(0.1, 64.0)
+    } else {
+        1.0
+    };
 
-    // Pre-extract triangles with normals & base colors
-    let mut tris: Vec<([Vec3; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
+    let corner_normals = mesh.compute_corner_normals();
+    let vert_ridge = crate::bake::compute_vertex_ridge_cavity(mesh);
+    let (weld_pts, weld_map) = mesh.welded_position_map(1e-9);
+
+    // Pre-extract triangles with per-corner split normals, ridge weights & PBR material metadata
+    let mut tris: Vec<TriRenderData<'_>> = Vec::with_capacity(mesh.faces.len() * 2);
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = mesh.face_normal(fi);
-        face_normals.push(n);
+        let fn_raw = mesh.face_normal(fi);
+        face_normals.push(fn_raw);
         let mat_opt = mesh.materials.get(f.mat_id as usize);
-        let base_rgb = if let Some(mat) = mat_opt {
-            [mat.color[0], mat.color[1], mat.color[2]]
+        let (base_rgb, metallic, roughness, shader) = if let Some(mat) = mat_opt {
+            (
+                [mat.color[0], mat.color[1], mat.color[2]],
+                mat.metallic,
+                mat.roughness,
+                mat.shader.as_ref(),
+            )
         } else {
-            [0.66, 0.75, 0.86]
+            ([0.66, 0.75, 0.86], 0.0, 0.55, None)
         };
-        let shader_opt = mat_opt.and_then(|m| m.shader.as_ref());
-        for [a, b, c] in mesh.triangulate_face(fi) {
-            let va = mesh.verts[a];
-            let vb = mesh.verts[b];
-            let vc = mesh.verts[c];
-            let tri_rgb = if let Some(sh) = shader_opt {
-                let tri_c = (va + vb + vc) * (1.0 / 3.0);
-                crate::bake::eval_spatial_shader(sh, tri_c, n)
-            } else {
-                base_rgb
-            };
-            tris.push(([va, vb, vc], n, tri_rgb));
+        let cn = &corner_normals[fi];
+        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+            let va = mesh.verts[f.verts[ca]];
+            let vb = mesh.verts[f.verts[cb]];
+            let vc = mesh.verts[f.verts[cc]];
+            let ra = vert_ridge.get(f.verts[ca]).copied().unwrap_or(0.0);
+            let rb = vert_ridge.get(f.verts[cb]).copied().unwrap_or(0.0);
+            let rc = vert_ridge.get(f.verts[cc]).copied().unwrap_or(0.0);
+            tris.push(TriRenderData {
+                verts: [va, vb, vc],
+                c_normals: [cn[ca], cn[cb], cn[cc]],
+                c_ridge: [ra, rb, rc],
+                face_n: fn_raw,
+                base_rgb,
+                metallic,
+                roughness,
+                shader,
+            });
         }
     }
 
-    // Collect crisp feature edges (dihedral > 22 deg or boundary)
+    // Collect crisp feature edges using position-welded endpoints (dihedral > 22 deg or boundary)
     let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let n = f.verts.len();
         for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
+            let u = weld_map[f.verts[i]];
+            let v = weld_map[f.verts[(i + 1) % n]];
             if u != v {
                 edge_map.entry(edge_key(u, v)).or_default().push(fi);
             }
@@ -330,14 +442,14 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> 
     }
     let cos_thresh = crate::det_math::cos(22.0f64.to_radians());
     let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
-    for ((u, v), inc) in edge_map {
+    for ((wu, wv), inc) in edge_map {
         let is_sharp = if inc.len() != 2 {
             true
         } else {
             face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh
         };
         if is_sharp {
-            feature_edges.push((mesh.verts[u], mesh.verts[v]));
+            feature_edges.push((weld_pts[wu], weld_pts[wv]));
         }
     }
 
@@ -362,45 +474,72 @@ pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: RenderView) -> 
     for (label, cam, vp) in &views {
         let vpw = (vp.2 - vp.0) as f64;
         let vph = (vp.3 - vp.1) as f64;
-        let scale = 0.42 * vpw.min(vph) / radius;
+        let scale = 0.42 * vpw.min(vph) * zoom / radius;
         let cx = vp.0 as f64 + 0.5 * vpw;
         let cy = vp.1 as f64 + 0.5 * vph;
 
         let project = |p: Vec3| -> [f32; 3] {
-            let d = p - center;
+            let d = p - focus;
             let sx = cx + d.dot(cam.right) * scale;
             let sy = cy - d.dot(cam.up) * scale;
-            let sz = (d.dot(cam.fwd) / (radius * 2.0)) + 0.5;
+            let sz = (d.dot(cam.fwd) / (radius * 2.5)) + 0.5;
             [sx as f32, sy as f32, sz as f32]
         };
 
-        // Light attached gently to camera (studio key + hemisphere fill + rim)
-        let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-        let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+        // Light attached gently to camera (studio key + hemisphere + fill + rim)
+        let key_dir = (cam.right * 0.52 + cam.up * 0.62 - cam.fwd * 0.58).normalized();
+        let fill_dir = (-cam.right * 0.60 + cam.up * 0.28 - cam.fwd * 0.50).normalized();
+        let half_vec = (key_dir - cam.fwd).normalized();
 
-        for (tv, n, base) in &tris {
-            // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-            if n.dot(cam.fwd) > 0.05 {
+        for tri in &tris {
+            // Backface cull on outward-wound solids (cam.fwd points into scene)
+            if tri.face_n.dot(cam.fwd) > 0.08 {
                 continue;
             }
-            let ndotk = n.dot(key_dir).abs();
-            let ndotf = n.dot(fill_dir).max(0.0);
-            let hemi = 0.5 + 0.5 * n.z;
-            let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-            let col = [
-                (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
-            ];
-            let p0 = project(tv[0]);
-            let p1 = project(tv[1]);
-            let p2 = project(tv[2]);
-            fb.raster_tri(p0, p1, p2, col, *vp);
+            let shininess = (1.0 - tri.roughness).clamp(0.05, 0.95) as f64;
+            let spec_exp = 8.0 + 120.0 * shininess * shininess;
+            let spec_str = if tri.metallic > 0.1 {
+                0.50 * tri.metallic + 0.06
+            } else {
+                0.08 * (1.0 - tri.roughness)
+            };
+            let mut diff = [0.0f32; 3];
+            let mut spec = [0.0f32; 3];
+            for k in 0..3 {
+                let nc = tri.c_normals[k];
+                let ndotk = nc.dot(key_dir).max(0.0);
+                let ndotf = nc.dot(fill_dir).max(0.0);
+                let hemi = 0.5 + 0.5 * nc.z;
+                let rim = (1.0 - (-nc.dot(cam.fwd)).max(0.0)).powi(2) * 0.12;
+                diff[k] = (0.20 + 0.16 * hemi + 0.62 * ndotk + 0.18 * ndotf + rim) as f32;
+                let ndoth = nc.dot(half_vec).max(0.0);
+                spec[k] = if ndotk > 0.0 && ndoth > 0.0 {
+                    crate::det_math::powf(ndoth, spec_exp) as f32 * spec_str
+                } else {
+                    0.0
+                };
+            }
+            let p0 = project(tri.verts[0]);
+            let p1 = project(tri.verts[1]);
+            let p2 = project(tri.verts[2]);
+            fb.raster_tri_shaded(p0, p1, p2, tri, diff, spec, *vp);
         }
 
-        // Crisp dark feature edges
+        // Crisp dark feature edges (only draw segments touching or near the viewport)
         for &(a, b) in &feature_edges {
-            fb.draw_line_z(project(a), project(b), [32, 42, 58], *vp);
+            let pa = project(a);
+            let pb = project(b);
+            let min_x = pa[0].min(pb[0]);
+            let max_x = pa[0].max(pb[0]);
+            let min_y = pa[1].min(pb[1]);
+            let max_y = pa[1].max(pb[1]);
+            if max_x >= vp.0 as f32
+                && min_x <= vp.2 as f32
+                && max_y >= vp.1 as f32
+                && min_y <= vp.3 as f32
+            {
+                fb.draw_line_z(pa, pb, [28, 36, 48], *vp);
+            }
         }
 
         // Fast 3x3 depth-discontinuity silhouette & screen-space cavity AO pass

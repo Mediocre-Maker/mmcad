@@ -36,7 +36,7 @@ pub use export::LengthUnit;
 pub use invariants::MeshInvariants;
 pub use mesh::{Face, LineageId, Material, PolyMesh};
 pub use nature::{Frame, NoiseField, NoiseKind};
-pub use render::RenderView;
+pub use render::{RenderOpts, RenderView};
 pub use scene::{Observation, Scene, SceneError};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, SectionReport};

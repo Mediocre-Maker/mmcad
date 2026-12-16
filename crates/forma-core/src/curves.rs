@@ -4,8 +4,9 @@
 //! - Variable-scale & twist 3D rail sweep (`make_sweep_advanced`)
 
 use crate::math::Vec3;
-use crate::mesh::PolyMesh;
+use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
+use std::collections::BTreeMap;
 
 /// Evaluate a Bezier curve (De Casteljau) across `segs` segments.
 pub fn eval_bezier_3d(ctrl: &[Vec3], segs: usize) -> Result<Vec<Vec3>, String> {
@@ -767,6 +768,871 @@ pub fn make_sweep_advanced(
         let end_cap: SmallVec<[usize; 4]> = rings[n - 1].iter().rev().copied().collect();
         m.add_face(end_cap, op_id, Some("cap_end"));
     }
+    m.ensure_outward_winding();
+    Ok(m)
+}
+
+// ---------------------------------------------------------------------------
+// Hard-Surface 3D Bevel / Ridge Extrusion (`Diamond`, `Hex`, `Wedge`, `Chisel`)
+// ---------------------------------------------------------------------------
+
+/// Cross-sectional bevel profile mode for 3D profile extrusion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BevelExtrudeMode {
+    /// Double-sided symmetric converging ridge (spearheads, daggers, diamond blades).
+    Diamond,
+    /// Double-sided symmetric sloped bevels with flat central plateau (plates, shields, hexagonal blades).
+    Hex,
+    /// Double-sided V-grind cutting bevel tapering from full-thickness spine to sharp edge along `dir`.
+    Wedge,
+    /// Single-sided flat-bottom (`z0`) bevel tapering from spine (`z1`) to sharp edge along `dir`.
+    Chisel,
+}
+
+impl BevelExtrudeMode {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "diamond" | "ridge" | "double_ridge" => Ok(Self::Diamond),
+            "hex" | "hexagonal" | "chamfer" | "plateau" => Ok(Self::Hex),
+            "wedge" | "axe" | "crescent" | "blade" => Ok(Self::Wedge),
+            "chisel" | "single" | "eave" => Ok(Self::Chisel),
+            other => Err(format!(
+                "unknown bevel extrude mode '{other}' (supported: diamond, hex, wedge, chisel)"
+            )),
+        }
+    }
+}
+
+/// Configuration parameters for `make_bevel_extrude_2d`.
+#[derive(Debug, Clone, Copy)]
+pub struct BevelExtrudeParams {
+    pub z0: f64,
+    pub z1: f64,
+    pub mode: BevelExtrudeMode,
+    /// Bevel slope angle in degrees relative to the XY plane (in `5.0..=80.0`).
+    /// For `Hex`/`Wedge`/`Chisel`, defaults to `36.0` when `None`; for `Diamond`, `None`
+    /// scales ridge height cleanly to exact `z0..z1`.
+    pub angle_deg: Option<f64>,
+    /// Outward 2D cutting-edge direction for `Wedge`/`Chisel` mode.
+    pub dir: (f64, f64),
+    /// Angular half-spread in degrees around `dir` selecting sharp cutting-edge segments (`5.0..=175.0`).
+    pub spread_deg: f64,
+    /// Optional blunt thickness along sharp edges (`>= 0.0`, default `0.0`).
+    pub edge_thickness: f64,
+}
+
+impl Default for BevelExtrudeParams {
+    fn default() -> Self {
+        Self {
+            z0: -0.05,
+            z1: 0.05,
+            mode: BevelExtrudeMode::Diamond,
+            angle_deg: Some(36.0),
+            dir: (1.0, 0.0),
+            spread_deg: 75.0,
+            edge_thickness: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn canon_v3(v: Vec3) -> Vec3 {
+    Vec3::new(
+        crate::det_math::canon_f64(v.x),
+        crate::det_math::canon_f64(v.y),
+        crate::det_math::canon_f64(v.z),
+    )
+}
+
+#[inline]
+fn min_dist_to_segs_2d(q: (f64, f64), segs: &[((f64, f64), (f64, f64))]) -> f64 {
+    let mut best_sq = f64::INFINITY;
+    for &(a, b) in segs {
+        best_sq = best_sq.min(point_seg_dist_sq_2d(q, a, b));
+    }
+    best_sq.sqrt()
+}
+
+#[inline]
+fn in_circle_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> f64 {
+    let ax = a.0 - d.0;
+    let ay = a.1 - d.1;
+    let bx = b.0 - d.0;
+    let by = b.1 - d.1;
+    let cx = c.0 - d.0;
+    let cy = c.1 - d.1;
+    (ax * ax + ay * ay) * (bx * cy - cx * by)
+        - (bx * bx + by * by) * (ax * cy - cx * ay)
+        + (cx * cx + cy * cy) * (ax * by - bx * ay)
+}
+
+/// Fast exact planar-quad builder for `BevelExtrudeMode::Hex` when a uniform inward miter
+/// offset by `w_bev` fits cleanly inside `poly` without crossing or collapsing edges.
+fn try_hex_miter_bevel_extrude(
+    poly: &[(f64, f64)],
+    w_bev: f64,
+    z_mid: f64,
+    z_lo: f64,
+    z_hi: f64,
+    h_edge: f64,
+    scale: f64,
+    op_id: u32,
+) -> Option<PolyMesh> {
+    if w_bev <= 1e-7 * scale {
+        return None;
+    }
+    let n = poly.len();
+    let orig_area = poly_area_2d(poly);
+    let mut e_dirs = Vec::with_capacity(n);
+    let mut e_norms = Vec::with_capacity(n);
+    let mut e_lens = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let dx = poly[j].0 - poly[i].0;
+        let dy = poly[j].1 - poly[i].1;
+        let len = crate::det_math::hypot(dx, dy);
+        if len <= 1e-9 * scale {
+            return None;
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        e_dirs.push((tx, ty));
+        e_norms.push((-ty, tx));
+        e_lens.push(len);
+    }
+
+    let mut inner = Vec::with_capacity(n);
+    for i in 0..n {
+        let n1 = e_norms[(i + n - 1) % n];
+        let n2 = e_norms[i];
+        let denom = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+        if denom <= 1e-3 {
+            return None;
+        }
+        let mx = (n1.0 + n2.0) / denom;
+        let my = (n1.1 + n2.1) / denom;
+        inner.push((poly[i].0 + mx * w_bev, poly[i].1 + my * w_bev));
+    }
+
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let proj = (inner[j].0 - inner[i].0) * e_dirs[i].0
+            + (inner[j].1 - inner[i].1) * e_dirs[i].1;
+        if proj <= 1e-6 * e_lens[i].max(w_bev) {
+            return None;
+        }
+    }
+    let inner_area = poly_area_2d(&inner);
+    if !inner_area.is_finite() || inner_area <= 1e-7 * orig_area {
+        return None;
+    }
+    let eps = (1e-8 * scale).max(1e-12);
+    if poly_has_self_intersection_2d(&inner, eps) {
+        return None;
+    }
+    for i in 0..n {
+        if !point_in_poly_2d(inner[i], poly) {
+            return None;
+        }
+        let a0 = inner[i];
+        let a1 = inner[(i + 1) % n];
+        for j in 0..n {
+            if segs_intersect_2d(a0, a1, poly[j], poly[(j + 1) % n], eps) {
+                return None;
+            }
+        }
+    }
+    let min_tri2 = 1e-9 * scale * scale;
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if cross2d(poly[i], poly[j], inner[j]) <= min_tri2
+            || cross2d(poly[i], inner[j], inner[i]) <= min_tri2
+        {
+            return None;
+        }
+    }
+
+    let mut m = PolyMesh::new();
+    let mut outer_bot = Vec::with_capacity(n);
+    let mut outer_top = Vec::with_capacity(n);
+    let mut inner_bot = Vec::with_capacity(n);
+    let mut inner_top = Vec::with_capacity(n);
+
+    let has_rim = h_edge > 1e-9 * scale;
+    for (&(ox, oy), &(ix, iy)) in poly.iter().zip(inner.iter()) {
+        if has_rim {
+            outer_bot.push(m.add_vert(canon_v3(Vec3::new(ox, oy, z_mid - h_edge))));
+            outer_top.push(m.add_vert(canon_v3(Vec3::new(ox, oy, z_mid + h_edge))));
+        } else {
+            let v = m.add_vert(canon_v3(Vec3::new(ox, oy, z_mid)));
+            outer_bot.push(v);
+            outer_top.push(v);
+        }
+        inner_bot.push(m.add_vert(canon_v3(Vec3::new(ix, iy, z_lo))));
+        inner_top.push(m.add_vert(canon_v3(Vec3::new(ix, iy, z_hi))));
+    }
+
+    for i in 0..n {
+        let j = (i + 1) % n;
+        if has_rim {
+            m.add_face(
+                smallvec![outer_bot[i], outer_bot[j], outer_top[j], outer_top[i]],
+                op_id,
+                Some("side"),
+            );
+        }
+        m.add_face(
+            smallvec![outer_top[i], outer_top[j], inner_top[j], inner_top[i]],
+            op_id,
+            Some("bevel"),
+        );
+        m.add_face(
+            smallvec![outer_bot[j], outer_bot[i], inner_bot[i], inner_bot[j]],
+            op_id,
+            Some("bevel"),
+        );
+    }
+
+    let top_f: SmallVec<[usize; 4]> = inner_top.iter().copied().collect();
+    m.add_face(top_f, op_id, Some("top"));
+    let bot_f: SmallVec<[usize; 4]> = inner_bot.iter().rev().copied().collect();
+    m.add_face(bot_f, op_id, Some("bottom"));
+    m.ensure_outward_winding();
+    Some(m)
+}
+
+/// Subdivide long polygon boundary edges uniformly while preserving exact corner vertices and symmetry.
+fn subdivide_boundary_2d(poly: &[(f64, f64)], step: f64) -> Vec<(f64, f64)> {
+    let n = poly.len();
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        let len = crate::det_math::hypot(b.0 - a.0, b.1 - a.1);
+        let k = ((len / step).ceil() as usize).clamp(1, 24);
+        out.push(a);
+        for s in 1..k {
+            let t = (s as f64) / (k as f64);
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    out
+}
+
+/// Apply Lawson interior-diagonal edge flipping to `tris` over 2D vertices `pts`
+/// so triangles approach constrained Delaunay quality without crossing boundary edges.
+fn lawson_flip_2d(pts: &[(f64, f64)], tris: &mut Vec<[usize; 3]>, scale: f64) {
+    let nt = tris.len();
+    if nt < 2 {
+        return;
+    }
+    let min_cross = 1e-11 * scale * scale;
+    let min_circle = 1e-10 * scale * scale * scale * scale;
+    let max_iters = (nt * nt).min(4096);
+
+    for _iter in 0..max_iters {
+        let mut half_edges: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+        for (ti, t) in tris.iter().enumerate() {
+            half_edges.insert((t[0], t[1]), (ti, t[2]));
+            half_edges.insert((t[1], t[2]), (ti, t[0]));
+            half_edges.insert((t[2], t[0]), (ti, t[1]));
+        }
+
+        let mut flipped = false;
+        let keys: Vec<(usize, usize)> = half_edges.keys().copied().filter(|&(u, v)| u < v).collect();
+        for (u, v) in keys {
+            let Some(&(t0, opp0)) = half_edges.get(&(u, v)) else { continue };
+            let Some(&(t1, opp1)) = half_edges.get(&(v, u)) else { continue };
+            // t0 has CCW (u, v, opp0), t1 has CCW (v, u, opp1) => quad (u, opp1, v, opp0)
+            if cross2d(pts[u], pts[opp1], pts[opp0]) <= min_cross
+                || cross2d(pts[v], pts[opp0], pts[opp1]) <= min_cross
+            {
+                continue;
+            }
+            if in_circle_2d(pts[u], pts[v], pts[opp0], pts[opp1]) > min_circle {
+                tris[t0] = [u, opp1, opp0];
+                tris[t1] = [v, opp0, opp1];
+                flipped = true;
+                break;
+            }
+        }
+        if !flipped {
+            break;
+        }
+    }
+}
+
+/// Locate the optimal interior point along chord `(a, b)` maximizing distance to boundary `all_segs`
+/// using symmetric grid sampling + 28-step golden-section refinement.
+fn best_diagonal_ridge_point(
+    a: (f64, f64),
+    b: (f64, f64),
+    all_segs: &[((f64, f64), (f64, f64))],
+    scale: f64,
+) -> (f64, f64) {
+    let eval_t = |t: f64| -> f64 {
+        let q = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        min_dist_to_segs_2d(q, all_segs)
+    };
+    let n_grid = 16usize;
+    let mut best_k = 8usize;
+    let mut best_d = -1.0f64;
+    let eps_tie = 1e-11 * scale;
+    for k in 0..=n_grid {
+        let t = 0.16 + 0.68 * (k as f64) / (n_grid as f64);
+        let d = eval_t(t);
+        if d > best_d + eps_tie
+            || ((d - best_d).abs() <= eps_tie && k.abs_diff(8) < best_k.abs_diff(8))
+        {
+            best_d = d;
+            best_k = k;
+        }
+    }
+    let lo_k = best_k.saturating_sub(1);
+    let hi_k = (best_k + 1).min(n_grid);
+    let mut lo = 0.16 + 0.68 * (lo_k as f64) / (n_grid as f64);
+    let mut hi = 0.16 + 0.68 * (hi_k as f64) / (n_grid as f64);
+    let phi = 0.618_033_988_749_894_9_f64;
+    let mut x1 = hi - phi * (hi - lo);
+    let mut x2 = lo + phi * (hi - lo);
+    let mut f1 = eval_t(x1);
+    let mut f2 = eval_t(x2);
+    for _ in 0..28 {
+        if f1 < f2 - eps_tie {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + phi * (hi - lo);
+            f2 = eval_t(x2);
+        } else if f2 < f1 - eps_tie {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - phi * (hi - lo);
+            f1 = eval_t(x1);
+        } else {
+            break;
+        }
+    }
+    let t_star = 0.5 * (lo + hi);
+    (a.0 + (b.0 - a.0) * t_star, a.1 + (b.1 - a.1) * t_star)
+}
+
+/// Conforming chordal-axis subdivision ensuring EVERY triangle has at least one vertex strictly
+/// inside the polygon (`d_all > 0`), eliminating boundary ear flaps and tracing smooth central ridges.
+fn subdivide_chordal_axis(
+    pts: &mut Vec<(f64, f64)>,
+    tris: &mut Vec<[usize; 3]>,
+    all_segs: &[((f64, f64), (f64, f64))],
+    scale: f64,
+) {
+    let mut edge_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for t in tris.iter() {
+        for &(u, v) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *edge_counts.entry(edge_key(u, v)).or_insert(0) += 1;
+        }
+    }
+    let mut diag_mid: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let diag_keys: Vec<(usize, usize)> = edge_counts
+        .into_iter()
+        .filter_map(|(k, cnt)| (cnt == 2).then_some(k))
+        .collect();
+    for ek in diag_keys {
+        let q = best_diagonal_ridge_point(pts[ek.0], pts[ek.1], all_segs, scale);
+        let id = pts.len();
+        pts.push(q);
+        diag_mid.insert(ek, id);
+    }
+
+    let old_tris = std::mem::take(tris);
+    tris.reserve(old_tris.len() * 3);
+    for t in old_tris {
+        let m = [
+            diag_mid.get(&edge_key(t[0], t[1])).copied(),
+            diag_mid.get(&edge_key(t[1], t[2])).copied(),
+            diag_mid.get(&edge_key(t[2], t[0])).copied(),
+        ];
+        let cnt = m.iter().filter(|x| x.is_some()).count();
+        match cnt {
+            0 => {
+                // Single-triangle polygon: insert 2D incenter strictly inside
+                let (p0, p1, p2) = (pts[t[0]], pts[t[1]], pts[t[2]]);
+                let l0 = crate::det_math::hypot(p2.0 - p1.0, p2.1 - p1.1);
+                let l1 = crate::det_math::hypot(p0.0 - p2.0, p0.1 - p2.1);
+                let l2 = crate::det_math::hypot(p1.0 - p0.0, p1.1 - p0.1);
+                let perim = (l0 + l1 + l2).max(1e-12);
+                let c = (
+                    (p0.0 * l0 + p1.0 * l1 + p2.0 * l2) / perim,
+                    (p0.1 * l0 + p1.1 * l1 + p2.1 * l2) / perim,
+                );
+                let cid = pts.len();
+                pts.push(c);
+                tris.push([t[0], t[1], cid]);
+                tris.push([t[1], t[2], cid]);
+                tris.push([t[2], t[0], cid]);
+            }
+            1 => {
+                let rot = m.iter().position(|x| x.is_some()).unwrap();
+                let a = t[rot];
+                let b = t[(rot + 1) % 3];
+                let c = t[(rot + 2) % 3];
+                let mab = m[rot].unwrap();
+                tris.push([a, mab, c]);
+                tris.push([mab, b, c]);
+            }
+            2 => {
+                let bnd_e = m.iter().position(|x| x.is_none()).unwrap();
+                let a = t[bnd_e];
+                let b = t[(bnd_e + 1) % 3];
+                let c = t[(bnd_e + 2) % 3];
+                let mbc = m[(bnd_e + 1) % 3].unwrap();
+                let mca = m[(bnd_e + 2) % 3].unwrap();
+                tris.push([mca, mbc, c]);
+                let d_a_mbc = crate::det_math::hypot(pts[a].0 - pts[mbc].0, pts[a].1 - pts[mbc].1);
+                let d_b_mca = crate::det_math::hypot(pts[b].0 - pts[mca].0, pts[b].1 - pts[mca].1);
+                if d_a_mbc <= d_b_mca {
+                    tris.push([a, b, mbc]);
+                    tris.push([a, mbc, mca]);
+                } else {
+                    tris.push([a, b, mca]);
+                    tris.push([b, mbc, mca]);
+                }
+            }
+            _ => {
+                let m01 = m[0].unwrap();
+                let m12 = m[1].unwrap();
+                let m20 = m[2].unwrap();
+                let c = (
+                    (pts[t[0]].0 + pts[t[1]].0 + pts[t[2]].0) / 3.0,
+                    (pts[t[0]].1 + pts[t[1]].1 + pts[t[2]].1) / 3.0,
+                );
+                let cid = pts.len();
+                pts.push(c);
+                tris.push([t[0], m01, cid]);
+                tris.push([m01, t[1], cid]);
+                tris.push([t[1], m12, cid]);
+                tris.push([m12, t[2], cid]);
+                tris.push([t[2], m20, cid]);
+                tris.push([m20, t[0], cid]);
+            }
+        }
+    }
+}
+
+/// Split 2D triangles cleanly along the exact isoline `d_sharp(q) == w_bev` so bevel shoulders
+/// transition crisply onto flat central plateaus or spines without slivery self-intersections.
+fn split_triangles_at_bevel_isoline(
+    pts: &mut Vec<(f64, f64)>,
+    dists: &mut Vec<f64>,
+    tris: &mut Vec<[usize; 3]>,
+    boundary: &mut Vec<usize>,
+    sharp_segs: &[((f64, f64), (f64, f64))],
+    w_bev: f64,
+    eps_w: f64,
+) {
+    let side_of = |d: f64| -> i8 {
+        if d < w_bev - eps_w {
+            -1
+        } else if d > w_bev + eps_w {
+            1
+        } else {
+            0
+        }
+    };
+    let mut sides: Vec<i8> = dists.iter().map(|&d| side_of(d)).collect();
+    let mut split_edge: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+
+    let mut get_split = |u: usize,
+                         v: usize,
+                         pts: &mut Vec<(f64, f64)>,
+                         dists: &mut Vec<f64>,
+                         sides: &mut Vec<i8>|
+     -> usize {
+        let ek = edge_key(u, v);
+        if let Some(&id) = split_edge.get(&ek) {
+            return id;
+        }
+        let pa = pts[ek.0];
+        let pb = pts[ek.1];
+        let da = dists[ek.0];
+        let db = dists[ek.1];
+        let mut lo = 0.0f64;
+        let mut hi = 1.0f64;
+        let asc = db >= da;
+        for _ in 0..14 {
+            let mid = 0.5 * (lo + hi);
+            let q = (pa.0 + (pb.0 - pa.0) * mid, pa.1 + (pb.1 - pa.1) * mid);
+            let dm = min_dist_to_segs_2d(q, sharp_segs);
+            if (dm < w_bev) == asc {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let t = (0.5 * (lo + hi)).clamp(0.01, 0.99);
+        let q = (pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t);
+        let id = pts.len();
+        pts.push(q);
+        dists.push(w_bev);
+        sides.push(0);
+        split_edge.insert(ek, id);
+        id
+    };
+
+    let old_tris = std::mem::take(tris);
+    tris.reserve(old_tris.len() + 32);
+    for t in old_tris {
+        let sa = sides[t[0]];
+        let sb = sides[t[1]];
+        let sc = sides[t[2]];
+        let cross_ab = sa * sb < 0;
+        let cross_bc = sb * sc < 0;
+        let cross_ca = sc * sa < 0;
+        let n_cross = usize::from(cross_ab) + usize::from(cross_bc) + usize::from(cross_ca);
+        match n_cross {
+            0 => tris.push(t),
+            1 => {
+                let rot = if cross_ab { 0 } else if cross_bc { 1 } else { 2 };
+                let a = t[rot];
+                let b = t[(rot + 1) % 3];
+                let c = t[(rot + 2) % 3];
+                let mab = get_split(a, b, pts, dists, &mut sides);
+                tris.push([a, mab, c]);
+                tris.push([mab, b, c]);
+            }
+            _ => {
+                // Two edges cross: rotate so vertex `a` is the lone vertex on its side
+                let rot = if !cross_bc {
+                    0
+                } else if !cross_ca {
+                    1
+                } else {
+                    2
+                };
+                let a = t[rot];
+                let b = t[(rot + 1) % 3];
+                let c = t[(rot + 2) % 3];
+                let mab = get_split(a, b, pts, dists, &mut sides);
+                let mac = get_split(a, c, pts, dists, &mut sides);
+                tris.push([a, mab, mac]);
+                let d_b_mac = crate::det_math::hypot(pts[b].0 - pts[mac].0, pts[b].1 - pts[mac].1);
+                let d_c_mab = crate::det_math::hypot(pts[c].0 - pts[mab].0, pts[c].1 - pts[mab].1);
+                if d_b_mac <= d_c_mab {
+                    tris.push([mab, b, mac]);
+                    tris.push([b, c, mac]);
+                } else {
+                    tris.push([mab, b, c]);
+                    tris.push([mab, c, mac]);
+                }
+            }
+        }
+    }
+
+    if !split_edge.is_empty() {
+        let mut new_bnd = Vec::with_capacity(boundary.len() + split_edge.len());
+        let m = boundary.len();
+        for i in 0..m {
+            let u = boundary[i];
+            let v = boundary[(i + 1) % m];
+            new_bnd.push(u);
+            if let Some(&mid_vi) = split_edge.get(&edge_key(u, v)) {
+                new_bnd.push(mid_vi);
+            }
+        }
+        *boundary = new_bnd;
+    }
+}
+
+/// Generate a strictly manifold 3D beveled solid (`Diamond`, `Hex`, `Wedge`, or `Chisel`)
+/// from a simple closed 2D polygon `pts_2d`, with zero self-intersections on curved or concave outlines.
+pub fn make_bevel_extrude_2d(
+    pts_2d: &[(f64, f64)],
+    params: &BevelExtrudeParams,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if pts_2d.len() < 3 {
+        return Err("bevel_extrude requires at least 3 2D points".into());
+    }
+    if pts_2d.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("bevel_extrude polygon contains non-finite coordinates".into());
+    }
+    if !params.z0.is_finite() || !params.z1.is_finite() || (params.z1 - params.z0).abs() <= 1e-9 {
+        return Err(format!(
+            "bevel_extrude requires |z1 - z0| > 0 (got z0={}, z1={})",
+            params.z0, params.z1
+        ));
+    }
+    if let Some(ang) = params.angle_deg {
+        if !ang.is_finite() || !(5.0..=80.0).contains(&ang) {
+            return Err(format!(
+                "bevel_extrude angle must be in 5..=80 degrees (got {ang})"
+            ));
+        }
+    }
+    if !params.spread_deg.is_finite() || !(5.0..=175.0).contains(&params.spread_deg) {
+        return Err(format!(
+            "bevel_extrude spread must be in 5..=175 degrees (got {})",
+            params.spread_deg
+        ));
+    }
+    let (z_lo, z_hi) = if params.z0 <= params.z1 {
+        (params.z0, params.z1)
+    } else {
+        (params.z1, params.z0)
+    };
+    let thickness = z_hi - z_lo;
+    let z_mid = 0.5 * (z_lo + z_hi);
+    let half_t = 0.5 * thickness;
+    if !params.edge_thickness.is_finite()
+        || params.edge_thickness < 0.0
+        || params.edge_thickness >= 0.9 * thickness
+    {
+        return Err(format!(
+            "bevel_extrude edge_thickness must be in [0, 0.9*h) (got {})",
+            params.edge_thickness
+        ));
+    }
+    let h_edge = 0.5 * params.edge_thickness;
+
+    let n_in = pts_2d.len();
+    let mut area2 = 0.0;
+    for i in 0..n_in {
+        let (x0, y0) = pts_2d[i];
+        let (x1, y1) = pts_2d[(i + 1) % n_in];
+        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
+            return Err("bevel_extrude polygon contains duplicate consecutive or closing points".into());
+        }
+        area2 += x0 * y1 - x1 * y0;
+    }
+    if !area2.is_finite() || area2.abs() <= 1e-12 {
+        return Err("bevel_extrude requires a non-degenerate 2D polygon with positive area".into());
+    }
+    let orig_poly: Vec<(f64, f64)> = if area2 < 0.0 {
+        pts_2d.iter().rev().copied().collect()
+    } else {
+        pts_2d.to_vec()
+    };
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in &orig_poly {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let span_x = (max_x - min_x).max(1e-9);
+    let span_y = (max_y - min_y).max(1e-9);
+    let scale = span_x.max(span_y);
+    let eps = (1e-8 * scale).max(1e-12);
+    if poly_has_self_intersection_2d(&orig_poly, eps) {
+        return Err("bevel_extrude polygon is self-intersecting".into());
+    }
+
+    // Fast exact planar-quad path for uniform Hex / chamfered plates
+    if params.mode == BevelExtrudeMode::Hex {
+        let ang = params.angle_deg.unwrap_or(36.0);
+        let tan_a = crate::det_math::tan(crate::det_math::to_radians(ang));
+        let w_bev = (half_t - h_edge) / tan_a.max(1e-9);
+        if let Some(hex_mesh) = try_hex_miter_bevel_extrude(
+            &orig_poly,
+            w_bev,
+            z_mid,
+            z_lo,
+            z_hi,
+            h_edge,
+            scale,
+            op_id,
+        ) {
+            return Ok(hex_mesh);
+        }
+    }
+
+    // Subdivide boundary edges cleanly while preserving original corners & symmetry
+    let mut perim = 0.0f64;
+    for i in 0..orig_poly.len() {
+        let a = orig_poly[i];
+        let b = orig_poly[(i + 1) % orig_poly.len()];
+        perim += crate::det_math::hypot(b.0 - a.0, b.1 - a.1);
+    }
+    let step = (perim / 36.0)
+        .min(span_x.min(span_y) * 0.35)
+        .max(perim / 96.0);
+    let mut pts = subdivide_boundary_2d(&orig_poly, step);
+    let nb = pts.len();
+    let mut boundary: Vec<usize> = (0..nb).collect();
+    let base_ids: Vec<usize> = (0..nb).collect();
+
+    let mut all_segs: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(nb);
+    for i in 0..nb {
+        all_segs.push((pts[i], pts[(i + 1) % nb]));
+    }
+
+    // Classify sharp bevel-origin boundary edges
+    let sharp_segs: Vec<((f64, f64), (f64, f64))> = match params.mode {
+        BevelExtrudeMode::Diamond | BevelExtrudeMode::Hex => all_segs.clone(),
+        BevelExtrudeMode::Wedge | BevelExtrudeMode::Chisel => {
+            let dl = crate::det_math::hypot(params.dir.0, params.dir.1);
+            if !dl.is_finite() || dl <= 1e-12 {
+                return Err("bevel_extrude wedge/chisel requires non-zero dir=(dx, dy)".into());
+            }
+            let dir_u = (params.dir.0 / dl, params.dir.1 / dl);
+            let cos_sp = crate::det_math::cos(crate::det_math::to_radians(params.spread_deg));
+            let mut sel = Vec::new();
+            let mut fallback = Vec::new();
+            for &(a, b) in &all_segs {
+                let ex = b.0 - a.0;
+                let ey = b.1 - a.1;
+                let el = crate::det_math::hypot(ex, ey).max(1e-12);
+                // Outward 2D normal for CCW loop: (ey, -ex) / el
+                let nx = ey / el;
+                let ny = -ex / el;
+                let dot = nx * dir_u.0 + ny * dir_u.1;
+                if dot >= cos_sp - 1e-9 {
+                    sel.push((a, b));
+                } else if dot > 1e-6 {
+                    fallback.push((a, b));
+                }
+            }
+            if !sel.is_empty() {
+                sel
+            } else if !fallback.is_empty() {
+                fallback
+            } else {
+                return Err("bevel_extrude wedge/chisel dir matched 0 cutting edges".into());
+            }
+        }
+    };
+
+    // Triangulate refined 2D polygon -> Lawson Delaunay optimization -> Chordal-Axis medial subdivision
+    let mut tris = ear_clip_2d(&pts, &base_ids);
+    if tris.is_empty() {
+        return Err("bevel_extrude failed to triangulate 2D profile".into());
+    }
+    lawson_flip_2d(&pts, &mut tris, scale);
+    subdivide_chordal_axis(&mut pts, &mut tris, &all_segs, scale);
+
+    // Evaluate distance field to sharp edges
+    let mut dists: Vec<f64> = pts
+        .iter()
+        .map(|&q| min_dist_to_segs_2d(q, &sharp_segs))
+        .collect();
+    let d_max = dists.iter().copied().fold(0.0f64, f64::max).max(1e-9);
+
+    let (tan_theta, w_bev) = match params.mode {
+        BevelExtrudeMode::Diamond => {
+            let tan_a = match params.angle_deg {
+                Some(ang) => crate::det_math::tan(crate::det_math::to_radians(ang)),
+                None => (half_t - h_edge) / d_max,
+            };
+            (tan_a, f64::INFINITY)
+        }
+        BevelExtrudeMode::Hex | BevelExtrudeMode::Wedge => {
+            let ang = params.angle_deg.unwrap_or(36.0);
+            let tan_a = crate::det_math::tan(crate::det_math::to_radians(ang));
+            let wb = ((half_t - h_edge) / tan_a.max(1e-9)).max(1e-9 * scale);
+            (tan_a, wb)
+        }
+        BevelExtrudeMode::Chisel => {
+            let ang = params.angle_deg.unwrap_or(36.0);
+            let tan_a = crate::det_math::tan(crate::det_math::to_radians(ang));
+            let wb = ((thickness - params.edge_thickness) / tan_a.max(1e-9)).max(1e-9 * scale);
+            (tan_a, wb)
+        }
+    };
+
+    let eps_w = 1e-6 * scale;
+    if w_bev.is_finite() {
+        split_triangles_at_bevel_isoline(
+            &mut pts,
+            &mut dists,
+            &mut tris,
+            &mut boundary,
+            &sharp_segs,
+            w_bev,
+            eps_w,
+        );
+    }
+
+    // Lift 2D vertices into 3D manifold top/bottom vertices (sharing a single vertex on sharp edges)
+    let mut m = PolyMesh::new();
+    let nv2 = pts.len();
+    let mut top_ids = vec![0usize; nv2];
+    let mut bot_ids = vec![0usize; nv2];
+    let share_tol = 1e-9 * scale.max(thickness);
+
+    for i in 0..nv2 {
+        let (x, y) = pts[i];
+        let d = dists[i];
+        let (zb, zt) = match params.mode {
+            BevelExtrudeMode::Diamond => {
+                let h = h_edge + d * tan_theta;
+                (z_mid - h, z_mid + h)
+            }
+            BevelExtrudeMode::Hex | BevelExtrudeMode::Wedge => {
+                let h = if d >= w_bev - eps_w {
+                    half_t
+                } else {
+                    half_t.min(h_edge + d * tan_theta)
+                };
+                (z_mid - h, z_mid + h)
+            }
+            BevelExtrudeMode::Chisel => {
+                let h = if d >= w_bev - eps_w {
+                    thickness
+                } else {
+                    thickness.min(params.edge_thickness + d * tan_theta)
+                };
+                (z_lo, z_lo + h)
+            }
+        };
+        if (zt - zb).abs() <= share_tol {
+            let v = m.add_vert(canon_v3(Vec3::new(x, y, 0.5 * (zb + zt))));
+            top_ids[i] = v;
+            bot_ids[i] = v;
+        } else {
+            bot_ids[i] = m.add_vert(canon_v3(Vec3::new(x, y, zb)));
+            top_ids[i] = m.add_vert(canon_v3(Vec3::new(x, y, zt)));
+        }
+    }
+
+    for [a, b, c] in &tris {
+        let (ta, tb, tc) = (top_ids[*a], top_ids[*b], top_ids[*c]);
+        if ta != tb && tb != tc && tc != ta {
+            let fi = m.add_face(smallvec![ta, tb, tc], op_id, None);
+            let nz = m.face_normal(fi).z;
+            m.faces[fi].add_tag(if nz > 0.999 { "top" } else { "bevel" });
+        }
+        let (ba, bb, bc) = (bot_ids[*a], bot_ids[*b], bot_ids[*c]);
+        if ba != bb && bb != bc && bc != ba {
+            let fi = m.add_face(smallvec![ba, bc, bb], op_id, None);
+            let nz = m.face_normal(fi).z;
+            m.faces[fi].add_tag(if nz < -0.999 { "bottom" } else { "bevel" });
+        }
+    }
+
+    // Stitch boundary loop into watertight side walls where top != bottom
+    let mb = boundary.len();
+    for i in 0..mb {
+        let k = boundary[i];
+        let j = boundary[(i + 1) % mb];
+        let tk = top_ids[k];
+        let bk = bot_ids[k];
+        let tj = top_ids[j];
+        let bj = bot_ids[j];
+        match (tk != bk, tj != bj) {
+            (false, false) => {}
+            (true, true) => {
+                m.add_face(smallvec![bk, bj, tj, tk], op_id, Some("side"));
+            }
+            (false, true) => {
+                m.add_face(smallvec![tk, bj, tj], op_id, Some("side"));
+            }
+            (true, false) => {
+                m.add_face(smallvec![bk, tj, tk], op_id, Some("side"));
+            }
+        }
+    }
+
     m.ensure_outward_winding();
     Ok(m)
 }

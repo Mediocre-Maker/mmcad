@@ -97,14 +97,21 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local, last exports):
 name = expr | op ; def f(a,b=1) = expr ; [expr for i in range(n|a,b|a,b,s)]
 Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=32,axis=z)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0)|extrude2d(pts2,z0,z1,holes=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
-Ops(add/cut/union:[...]): add(b,at=)|cut(b,at=)|intersect(b)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=z)|shell(t,open_top=true)|subsurf(1,crease=false)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1)|extrude(faces,d)|inset(faces,amt,depth=0)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,val)|on(base)|align_z0(z)|mat(name,color=(r,g,b),metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=32,axis=z)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0)|extrude2d(pts2,z0,z1,holes=)|bevel_extrude(pts2,z0,z1,mode=,angle=,dir=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
+Ops(add/cut/union:[...]): add(b,at=)|cut(b,at=)|intersect(b)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=z)|shell(t,open_top=true)|subsurf(1,crease=false)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1)|crease(a)|extrude(faces,d)|inset(faces,amt,depth=0)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,val)|on(base)|align_z0(z)|mat(name,color=(r,g,b),metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
 Nature: hull|branches|tips|tufts|subdivide|displace(noise|ridged|strata|waves)|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake
-More: inspect(topic='nature|deform|curves|uv|remesh|scene|print')"#;
+More: inspect(topic='hardsurface|nature|deform|curves|uv|remesh|scene|print')"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
     match topic.trim().to_lowercase().as_str() {
+        "hardsurface" | "bevel" => Ok(
+            "Forma-Pipe // Hard-Surface Bevel Extrusion, Crease Normals & PBR Baking:\n\
+             - `bevel_extrude(pts2, z0=-0.05, z1=0.05, mode='diamond'|'hex'|'wedge'|'chisel', angle=36, dir=(1,0), spread=75, edge=0, crease=28)` (or `extrude2d(..., bevel=...)`) — strictly manifold 3D beveled blades, spearheads, shields, and chamfered plates\n\
+             - `bevel(edges, w, segs=1, angle=36)` — edge bevel with optional explicit chamfer slope angle (10..=80 deg)\n\
+             - `crease(angle=35, weighted=true)` / `smooth(...)` / `flat()` — dihedral smoothing groups & split glTF vertex normals\n\
+             - `shade(mode='steel'|'wood'|'bronze'|'stone'|..., metallic=, roughness=, edge_accent=0.75)` + `merge` + `bake(size=512)` -> multi-PBR glTF materials sharing a non-overlapping 512x512 baked PNG atlas"
+        ),
         "deform" => Ok(
             "Forma-Pipe // Deform & Solidify:\n\
              - `solidify(t, offset=-1.0, open_top=false)` — true vertex-normal offset shell (safe on concave/curved shapes)\n\
@@ -120,9 +127,10 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep"
         ),
         "uv" | "normals" => Ok(
-            "Forma-Pipe // Smooth Normals & LSCM UVs:\n\
-             - `smooth(angle=35, weighted=true)` / `flat()` — auto-smooth & area/angle-weighted normals in GLB\n\
+            "Forma-Pipe // Split/Smooth Normals, LSCM UVs & Multi-PBR Baking:\n\
+             - `crease(angle=35, weighted=true)` / `smooth(angle=35, weighted=true)` / `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2\n\
+             - `bake(size=512)` — bakes procedural shaders (`steel|wood|bronze|stone|strata|bark|...`) + bevel ridge/cavity accents into one shared non-overlapping PNG `baseColorTexture` while preserving distinct per-part `metallicFactor`/`roughnessFactor` glTF materials\n\
              - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0"
         ),
         "remesh" => Ok(
@@ -145,14 +153,14 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - MCP: `inspect(print_check=true)` runs DFM checks; `export(path, unit=...)` overrides export unit."
         ),
         "nature" | "organic" => Ok(
-            "Forma-Pipe // Procedural Nature & Organic Props:\n\
+            "Forma-Pipe // Procedural Nature & Hard-Surface Props:\n\
              - Fields & Hull: `noise|fbm|ridged|strata|waves(freq=, octaves=, warp=, seed=)` ; `subdivide(step)` ; `displace(field, amp=, step=, fade=(z0,z1), pin_bottom=true)` ; `hull(pts|count=, r=(rx,ry,rz), jitter=, flat_bottom=true, seed=)`\n\
              - Branching & Tips: `branches(length=, d=, levels=, children=, attach=(t0,t1), angle=, azimuth=, length_ratio=, diameter_ratio=, tip_ratio=, min_d=, wander=, droop=, jitter=, facets=, segs=, seed=)` -> tapered closed tubes (optional `min_d` floor); `tips(tree)` -> terminal branch Frames\n\
              - Placement & Sampling: `scatter(target, count=, min_dist=, seed=)` -> Frames; `filter(min_normal_z=, max_normal_z=, min_z=, max_z=, limit=)` ; `offset(dist)` ; `snap(prop|pts, target, at=, offset=, upright=, z_min=)` ; `place(prop, frames, offset=, upright=, scale_var=, scale_by_frame=, yaw_jitter=, z_min=, seed=)` ; `merge([parts...], union=false)`\n\
              - Vegetation & Variation: `tufts(shape='cone'|'pad', blades=, lobes=, h=, w=, spread=, lean=, curl=, amp=, tip_ratio=, detail=, seed=)` ; `vary(base, spread, index, seed=)` ; `jitter(...)` ; `phyllotaxis(count, r=, h=, z0=, dome=, seed=)`\n\
-             - Spatial Shading & GLB Texture Bake: `shade(mode='strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + PNG baseColorTexture into GLB."
+             - Spatial Shading & GLB Texture Bake: `shade(mode='steel'|'wood'|'bronze'|'stone'|'strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, edge_accent=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + shared PNG baseColorTexture preserving per-material PBR."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: nature, deform, curves, uv, remesh, scene, print)")),
+        other => Err(format!("unknown spec topic '{other}' (valid: hardsurface, nature, deform, curves, uv, remesh, scene, print)")),
     }
 }
 

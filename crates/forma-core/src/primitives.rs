@@ -1180,3 +1180,5 @@ pub fn make_gear(
     m.ensure_outward_winding();
     Ok(m)
 }
+
+pub use crate::curves::{make_bevel_extrude_2d, BevelExtrudeMode, BevelExtrudeParams};

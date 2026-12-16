@@ -38,8 +38,32 @@ pub struct Face {
     pub op_id: u32,
     #[serde(default)]
     pub mat_id: u16,
+    /// Per-face crease-angle override (0 = inherit `PolyMesh::smooth_angle_deg`,
+    /// 1 = explicit flat, >= 2 = `(deg * 100).round() + 2` in `[0..=180]` degrees).
+    #[serde(default)]
+    pub crease_encode: u16,
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+}
+
+/// Encode an optional crease-angle threshold in degrees for compact per-face storage.
+#[inline]
+pub fn encode_crease_angle(angle_deg: Option<f64>) -> u16 {
+    match angle_deg {
+        None => 0,
+        Some(deg) if !deg.is_finite() || deg <= 1e-4 => 1,
+        Some(deg) => ((deg.clamp(0.0, 180.0) * 100.0).round() as u16).saturating_add(2),
+    }
+}
+
+/// Decode a compact per-face crease-angle code relative to `mesh_default`.
+#[inline]
+pub fn decode_crease_angle(code: u16, mesh_default: Option<f64>) -> Option<f64> {
+    match code {
+        0 => mesh_default.filter(|d| d.is_finite() && *d > 1e-4),
+        1 => None,
+        c => Some((((c - 2) as f64) * 0.01).clamp(0.0, 180.0)),
+    }
 }
 
 impl Face {
@@ -50,8 +74,14 @@ impl Face {
             tags: SmallVec::new(),
             op_id,
             mat_id: 0,
+            crease_encode: 0,
             uvs: Vec::new(),
         }
+    }
+
+    #[inline]
+    pub fn effective_crease_deg(&self, mesh_default: Option<f64>) -> Option<f64> {
+        decode_crease_angle(self.crease_encode, mesh_default)
     }
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
@@ -137,64 +167,164 @@ impl PolyMesh {
         }
     }
 
-    /// Compute per-face-corner shading normals respecting `smooth_angle_deg` and `weighted_normals`.
-    /// When `smooth_angle_deg` is `None`, returns exact flat face normals (100% backward compatible).
+    /// Set crease-angle split-normal threshold in degrees across all faces on this mesh.
+    pub fn set_crease_angle(&mut self, angle_deg: Option<f64>, weighted: bool) {
+        let clamped = angle_deg.map(|d| d.clamp(0.0, 180.0));
+        self.smooth_angle_deg = clamped;
+        self.weighted_normals = weighted && clamped.is_some();
+        let code = encode_crease_angle(clamped);
+        for f in &mut self.faces {
+            f.crease_encode = code;
+        }
+    }
+
+    /// Force flat face normals across all faces on this mesh (preserving flatness across merges).
+    pub fn set_flat_normals(&mut self) {
+        self.smooth_angle_deg = None;
+        self.weighted_normals = false;
+        for f in &mut self.faces {
+            f.crease_encode = 1;
+        }
+    }
+
+    /// Return true if any face or mesh-level smoothing/crease-split normal setting is active.
+    #[inline]
+    pub fn has_custom_normals(&self) -> bool {
+        self.smooth_angle_deg.is_some() || self.faces.iter().any(|f| f.crease_encode >= 2)
+    }
+
+    /// Deterministic O(N log N) X-sorted position welding map (zero HashMaps).
+    /// Returns `(unique_welded_positions, remap_from_vert_index)`.
+    pub fn welded_position_map(&self, tol: f64) -> (Vec<Vec3>, Vec<usize>) {
+        weld_positions_table(&self.verts, tol)
+    }
+
+    /// Compute per-face-corner shading normals using position-welded topological vertices
+    /// and complete-linkage crease-angle smoothing groups (`dot(n1, n2) >= det_math::cos(crease_angle)`).
+    /// When no crease/smooth settings are active, returns exact flat face normals (100% backward compatible).
     pub fn compute_corner_normals(&self) -> Vec<Vec<Vec3>> {
         let nf = self.faces.len();
-        let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
-        let Some(angle_deg) = self.smooth_angle_deg else {
+        let face_n: Vec<Vec3> = (0..nf)
+            .map(|fi| {
+                let n = self.face_normal(fi);
+                Vec3::new(
+                    crate::det_math::canon_f64(n.x),
+                    crate::det_math::canon_f64(n.y),
+                    crate::det_math::canon_f64(n.z),
+                )
+            })
+            .collect();
+        if !self.has_custom_normals() {
             return (0..nf)
                 .map(|fi| vec![face_n[fi]; self.faces[fi].verts.len()])
                 .collect();
-        };
+        }
 
-        let cos_thresh = crate::det_math::cos(angle_deg.clamp(0.0, 180.0).to_radians());
+        let face_cos: Vec<Option<f64>> = self
+            .faces
+            .iter()
+            .map(|f| {
+                f.effective_crease_deg(self.smooth_angle_deg).map(|deg| {
+                    crate::det_math::cos(crate::det_math::to_radians(deg.clamp(0.0, 180.0)))
+                })
+            })
+            .collect();
         let face_area: Vec<f64> = if self.weighted_normals {
             (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
         } else {
             vec![1.0; nf]
         };
 
-        let mut v_faces: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.verts.len()];
+        let (welded_pos, v_to_w) = self.welded_position_map(1e-8);
+        let nw = welded_pos.len();
+        let mut w_corners: Vec<SmallVec<[(usize, usize); 8]>> = vec![SmallVec::new(); nw];
         for (fi, f) in self.faces.iter().enumerate() {
             for (ci, &vi) in f.verts.iter().enumerate() {
-                if vi < v_faces.len() {
-                    v_faces[vi].push((fi, ci));
+                if vi < v_to_w.len() {
+                    w_corners[v_to_w[vi]].push((fi, ci));
                 }
             }
         }
 
-        let mut out = Vec::with_capacity(nf);
-        for (fi, f) in self.faces.iter().enumerate() {
-            let fn0 = face_n[fi];
-            let mut cn = Vec::with_capacity(f.verts.len());
-            for &vi in &f.verts {
-                let mut acc = Vec3::ZERO;
-                if vi < v_faces.len() {
-                    for &(nfi, nci) in &v_faces[vi] {
-                        let fn1 = face_n[nfi];
-                        if fn0.dot(fn1) >= cos_thresh - 1e-6 {
-                            let mut w = face_area[nfi];
-                            // Multiply by corner opening angle at vertex vi for exact angle+area weighting
-                            let nf_verts = &self.faces[nfi].verts;
-                            let k = nf_verts.len();
-                            if k >= 3 {
-                                let p = self.verts[nf_verts[nci]];
-                                let prev = self.verts[nf_verts[(nci + k - 1) % k]];
-                                let next = self.verts[nf_verts[(nci + 1) % k]];
-                                let e1 = (prev - p).normalized();
-                                let e2 = (next - p).normalized();
-                                let ang = crate::det_math::acos(e1.dot(e2).clamp(-1.0, 1.0)).max(1e-4);
-                                w *= ang;
-                            }
-                            acc += fn1 * w;
-                        }
+        let mut out: Vec<Vec<Vec3>> = self
+            .faces
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| vec![face_n[fi]; f.verts.len()])
+            .collect();
+
+        for corners in &w_corners {
+            let m = corners.len();
+            if m <= 1 {
+                continue;
+            }
+            let mut weights: SmallVec<[f64; 8]> = SmallVec::with_capacity(m);
+            for &(fi, ci) in corners {
+                let fv = &self.faces[fi].verts;
+                let k = fv.len();
+                let mut w = face_area[fi];
+                if k >= 3 {
+                    let p = self.verts[fv[ci]];
+                    let prev = self.verts[fv[(ci + k - 1) % k]];
+                    let next = self.verts[fv[(ci + 1) % k]];
+                    let e1 = (prev - p).normalized();
+                    let e2 = (next - p).normalized();
+                    let ang = crate::det_math::acos(e1.dot(e2).clamp(-1.0, 1.0)).max(1e-4);
+                    w *= ang;
+                }
+                weights.push(w);
+            }
+
+            let mut groups: SmallVec<[SmallVec<[usize; 4]>; 4]> = SmallVec::new();
+            for idx in 0..m {
+                let (fi_a, _) = corners[idx];
+                let na = face_n[fi_a];
+                let Some(cos_a) = face_cos[fi_a] else {
+                    groups.push(SmallVec::from_slice(&[idx]));
+                    continue;
+                };
+                let mut placed = false;
+                for grp in &mut groups {
+                    let compatible = grp.iter().all(|&b_idx| {
+                        let (fi_b, _) = corners[b_idx];
+                        let Some(cos_b) = face_cos[fi_b] else {
+                            return false;
+                        };
+                        let thresh = cos_a.max(cos_b);
+                        na.dot(face_n[fi_b]) >= thresh - 1e-6
+                    });
+                    if compatible {
+                        grp.push(idx);
+                        placed = true;
+                        break;
                     }
                 }
-                let n = if acc.len_sq() > 1e-14 { acc.normalized() } else { fn0 };
-                cn.push(n);
+                if !placed {
+                    groups.push(SmallVec::from_slice(&[idx]));
+                }
             }
-            out.push(cn);
+
+            for grp in &groups {
+                let mut acc = Vec3::ZERO;
+                for &idx in grp {
+                    let (fi, _) = corners[idx];
+                    acc += face_n[fi] * weights[idx];
+                }
+                let raw_n = if acc.len_sq() > 1e-14 {
+                    acc.normalized()
+                } else {
+                    face_n[corners[grp[0]].0]
+                };
+                let n = Vec3::new(
+                    crate::det_math::canon_f64(raw_n.x),
+                    crate::det_math::canon_f64(raw_n.y),
+                    crate::det_math::canon_f64(raw_n.z),
+                );
+                for &idx in grp {
+                    let (fi, ci) = corners[idx];
+                    out[fi][ci] = n;
+                }
+            }
         }
         out
     }
@@ -470,11 +600,18 @@ impl PolyMesh {
     pub fn triangulated(&self) -> PolyMesh {
         let mut out = PolyMesh::new();
         out.verts = self.verts.clone();
+        out.materials = self.materials.clone();
+        out.smooth_angle_deg = self.smooth_angle_deg;
+        out.weighted_normals = self.weighted_normals;
+        out.intents = self.intents.clone();
+        out.tip_frames = self.tip_frames.clone();
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
             for tri in self.triangulate_face(fi) {
                 let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
                 nf.tags = f.tags.clone();
+                nf.mat_id = f.mat_id;
+                nf.crease_encode = f.crease_encode;
                 out.faces.push(nf);
             }
         }
@@ -545,49 +682,10 @@ impl PolyMesh {
     /// Weld duplicate vertices within `tol` using a deterministic O(N log N) X-sorted spatial sweep
     /// (zero HashMaps, zero per-cell heap allocations), drop degenerate faces, and compact vertices.
     pub fn weld_and_clean(&mut self, tol: f64) {
-        let nv = self.verts.len();
-        if nv == 0 {
+        if self.verts.is_empty() {
             return;
         }
-        let tol_sq = tol * tol;
-        let mut order: Vec<usize> = (0..nv).collect();
-        let verts = &self.verts;
-        order.sort_unstable_by(|&a, &b| {
-            verts[a]
-                .x
-                .total_cmp(&verts[b].x)
-                .then_with(|| verts[a].y.total_cmp(&verts[b].y))
-                .then_with(|| verts[a].z.total_cmp(&verts[b].z))
-                .then_with(|| a.cmp(&b))
-        });
-
-        let mut remap: Vec<usize> = vec![0; nv];
-        let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);
-        // `new_verts` is emitted in non-decreasing X order, so scanning backwards stops as soon as `p.x - q.x > tol`.
-        for &orig_i in &order {
-            let p = verts[orig_i];
-            let mut found = None;
-            let mut k = new_verts.len();
-            while k > 0 {
-                k -= 1;
-                let q = new_verts[k];
-                if p.x - q.x > tol {
-                    break;
-                }
-                if (p - q).len_sq() <= tol_sq {
-                    found = Some(k);
-                    break;
-                }
-            }
-            if let Some(ni) = found {
-                remap[orig_i] = ni;
-            } else {
-                let ni = new_verts.len();
-                new_verts.push(p);
-                remap[orig_i] = ni;
-            }
-        }
-
+        let (new_verts, remap) = weld_positions_table(&self.verts, tol);
         self.verts = new_verts;
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
         for mut f in self.faces.drain(..) {
@@ -643,8 +741,25 @@ impl PolyMesh {
         }
     }
 
-    /// Merge another mesh's geometry and materials into self (disjoint append, no boolean).
+    /// Merge another mesh's geometry, materials, and crease settings into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
+        if self.faces.is_empty() && self.smooth_angle_deg.is_none() && other.smooth_angle_deg.is_some() {
+            self.smooth_angle_deg = other.smooth_angle_deg;
+            self.weighted_normals = other.weighted_normals;
+        } else if self.smooth_angle_deg != other.smooth_angle_deg || self.weighted_normals != other.weighted_normals {
+            if let Some(ang) = self.smooth_angle_deg {
+                let code = encode_crease_angle(Some(ang));
+                for f in &mut self.faces {
+                    if f.crease_encode == 0 {
+                        f.crease_encode = code;
+                    }
+                }
+            }
+            if other.weighted_normals {
+                self.weighted_normals = true;
+            }
+        }
+
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
         let mat_remap: Vec<u16> = if other.materials.is_empty() {
@@ -659,6 +774,15 @@ impl PolyMesh {
             }
             other.materials.iter().map(|m| self.add_material(m.clone())).collect()
         };
+        let other_default_code = if other.smooth_angle_deg != self.smooth_angle_deg {
+            if other.smooth_angle_deg.is_some() {
+                encode_crease_angle(other.smooth_angle_deg)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
         for f in &other.faces {
             let mut nf = f.clone();
             for vi in &mut nf.verts {
@@ -666,6 +790,9 @@ impl PolyMesh {
             }
             if !mat_remap.is_empty() {
                 nf.mat_id = mat_remap.get(nf.mat_id as usize).copied().unwrap_or(0);
+            }
+            if nf.crease_encode == 0 && other_default_code != 0 {
+                nf.crease_encode = other_default_code;
             }
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);
@@ -686,6 +813,51 @@ impl PolyMesh {
         }
         map
     }
+}
+
+fn weld_positions_table(verts: &[Vec3], tol: f64) -> (Vec<Vec3>, Vec<usize>) {
+    let nv = verts.len();
+    if nv == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let tol_sq = tol * tol;
+    let mut order: Vec<usize> = (0..nv).collect();
+    order.sort_unstable_by(|&a, &b| {
+        verts[a]
+            .x
+            .total_cmp(&verts[b].x)
+            .then_with(|| verts[a].y.total_cmp(&verts[b].y))
+            .then_with(|| verts[a].z.total_cmp(&verts[b].z))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut remap: Vec<usize> = vec![0; nv];
+    let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);
+    // `new_verts` is emitted in non-decreasing X order, so scanning backwards stops as soon as `p.x - q.x > tol`.
+    for &orig_i in &order {
+        let p = verts[orig_i];
+        let mut found = None;
+        let mut k = new_verts.len();
+        while k > 0 {
+            k -= 1;
+            let q = new_verts[k];
+            if p.x - q.x > tol {
+                break;
+            }
+            if (p - q).len_sq() <= tol_sq {
+                found = Some(k);
+                break;
+            }
+        }
+        if let Some(ni) = found {
+            remap[orig_i] = ni;
+        } else {
+            let ni = new_verts.len();
+            new_verts.push(p);
+            remap[orig_i] = ni;
+        }
+    }
+    (new_verts, remap)
 }
 
 fn point_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {

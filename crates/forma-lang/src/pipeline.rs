@@ -411,7 +411,17 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
-        "extrude2d" => &["points", "pts", "z0", "z1", "holes", "rot", "rotate", "at", "center"],
+        "extrude2d" => &[
+            "points", "pts", "z0", "z1", "holes",
+            "bevel", "mode", "angle", "slope", "dir", "spread", "edge", "edge_thickness", "crease",
+            "rot", "rotate", "at", "center",
+        ],
+        "bevel_extrude" | "ridge_extrude" => &[
+            "points", "pts", "z0", "z1", "mode", "bevel", "angle", "slope",
+            "dir", "spread", "edge", "edge_thickness", "crease",
+            "rot", "rotate", "at", "center",
+        ],
+        "crease" => &["mesh", "angle", "weighted"],
         "pipe" | "hollow_cyl" => &["r_out", "ro", "outer", "r", "r_in", "ri", "inner", "h", "height", "len", "length", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "gear" => &[
             "teeth", "z", "module", "m", "mod", "h", "height", "thickness", "width",
@@ -457,6 +467,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "shade" | "paint" => &[
             "mesh", "mode", "name", "color", "accent", "freq", "scale", "warp", "moss",
             "moss_nz", "moss_blend", "moss_noise", "metallic", "m", "roughness", "r",
+            "edge_accent", "ridge", "bevel_accent",
             "faces", "tag", "seed",
         ],
         "moss" => &["mesh", "color", "min_normal_z", "threshold", "blend", "noise", "seed"],
@@ -468,7 +479,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     Some(match op_name {
         "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
-        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments"],
+        "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments", "angle", "slope"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
@@ -481,7 +492,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
-        "smooth" => &["angle", "weighted"],
+        "smooth" | "crease" => &["angle", "weighted"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
         "unwrap" | "uv" => &["angle", "margin"],
@@ -503,6 +514,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "shade" | "paint" => &[
             "mode", "name", "color", "accent", "freq", "scale", "warp", "moss",
             "moss_nz", "moss_blend", "moss_noise", "metallic", "m", "roughness", "r",
+            "edge_accent", "ridge", "bevel_accent",
             "faces", "tag", "seed",
         ],
         "moss" => &["color", "min_normal_z", "threshold", "blend", "noise", "seed"],
@@ -1662,6 +1674,7 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
+            | "smooth" | "crease" | "flat"
             | "mat" | "material" | "color" | "subdivide" | "displace" | "shade" | "paint"
             | "moss" | "bake" | "bake_texture" => {
                 if pos.len() == 1
@@ -1834,7 +1847,51 @@ impl<'a> Parser<'a> {
                     .as_vec2_list(&ctx)?;
                 let z0 = get_num(1, "z0", Some(0.0))?;
                 let z1 = get_num(2, "z1", Some(1.0))?;
-                if let Some(holes_v) = kw.get("holes") {
+                let bevel_req = kw.get("bevel").or_else(|| kw.get("mode"));
+                let use_bevel_mode = match bevel_req {
+                    None => None,
+                    Some(Val::Bool(false)) => None,
+                    Some(Val::Bool(true)) => Some(forma_core::primitives::BevelExtrudeMode::Hex),
+                    Some(v) => Some(
+                        forma_core::primitives::BevelExtrudeMode::parse(v.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?,
+                    ),
+                };
+                if let Some(mode) = use_bevel_mode {
+                    if kw.contains_key("holes") {
+                        return Err(format!("{ctx}: bevel extrude does not support holes= yet"));
+                    }
+                    let angle_deg = kw
+                        .get("angle")
+                        .or_else(|| kw.get("slope"))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?;
+                    let dir = parse_dir_2d(kw.get("dir"), &ctx)?;
+                    let spread_deg = kw
+                        .get("spread")
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(75.0);
+                    let edge_thickness = kw
+                        .get("edge")
+                        .or_else(|| kw.get("edge_thickness"))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let params = forma_core::primitives::BevelExtrudeParams {
+                        z0,
+                        z1,
+                        mode,
+                        angle_deg,
+                        dir,
+                        spread_deg,
+                        edge_thickness,
+                    };
+                    let mut m = forma_core::primitives::make_bevel_extrude_2d(&pts, &params, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    apply_optional_crease(&mut m, kw.get("crease"), Some(28.0), &ctx)?;
+                    m
+                } else if let Some(holes_v) = kw.get("holes") {
                     let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
                     if let Val::List(items) = holes_v {
                         for h in items {
@@ -1843,12 +1900,69 @@ impl<'a> Parser<'a> {
                     } else {
                         return Err(format!("{ctx}: holes must be list of 2D polygons"));
                     }
-                    forma_core::curves::make_extrude_2d_with_holes(&pts, &holes, z0, z1, op_id)
+                    let mut m = forma_core::curves::make_extrude_2d_with_holes(&pts, &holes, z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    apply_optional_crease(&mut m, kw.get("crease"), None, &ctx)?;
+                    m
+                } else {
+                    let mut m = forma_core::primitives::make_extrude_2d(&pts, z0, z1, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    apply_optional_crease(&mut m, kw.get("crease"), None, &ctx)?;
+                    m
+                }
+            }
+            "bevel_extrude" | "ridge_extrude" => {
+                let pts = kw
+                    .get("points")
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing points"))?
+                    .as_vec2_list(&ctx)?;
+                let z0 = get_num(1, "z0", Some(-0.05))?;
+                let default_z1 = if kw.contains_key("z0") && !kw.contains_key("z1") && pos.get(2).is_none() {
+                    z0 + 0.1
+                } else {
+                    0.05
+                };
+                let z1 = get_num(2, "z1", Some(default_z1))?;
+                let mode_val = kw.get("mode").or_else(|| kw.get("bevel")).or_else(|| pos.get(3));
+                let mode = if let Some(mv) = mode_val {
+                    forma_core::primitives::BevelExtrudeMode::parse(mv.as_str(&ctx)?)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 } else {
-                    forma_core::primitives::make_extrude_2d(&pts, z0, z1, op_id)
-                        .map_err(|e| format!("{ctx}: {e}"))?
-                }
+                    forma_core::primitives::BevelExtrudeMode::Diamond
+                };
+                let angle_deg = kw
+                    .get("angle")
+                    .or_else(|| kw.get("slope"))
+                    .or_else(|| pos.get(4))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?;
+                let dir = parse_dir_2d(kw.get("dir"), &ctx)?;
+                let spread_deg = kw
+                    .get("spread")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(75.0);
+                let edge_thickness = kw
+                    .get("edge")
+                    .or_else(|| kw.get("edge_thickness"))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let params = forma_core::primitives::BevelExtrudeParams {
+                    z0,
+                    z1,
+                    mode,
+                    angle_deg,
+                    dir,
+                    spread_deg,
+                    edge_thickness,
+                };
+                let mut m = forma_core::primitives::make_bevel_extrude_2d(&pts, &params, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                apply_optional_crease(&mut m, kw.get("crease"), Some(28.0), &ctx)?;
+                m
             }
             "pipe" | "hollow_cyl" => {
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
@@ -2007,11 +2121,13 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        if let Some(z0v) = kw.get("z0") {
-            let z0 = z0v.as_num(&ctx)?;
-            let bb = mesh.aabb();
-            if bb.is_valid() {
-                mesh.translate(Vec3::new(0.0, 0.0, z0 - bb.min.z));
+        if !matches!(name, "extrude2d" | "bevel_extrude" | "ridge_extrude") {
+            if let Some(z0v) = kw.get("z0") {
+                let z0 = z0v.as_num(&ctx)?;
+                let bb = mesh.aabb();
+                if bb.is_valid() {
+                    mesh.translate(Vec3::new(0.0, 0.0, z0 - bb.min.z));
+                }
             }
         }
         Ok(Val::Mesh(Arc::new(mesh)))
@@ -2348,7 +2464,9 @@ impl<'a> Parser<'a> {
                 let segs_v = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
                 let segs = crate::parse_count(segs_v, "segs", 1, &ctx)?;
                 warn_if_clamped(self.scene, "bevel", "segs", segs, 1, 8);
-                forma_core::ops::bevel_edges(&mesh, &sel, w, segs, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let angle_deg = kw.get("angle").or_else(|| kw.get("slope")).map(|v| v.as_num(&ctx)).transpose()?;
+                forma_core::ops::bevel_edges_with_angle(&mesh, &sel, w, segs, angle_deg, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))
             }
             "shell" => {
                 let t = kw
@@ -2536,16 +2654,14 @@ impl<'a> Parser<'a> {
                     .transpose()?;
                 forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
-            "smooth" => {
+            "smooth" | "crease" => {
                 let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);
                 let weighted = kw.get("weighted").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
-                mesh.smooth_angle_deg = Some(angle.clamp(0.0, 180.0));
-                mesh.weighted_normals = weighted;
+                mesh.set_crease_angle(Some(angle.clamp(0.0, 180.0)), weighted);
                 Ok(mesh)
             }
             "flat" => {
-                mesh.smooth_angle_deg = None;
-                mesh.weighted_normals = false;
+                mesh.set_flat_normals();
                 Ok(mesh)
             }
             "solidify" => {
@@ -3180,12 +3296,16 @@ impl<'a> Parser<'a> {
                 let mode_s = kw.get("mode").or_else(|| pos.first())
                     .map(|v| v.as_str(ctx)).transpose()?.unwrap_or("strata");
                 let mode = forma_core::bake::ShadeMode::parse(mode_s).map_err(|e| format!("{ctx}: {e}"))?;
-                let (def_base, def_acc) = match mode {
-                    forma_core::bake::ShadeMode::Strata => (Vec3::new(0.34, 0.32, 0.29), Vec3::new(0.58, 0.54, 0.47)),
-                    forma_core::bake::ShadeMode::Bark => (Vec3::new(0.22, 0.14, 0.09), Vec3::new(0.42, 0.29, 0.18)),
-                    forma_core::bake::ShadeMode::Canopy => (Vec3::new(0.11, 0.28, 0.14), Vec3::new(0.28, 0.52, 0.22)),
-                    forma_core::bake::ShadeMode::Foliage => (Vec3::new(0.13, 0.33, 0.12), Vec3::new(0.32, 0.56, 0.19)),
-                    forma_core::bake::ShadeMode::Noise => (Vec3::new(0.42, 0.42, 0.42), Vec3::new(0.62, 0.62, 0.62)),
+                let (def_base, def_acc, def_m, def_r) = match mode {
+                    forma_core::bake::ShadeMode::Strata => (Vec3::new(0.34, 0.32, 0.29), Vec3::new(0.58, 0.54, 0.47), 0.0f32, 0.84f32),
+                    forma_core::bake::ShadeMode::Bark => (Vec3::new(0.22, 0.14, 0.09), Vec3::new(0.42, 0.29, 0.18), 0.0, 0.84),
+                    forma_core::bake::ShadeMode::Canopy => (Vec3::new(0.11, 0.28, 0.14), Vec3::new(0.28, 0.52, 0.22), 0.0, 0.84),
+                    forma_core::bake::ShadeMode::Foliage => (Vec3::new(0.13, 0.33, 0.12), Vec3::new(0.32, 0.56, 0.19), 0.0, 0.84),
+                    forma_core::bake::ShadeMode::Noise => (Vec3::new(0.42, 0.42, 0.42), Vec3::new(0.62, 0.62, 0.62), 0.0, 0.84),
+                    forma_core::bake::ShadeMode::Steel => (Vec3::new(0.66, 0.69, 0.73), Vec3::new(0.86, 0.89, 0.93), 0.85, 0.22),
+                    forma_core::bake::ShadeMode::Wood => (Vec3::new(0.30, 0.18, 0.10), Vec3::new(0.48, 0.31, 0.17), 0.0, 0.72),
+                    forma_core::bake::ShadeMode::Bronze => (Vec3::new(0.68, 0.50, 0.24), Vec3::new(0.88, 0.71, 0.38), 0.84, 0.24),
+                    forma_core::bake::ShadeMode::Stone => (Vec3::new(0.40, 0.39, 0.37), Vec3::new(0.58, 0.56, 0.53), 0.0, 0.82),
                 };
                 let c_base = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
                     cv.as_vec3(ctx)?
@@ -3200,10 +3320,35 @@ impl<'a> Parser<'a> {
                 let freq = kw.get("freq").or_else(|| kw.get("scale")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(2.2);
                 let warp = kw.get("warp").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.3);
                 let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
-                let metallic = kw.get("metallic").or_else(|| kw.get("m")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0) as f32;
-                let roughness = kw.get("roughness").or_else(|| kw.get("r")).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.84) as f32;
-                let mname = kw.get("name").map(|v| v.as_str(ctx)).transpose()?.unwrap_or(mode_s);
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(ctx)).transpose()?;
+                let existing_mat = if tag_filter.is_none() && mesh.materials.len() == 1 {
+                    Some(mesh.materials[0].clone())
+                } else {
+                    None
+                };
+                let metallic = if let Some(mv) = kw.get("metallic").or_else(|| kw.get("m")) {
+                    mv.as_num(ctx)? as f32
+                } else if let Some(ref em) = existing_mat {
+                    if def_m > 0.0 && em.metallic <= 0.0 { def_m } else { em.metallic }
+                } else {
+                    def_m
+                };
+                let roughness = if let Some(rv) = kw.get("roughness").or_else(|| kw.get("r")) {
+                    rv.as_num(ctx)? as f32
+                } else if let Some(ref em) = existing_mat {
+                    em.roughness
+                } else {
+                    def_r
+                };
+                let mname_owned;
+                let mname = if let Some(nv) = kw.get("name") {
+                    nv.as_str(ctx)?
+                } else if let Some(ref em) = existing_mat {
+                    mname_owned = em.name.clone();
+                    mname_owned.as_str()
+                } else {
+                    mode_s
+                };
 
                 let mut sh = forma_core::bake::SpatialShader::new(
                     mode,
@@ -3221,6 +3366,9 @@ impl<'a> Parser<'a> {
                     warp,
                     forma_core::nature::seed_u64(seed),
                 );
+                if let Some(ev) = kw.get("edge_accent").or_else(|| kw.get("ridge")).or_else(|| kw.get("bevel_accent")) {
+                    sh.edge_accent = ev.as_num(ctx)?.clamp(0.0, 2.5);
+                }
                 if let Some(mv) = kw.get("moss") {
                     match mv {
                         Val::Bool(false) => sh.overlay_color = None,
@@ -3282,6 +3430,54 @@ impl<'a> Parser<'a> {
             _ => unreachable!(),
         }
     }
+}
+
+fn parse_dir_2d(v: Option<&Val>, ctx: &str) -> Result<(f64, f64), String> {
+    let Some(val) = v else {
+        return Ok((1.0, 0.0));
+    };
+    match val {
+        Val::List(items) if items.len() == 2 => {
+            Ok((items[0].as_num(ctx)?, items[1].as_num(ctx)?))
+        }
+        Val::List(items) if items.len() == 3 => {
+            Ok((items[0].as_num(ctx)?, items[1].as_num(ctx)?))
+        }
+        Val::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "x" | "+x" | "right" => Ok((1.0, 0.0)),
+            "-x" | "left" => Ok((-1.0, 0.0)),
+            "y" | "+y" | "front" => Ok((0.0, 1.0)),
+            "-y" | "back" => Ok((0.0, -1.0)),
+            other => Err(format!(
+                "{ctx}: unknown dir '{other}' (expected (dx, dy) or x|-x|y|-y)"
+            )),
+        },
+        _ => Err(format!("{ctx}: dir must be (dx, dy) tuple or direction keyword")),
+    }
+}
+
+fn apply_optional_crease(
+    mesh: &mut PolyMesh,
+    v: Option<&Val>,
+    default_angle: Option<f64>,
+    ctx: &str,
+) -> Result<(), String> {
+    match v {
+        None => {
+            if let Some(ang) = default_angle {
+                mesh.set_crease_angle(Some(ang), true);
+            }
+        }
+        Some(Val::Bool(false)) => {}
+        Some(Val::Bool(true)) => {
+            mesh.set_crease_angle(Some(default_angle.unwrap_or(35.0)), true);
+        }
+        Some(other) => {
+            let ang = other.as_num(ctx)?.clamp(0.0, 180.0);
+            mesh.set_crease_angle(Some(ang), true);
+        }
+    }
+    Ok(())
 }
 
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {

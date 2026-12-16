@@ -45,14 +45,10 @@ struct Tri {
     tag_idx: u32,
     lineage: LineageId,
     mat_id: u16,
+    crease_encode: u16,
 }
 
 impl Tri {
-    #[inline]
-    fn from_verts(v0: Vec3, v1: Vec3, v2: Vec3, tag_idx: u32, lineage: LineageId, mat_id: u16) -> Option<Self> {
-        Self::from_verts_tol(v0, v1, v2, tag_idx, lineage, mat_id, 1e-13)
-    }
-
     #[inline]
     fn from_verts_tol(
         v0: Vec3,
@@ -61,6 +57,21 @@ impl Tri {
         tag_idx: u32,
         lineage: LineageId,
         mat_id: u16,
+        min_cross: f64,
+    ) -> Option<Self> {
+        Self::from_verts_tol_crease(v0, v1, v2, tag_idx, lineage, mat_id, 0, min_cross)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn from_verts_tol_crease(
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        tag_idx: u32,
+        lineage: LineageId,
+        mat_id: u16,
+        crease_encode: u16,
         min_cross: f64,
     ) -> Option<Self> {
         let n = (v1 - v0).cross(v2 - v0);
@@ -84,6 +95,7 @@ impl Tri {
             tag_idx,
             lineage,
             mat_id,
+            crease_encode,
         })
     }
 }
@@ -672,9 +684,11 @@ struct OutTri {
     tag_idx: u32,
     lineage: LineageId,
     mat_id: u16,
+    crease_encode: u16,
     from_b: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_poly_tris(
     poly: &PolyVerts,
     normal: Vec3,
@@ -682,6 +696,7 @@ fn emit_poly_tris(
     tag_idx: u32,
     lineage: LineageId,
     mat_id: u16,
+    crease_encode: u16,
     from_b: bool,
     out: &mut Vec<OutTri>,
 ) {
@@ -725,7 +740,7 @@ fn emit_poly_tris(
         let area2 = (b - a).cross(c - a).len();
         let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
         if area2 / max_e > 1e-8 {
-            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, from_b });
+            out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, crease_encode, from_b });
         }
         return;
     }
@@ -755,7 +770,7 @@ fn emit_poly_tris(
         let c = pts[(best_i + 1) % k];
         if best_h > 1e-8 {
             let v = if flip { [a, c, b] } else { [a, b, c] };
-            out.push(OutTri { v, tag_idx, lineage, mat_id, from_b });
+            out.push(OutTri { v, tag_idx, lineage, mat_id, crease_encode, from_b });
         }
         pts.remove(best_i);
     }
@@ -763,7 +778,7 @@ fn emit_poly_tris(
     let area2 = (b - a).cross(c - a).len();
     let max_e = (b - a).len().max((c - b).len()).max((a - c).len()).max(1e-12);
     if area2 / max_e > 1e-8 {
-        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, from_b });
+        out.push(OutTri { v: [a, b, c], tag_idx, lineage, mat_id, crease_encode, from_b });
     }
 }
 
@@ -805,8 +820,16 @@ fn extract_tris(
     mesh: &PolyMesh,
     extra_tag: Option<&str>,
     mat_remap: &[u16],
+    mixed_crease: bool,
     tag_table: &mut Vec<SmallVec<[String; 2]>>,
 ) -> Vec<Tri> {
+    let default_code = if mesh.smooth_angle_deg.is_some() {
+        crate::mesh::encode_crease_angle(mesh.smooth_angle_deg)
+    } else if mixed_crease {
+        1
+    } else {
+        0
+    };
     let mut out = Vec::with_capacity(mesh.faces.len() * 2);
     for (fi, f) in mesh.faces.iter().enumerate() {
         let tid = intern_tags(&f.tags, extra_tag, tag_table);
@@ -815,8 +838,22 @@ fn extract_tris(
         } else {
             mat_remap.get(f.mat_id as usize).copied().unwrap_or(0)
         };
+        let crease_code = if f.crease_encode != 0 {
+            f.crease_encode
+        } else {
+            default_code
+        };
         for [a, b, c] in mesh.triangulate_face(fi) {
-            if let Some(tri) = Tri::from_verts(mesh.verts[a], mesh.verts[b], mesh.verts[c], tid, f.lineage, mid) {
+            if let Some(tri) = Tri::from_verts_tol_crease(
+                mesh.verts[a],
+                mesh.verts[b],
+                mesh.verts[c],
+                tid,
+                f.lineage,
+                mid,
+                crease_code,
+                1e-13,
+            ) {
                 out.push(tri);
             }
         }
@@ -844,7 +881,14 @@ fn process_csg_side(
         if !t.aabb.overlaps(&root_bb, 1e-5) {
             if let Some(flip) = keep_decision(op, is_a, Loc::Outside) {
                 let v = if flip { [t.v[0], t.v[2], t.v[1]] } else { t.v };
-                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id, from_b });
+                out_tris.push(OutTri {
+                    v,
+                    tag_idx: t.tag_idx,
+                    lineage: t.lineage,
+                    mat_id: t.mat_id,
+                    crease_encode: t.crease_encode,
+                    from_b,
+                });
             }
             continue;
         }
@@ -857,7 +901,14 @@ fn process_csg_side(
             };
             if let Some(flip) = keep_decision(op, is_a, loc) {
                 let v = if flip { [t.v[0], t.v[2], t.v[1]] } else { t.v };
-                out_tris.push(OutTri { v, tag_idx: t.tag_idx, lineage: t.lineage, mat_id: t.mat_id, from_b });
+                out_tris.push(OutTri {
+                    v,
+                    tag_idx: t.tag_idx,
+                    lineage: t.lineage,
+                    mat_id: t.mat_id,
+                    crease_encode: t.crease_encode,
+                    from_b,
+                });
             }
             continue;
         }
@@ -870,7 +921,7 @@ fn process_csg_side(
             c = c / (poly.len() as f64);
             let loc = classify_point_vs_mesh(c, t.normal, other_tris, other_bvh, &cands);
             if let Some(flip) = keep_decision(op, is_a, loc) {
-                emit_poly_tris(poly, t.normal, flip, t.tag_idx, t.lineage, t.mat_id, from_b, &mut out_tris);
+                emit_poly_tris(poly, t.normal, flip, t.tag_idx, t.lineage, t.mat_id, t.crease_encode, from_b, &mut out_tris);
             }
         }
     }
@@ -896,9 +947,10 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
         }
     }
 
+    let mixed_crease = a.has_custom_normals() || b.has_custom_normals();
     let mut tag_table: Vec<SmallVec<[String; 2]>> = Vec::with_capacity(16);
-    let tris_a = extract_tris(a, None, &[], &mut tag_table);
-    let tris_b = extract_tris(b, b_tag, &b_mat_remap, &mut tag_table);
+    let tris_a = extract_tris(a, None, &[], mixed_crease, &mut tag_table);
+    let tris_b = extract_tris(b, b_tag, &b_mat_remap, mixed_crease, &mut tag_table);
     if tris_a.is_empty() {
         let collapsed = !a.faces.is_empty();
         let m = match op {
@@ -950,6 +1002,12 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
 
     let (mut m, bad, surviving_b) = assemble_clean_mesh(out_tris, &tag_table, op_id);
     m.materials = merged_mats;
+    if a.smooth_angle_deg == b.smooth_angle_deg {
+        m.smooth_angle_deg = a.smooth_angle_deg;
+    } else if a.smooth_angle_deg.is_some() && !b.has_custom_normals() {
+        m.smooth_angle_deg = a.smooth_angle_deg;
+    }
+    m.weighted_normals = a.weighted_normals || b.weighted_normals;
     let collapsed = kept_b_before > 0 && surviving_b == 0;
     (m, bad, collapsed)
 }
@@ -967,6 +1025,7 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, marker);
         f.tags = tag_table[ot.tag_idx as usize].clone();
         f.mat_id = ot.mat_id;
+        f.crease_encode = ot.crease_encode;
         m.faces.push(f);
     }
 

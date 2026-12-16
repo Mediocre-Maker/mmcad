@@ -14,7 +14,7 @@ use crate::mesh::{edge_key, Face, PolyMesh};
 use crate::primitives::make_extrude_2d;
 use crate::selector::{EdgeSelector, FaceSelector};
 use smallvec::{smallvec, SmallVec};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
 /// Extrude selected faces along their average normal (or explicit offset vector),
@@ -47,13 +47,17 @@ pub fn extrude_faces(
     let mut out = mesh.clone();
     // Collect boundary directed edges of the selected region
     let mut sel_dir_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut sel_edge_props: BTreeMap<(usize, usize), (u16, u16)> = BTreeMap::new();
     let mut sel_verts: BTreeSet<usize> = BTreeSet::new();
     for &fi in &selected {
-        let fv = &mesh.faces[fi].verts;
+        let f = &mesh.faces[fi];
+        let fv = &f.verts;
         let n = fv.len();
         for i in 0..n {
+            let e = (fv[i], fv[(i + 1) % n]);
             sel_verts.insert(fv[i]);
-            sel_dir_edges.insert((fv[i], fv[(i + 1) % n]));
+            sel_dir_edges.insert(e);
+            sel_edge_props.insert(e, (f.mat_id, f.crease_encode));
         }
     }
 
@@ -78,7 +82,11 @@ pub fn extrude_faces(
         if !sel_dir_edges.contains(&(v, u)) {
             let nu = dup_map[u];
             let nv = dup_map[v];
-            out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+            let wfi = out.add_face(smallvec![u, v, nv, nu], op_id, Some("wall"));
+            if let Some(&(mat_id, crease_encode)) = sel_edge_props.get(&(u, v)) {
+                out.faces[wfi].mat_id = mat_id;
+                out.faces[wfi].crease_encode = crease_encode;
+            }
         }
     }
 
@@ -240,6 +248,7 @@ pub fn inset_faces(
                 Some("rim"),
             );
             out.faces[rfi].mat_id = f.mat_id;
+            out.faces[rfi].crease_encode = f.crease_encode;
         }
         // Inner face
         let mut inner_tags = f.tags.clone();
@@ -248,6 +257,7 @@ pub fn inset_faces(
         }
         let ifi = out.add_face_with_tags(inner_verts, op_id, Some(f.lineage), &inner_tags);
         out.faces[ifi].mat_id = f.mat_id;
+        out.faces[ifi].crease_encode = f.crease_encode;
     }
     out.ensure_outward_winding();
     Ok(out)
@@ -255,7 +265,8 @@ pub fn inset_faces(
 
 /// Exact polyhedral edge bevel supporting:
 /// - Vertical edges on box/prismatic solids (exact circular corner fillet with `segments`)
-/// - Top / bottom / outer rim edges on boxes, prisms, and cylinders (exact chamfer/fillet profile)
+/// - Top / bottom / outer rim edges on boxes, prisms, and cylinders (exact chamfer/fillet profile,
+///   with optional bevel slope `angle_deg` relative to the horizontal plane)
 /// - General sharp-edge bevels on arbitrary convex/manifold polyhedra.
 pub fn bevel_edges(
     mesh: &PolyMesh,
@@ -264,8 +275,25 @@ pub fn bevel_edges(
     segments: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    bevel_edges_with_angle(mesh, sel, width, segments, None, op_id)
+}
+
+/// Polyhedral edge bevel with optional explicit chamfer slope angle (`angle_deg` in `10..=80`).
+pub fn bevel_edges_with_angle(
+    mesh: &PolyMesh,
+    sel: &EdgeSelector,
+    width: f64,
+    segments: usize,
+    angle_deg: Option<f64>,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if !width.is_finite() || width < 0.0 {
         return Err(format!("bevel width must be finite and non-negative (got {width})"));
+    }
+    if let Some(ang) = angle_deg {
+        if !ang.is_finite() || !(10.0..=80.0).contains(&ang) {
+            return Err(format!("bevel angle must be in 10..=80 degrees (got {ang})"));
+        }
     }
     if width <= 1e-7 {
         return Ok(mesh.clone());
@@ -290,7 +318,7 @@ pub fn bevel_edges(
     ) {
         let do_top = matches!(sel, EdgeSelector::TopRim | EdgeSelector::OuterRim);
         let do_bot = matches!(sel, EdgeSelector::BottomRim | EdgeSelector::OuterRim);
-        if let Some(beveled) = try_bevel_z_rims(mesh, width, segments, do_top, do_bot, op_id) {
+        if let Some(beveled) = try_bevel_z_rims(mesh, width, segments, angle_deg, do_top, do_bot, op_id) {
             return Ok(beveled);
         }
     }
@@ -526,6 +554,15 @@ fn try_bevel_vertical_prism(
                     make_extrude_2d_with_holes(&outer_r, &holes_r, z0, z1, op_id).ok()?
                 };
                 res.materials = mesh.materials.clone();
+                res.smooth_angle_deg = mesh.smooth_angle_deg;
+                res.weighted_normals = mesh.weighted_normals;
+                if let Some(f0) = mesh.faces.first() {
+                    let (mid, cc) = (f0.mat_id, f0.crease_encode);
+                    for f in &mut res.faces {
+                        f.mat_id = mid;
+                        f.crease_encode = cc;
+                    }
+                }
                 res.tag_all_faces("bevel");
                 return Some(res);
             }
@@ -847,21 +884,27 @@ fn push_bevel_end_rings(
     poly: &[(f64, f64)],
     z_end: f64,
     w: f64,
+    tan_slope: f64,
     is_top: bool,
     segments: usize,
     out: &mut Vec<(Vec<(f64, f64)>, f64, &'static str)>,
 ) {
+    let dz_total = w * tan_slope;
     for s in 0..=segments {
         let t = (s as f64) / (segments as f64);
         let (ins, dz) = if segments == 1 {
-            if is_top { (w * t, w * (1.0 - t)) } else { (w * (1.0 - t), w * t) }
+            if is_top {
+                (w * t, dz_total * (1.0 - t))
+            } else {
+                (w * (1.0 - t), dz_total * t)
+            }
         } else {
             let a = t * PI * 0.5;
             let (sa, ca) = crate::det_math::sin_cos(a);
             if is_top {
-                (w * (1.0 - ca), w * (1.0 - sa))
+                (w * (1.0 - ca), dz_total * (1.0 - sa))
             } else {
-                (w * (1.0 - sa), w * (1.0 - ca))
+                (w * (1.0 - sa), dz_total * (1.0 - ca))
             }
         };
         let z = if is_top { z_end - dz } else { z_end + dz };
@@ -895,6 +938,7 @@ fn try_bevel_z_rims(
     mesh: &PolyMesh,
     width: f64,
     segments: usize,
+    angle_deg: Option<f64>,
     do_top: bool,
     do_bot: bool,
     op_id: u32,
@@ -906,6 +950,11 @@ fn try_bevel_z_rims(
     if h < 1e-9 {
         return None;
     }
+    let tan_slope = angle_deg
+        .map(|d| crate::det_math::tan(crate::det_math::to_radians(d.clamp(10.0, 80.0))))
+        .unwrap_or(1.0);
+    let rep_mat = mesh.faces.first().map(|f| f.mat_id).unwrap_or(0);
+    let rep_crease = mesh.faces.first().map(|f| f.crease_encode).unwrap_or(0);
     let z_tol = (1e-4 * h).max(1e-9);
     let xy_tol = (1e-5 * bb.size().x.max(bb.size().y)).max(1e-9);
     let top_faces: Vec<usize> = (0..mesh.faces.len())
@@ -934,16 +983,19 @@ fn try_bevel_z_rims(
             let top_xy_max = max_safe_poly_inset(&existing[k - 1].0);
 
             let (w_bot, w_top) = if k == 2 && do_top && do_bot {
-                let w = width.min(h * 0.45).min(bot_xy_max).min(top_xy_max);
+                let w = width
+                    .min((h * 0.45) / tan_slope)
+                    .min(bot_xy_max)
+                    .min(top_xy_max);
                 (w, w)
             } else {
-                let wb = width.min(bot_avail * 0.9).min(bot_xy_max);
-                let wt = width.min(top_avail * 0.9).min(top_xy_max);
+                let wb = width.min((bot_avail * 0.9) / tan_slope).min(bot_xy_max);
+                let wt = width.min((top_avail * 0.9) / tan_slope).min(top_xy_max);
                 (wb, wt)
             };
 
             if do_bot && bot_is_vert && w_bot > 1e-7 {
-                push_bevel_end_rings(&existing[0].0, z0, w_bot, false, segments, &mut final_rings);
+                push_bevel_end_rings(&existing[0].0, z0, w_bot, tan_slope, false, segments, &mut final_rings);
             } else {
                 final_rings.push((existing[0].0.clone(), existing[0].1, "side"));
             }
@@ -958,7 +1010,7 @@ fn try_bevel_z_rims(
             }
 
             if do_top && top_is_vert && w_top > 1e-7 {
-                push_bevel_end_rings(&existing[k - 1].0, z1, w_top, true, segments, &mut final_rings);
+                push_bevel_end_rings(&existing[k - 1].0, z1, w_top, tan_slope, true, segments, &mut final_rings);
             } else {
                 let tag = if is_same_xy(&existing[k - 2].0, &existing[k - 1].0) {
                     "side"
@@ -972,6 +1024,8 @@ fn try_bevel_z_rims(
 
             let mut m = PolyMesh::new();
             m.materials = mesh.materials.clone();
+            m.smooth_angle_deg = mesh.smooth_angle_deg;
+            m.weighted_normals = mesh.weighted_normals;
             let mut rings: Vec<Vec<usize>> = Vec::with_capacity(clean_rings.len());
             for (p2, z, _) in &clean_rings {
                 let mut ring = Vec::with_capacity(n);
@@ -982,20 +1036,26 @@ fn try_bevel_z_rims(
             }
 
             let bot_rev: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
-            m.add_face(bot_rev, op_id, Some("bottom"));
+            let bfi = m.add_face(bot_rev, op_id, Some("bottom"));
+            m.faces[bfi].mat_id = rep_mat;
+            m.faces[bfi].crease_encode = rep_crease;
             for i in 0..(rings.len() - 1) {
                 let tag = clean_rings[i + 1].2;
                 for j in 0..n {
                     let nj = (j + 1) % n;
-                    m.add_face(
+                    let sfi = m.add_face(
                         smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
                         op_id,
                         Some(tag),
                     );
+                    m.faces[sfi].mat_id = rep_mat;
+                    m.faces[sfi].crease_encode = rep_crease;
                 }
             }
             let top_f: SmallVec<[usize; 4]> = rings.last().unwrap().iter().copied().collect();
-            m.add_face(top_f, op_id, Some("top"));
+            let tfi = m.add_face(top_f, op_id, Some("top"));
+            m.faces[tfi].mat_id = rep_mat;
+            m.faces[tfi].crease_encode = rep_crease;
             m.ensure_outward_winding();
             return Some(m);
         }
@@ -1015,7 +1075,11 @@ fn try_bevel_z_rims(
     for hole in &holes {
         hole_cap = hole_cap.min(max_safe_hole_expand(hole));
     }
-    let h_cap = if do_top && do_bot { h * 0.45 } else { h * 0.9 };
+    let h_cap = if do_top && do_bot {
+        (h * 0.45) / tan_slope
+    } else {
+        (h * 0.9) / tan_slope
+    };
     let w_safe = width
         .min(h_cap)
         .min(max_safe_poly_inset(&outer))
@@ -1028,12 +1092,12 @@ fn try_bevel_z_rims(
     let build_stack = |loop_2d: &[(f64, f64)]| -> Vec<(Vec<(f64, f64)>, f64, &str)> {
         let mut stack: Vec<(Vec<(f64, f64)>, f64, &str)> = Vec::new();
         if do_bot {
-            push_bevel_end_rings(loop_2d, z0, w_safe, false, segments, &mut stack);
+            push_bevel_end_rings(loop_2d, z0, w_safe, tan_slope, false, segments, &mut stack);
         } else {
             stack.push((loop_2d.to_vec(), z0, "side"));
         }
         if do_top {
-            push_bevel_end_rings(loop_2d, z1, w_safe, true, segments, &mut stack);
+            push_bevel_end_rings(loop_2d, z1, w_safe, tan_slope, true, segments, &mut stack);
         } else {
             stack.push((loop_2d.to_vec(), z1, "side"));
         }
@@ -1053,6 +1117,8 @@ fn try_bevel_z_rims(
 
     let mut m = PolyMesh::new();
     m.materials = mesh.materials.clone();
+    m.smooth_angle_deg = mesh.smooth_angle_deg;
+    m.weighted_normals = mesh.weighted_normals;
     let add_stack = |m: &mut PolyMesh, stack: &[(Vec<(f64, f64)>, f64, &str)], wall_tag: &str| -> Vec<Vec<usize>> {
         let mut rings = Vec::with_capacity(stack.len());
         for (pts, z, _) in stack {
@@ -1067,11 +1133,13 @@ fn try_bevel_z_rims(
             let tag = if stack[i + 1].2 == "bevel" { "bevel" } else { wall_tag };
             for j in 0..n {
                 let nj = (j + 1) % n;
-                m.add_face(
+                let sfi = m.add_face(
                     smallvec![rings[i][j], rings[i][nj], rings[i + 1][nj], rings[i + 1][j]],
                     op_id,
                     Some(tag),
                 );
+                m.faces[sfi].mat_id = rep_mat;
+                m.faces[sfi].crease_encode = rep_crease;
             }
         }
         rings
@@ -1094,10 +1162,14 @@ fn try_bevel_z_rims(
         &top_hole_ids,
     );
     for [a, b, c] in bot_tris {
-        m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+        let fi = m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+        m.faces[fi].mat_id = rep_mat;
+        m.faces[fi].crease_encode = rep_crease;
     }
     for [a, b, c] in top_tris {
-        m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        let fi = m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        m.faces[fi].mat_id = rep_mat;
+        m.faces[fi].crease_encode = rep_crease;
     }
 
     m.ensure_outward_winding();
@@ -1181,6 +1253,8 @@ fn bevel_general_polyhedron(
         let w = width * scale;
         let mut out = PolyMesh::new();
         out.materials = mesh.materials.clone();
+        out.smooth_angle_deg = mesh.smooth_angle_deg;
+        out.weighted_normals = mesh.weighted_normals;
         let mut unaffected_map = vec![usize::MAX; nv];
         for (vi, &p) in mesh.verts.iter().enumerate() {
             if !affected_verts[vi] {
@@ -1224,6 +1298,7 @@ fn bevel_general_polyhedron(
             }
             let nfi = out.add_face_with_tags(new_fv, op_id, Some(f.lineage), &f.tags);
             out.faces[nfi].mat_id = f.mat_id;
+            out.faces[nfi].crease_encode = f.crease_encode;
         }
 
         let get_v = |pid: usize, orig_v: usize| -> Option<usize> {
@@ -1272,7 +1347,9 @@ fn bevel_general_polyhedron(
                     quad.pop();
                 }
                 if quad.len() >= 3 {
-                    out.add_face(quad, op_id, Some("bevel"));
+                    let bfi = out.add_face(quad, op_id, Some("bevel"));
+                    out.faces[bfi].mat_id = mesh.faces[f0].mat_id;
+                    out.faces[bfi].crease_encode = mesh.faces[f0].crease_encode;
                 }
             }
         }
@@ -1313,7 +1390,11 @@ fn bevel_general_polyhedron(
                 }
             }
             if poly.len() >= 3 {
-                out.add_face(poly, op_id, Some("bevel_corner"));
+                let cfi = out.add_face(poly, op_id, Some("bevel_corner"));
+                if let Some(&pid0) = pids.first() {
+                    out.faces[cfi].mat_id = mesh.faces[pid0].mat_id;
+                    out.faces[cfi].crease_encode = mesh.faces[pid0].crease_encode;
+                }
             }
         }
 
@@ -1452,6 +1533,8 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     let n_edges = edge_keys.len();
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     out.verts.reserve(n_verts + n_faces + n_edges);
     out.faces.reserve(n_faces * 4);
 
@@ -1512,6 +1595,7 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             let mut nf = Face::new(smallvec![v_curr, e_next, fp_idx, e_prev], f.lineage, op_id);
             nf.tags = f.tags.clone();
             nf.mat_id = f.mat_id;
+            nf.crease_encode = f.crease_encode;
             out.faces.push(nf);
         }
     }
@@ -1751,11 +1835,11 @@ pub fn decimate_mesh(
     let ratio = target_ratio.clamp(0.05, 1.0);
     // Triangulate into working mesh
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    let mut tris: Vec<([usize; 3], u16, SmallVec<[String; 2]>)> = Vec::new();
+    let mut tris: Vec<([usize; 3], u16, u16, SmallVec<[String; 2]>)> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face(fi) {
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.tags.clone()));
+                tris.push((tri, f.mat_id, f.crease_encode, f.tags.clone()));
             }
         }
     }
@@ -1796,7 +1880,7 @@ pub fn decimate_mesh(
     let mut alive_tri = vec![true; tris.len()];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _)) in tris.iter().enumerate() {
+    for (ti, (t, _, _, _)) in tris.iter().enumerate() {
         let p0 = verts[t[0]];
         let p1 = verts[t[1]];
         let p2 = verts[t[2]];
@@ -1890,7 +1974,7 @@ pub fn decimate_mesh(
     let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
-    for (t, _, _) in &tris {
+    for (t, _, _, _) in &tris {
         for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let e = if a < b { (a, b) } else { (b, a) };
             if seen_edges.insert(e) {
@@ -2008,8 +2092,10 @@ pub fn decimate_mesh(
     // Compact live vertices and triangles into output PolyMesh
     let mut out = PolyMesh::new();
     out.materials = mesh.materials.clone();
+    out.smooth_angle_deg = mesh.smooth_angle_deg;
+    out.weighted_normals = mesh.weighted_normals;
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, tags)) in tris.into_iter().enumerate() {
+    for (ti, (t, mat_id, crease_encode, tags)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
         let mut nv = SmallVec::<[usize; 4]>::new();
         for vi in t {
@@ -2025,6 +2111,7 @@ pub fn decimate_mesh(
         }
         let fi = out.add_face(nv, op_id, None);
         out.faces[fi].mat_id = mat_id;
+        out.faces[fi].crease_encode = crease_encode;
         out.faces[fi].tags = tags;
     }
     out.ensure_outward_winding();

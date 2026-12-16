@@ -71,7 +71,8 @@ EOF
 | `torus(R, r)` | Major radius `R`, tube radius `r` |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube |
 | `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` | Watertight involute spur gear (`bore` diameter, pitch-circle `backlash` thinning, centered in Z) |
-| `extrude2d([(x,y), ...], z0, z1)` | Extrude closed 2D polygon |
+| `extrude2d([(x,y), ...], z0, z1, bevel=)` | Extrude closed 2D polygon (optional `bevel='diamond'\|'hex'\|'wedge'\|'chisel'`) |
+| `bevel_extrude(pts, z0, z1, mode='diamond', angle=36)` | Watertight 3D ridge/hex/wedge/chisel bevel extrusion (`dir=` for cutting edge) |
 | `revolve([(r,z), ...], segs=32)` | Lathe profile around Z (auto-closes at `r=0`) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
@@ -83,7 +84,8 @@ EOF
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
 - **Features:**
-  - `bevel(edges, w, segs=1)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (never guess integer edge indices).
+  - `bevel(edges, w, segs=1, angle=)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (`angle` in `10..=80` deg).
+  - `crease(angle=35, weighted=true)` | `smooth(angle=35)` | `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB.
   - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` | `inset(faces, amt, depth=0)` — face selectors: `top`, `bottom`, `sides`, `all`.
@@ -158,6 +160,23 @@ _pad = tufts(shape="pad", lobes=4, w=0.65, h=0.22, detail=1, seed=42)
   | shade("canopy", color=(0.12, 0.29, 0.14), accent=(0.30, 0.50, 0.24), seed=42)
 _canopy = place(_pad, tips(_tree), offset=-0.04, upright=0.85, seed=42)
 crag = merge([_rock, _tree, _canopy]) | align_z0(0) | intent("organic_socket_assembly") | bake(128)
+```
+
+### Multi-PBR Beveled Hard-Surface Prop (`bevel_extrude` + Split Normals + 512 PNG Atlas)
+```forma
+units(m)
+_blade = bevel_extrude([(-0.08, 0.0), (0.08, 0.0), (0.0, 0.45)], z0=-0.03, z1=0.03, mode="diamond", angle=36)
+  | rot(90, 0, 0) | move(0, 0, 1.35)
+  | crease(32)
+  | shade("steel", name="forged_steel", metallic=0.85, roughness=0.22, edge_accent=0.75)
+_collar = cyl(0.09, 0.14, segs=16, z0=0.92)
+  | bevel(top_rim, 0.02, angle=38)
+  | crease(32)
+  | shade("bronze", name="cast_bronze", metallic=0.84, roughness=0.24)
+_shaft = cyl(0.055, 0.90, segs=16, z0=0.0)
+  | crease(45)
+  | shade("wood", name="hardwood", metallic=0.0, roughness=0.72)
+spear = merge([_shaft, _collar, _blade]) | align_z0(0) | bake(128)
 ```
 
 ---

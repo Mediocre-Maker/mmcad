@@ -35,6 +35,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         for tri in mesh.triangulate_face(fi) {
             let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
+            cur.faces[nf].crease_encode = f.crease_encode;
             cur.faces[nf].tags = f.tags.clone();
         }
     }
@@ -75,6 +76,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
                 let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
                 next.faces[nf].mat_id = f.mat_id;
+                next.faces[nf].crease_encode = f.crease_encode;
                 next.faces[nf].tags = f.tags.clone();
             }
         }
@@ -432,6 +434,7 @@ pub fn solidify_mesh(
             }
             let ofi = out.add_face(ov, op_id, Some("outer"));
             out.faces[ofi].mat_id = f.mat_id;
+            out.faces[ofi].crease_encode = f.crease_encode;
             for t in &f.tags {
                 out.faces[ofi].add_tag(t.clone());
             }
@@ -440,6 +443,7 @@ pub fn solidify_mesh(
             iv.reverse();
             let ifi = out.add_face(iv, op_id, Some("cavity"));
             out.faces[ifi].mat_id = f.mat_id;
+            out.faces[ifi].crease_encode = f.crease_encode;
             patch_inner_fis.push(ifi);
 
             if orig_n.len_sq() > 1e-12 {
@@ -464,6 +468,7 @@ pub fn solidify_mesh(
 
         let rep0 = &mesh.faces[keep_faces[patch[0]]];
         let rep_mat = rep0.mat_id;
+        let rep_crease = rep0.crease_encode;
         let rep_tags = rep0.tags.clone();
 
         if outer_bad {
@@ -480,6 +485,7 @@ pub fn solidify_mesh(
             for t in new_tris {
                 let nfi = out.add_face(SmallVec::from_slice(&t), op_id, Some("outer"));
                 out.faces[nfi].mat_id = rep_mat;
+                out.faces[nfi].crease_encode = rep_crease;
                 for tg in &rep_tags {
                     out.faces[nfi].add_tag(tg.clone());
                 }
@@ -499,6 +505,7 @@ pub fn solidify_mesh(
             for t in new_tris {
                 let nfi = out.add_face(SmallVec::from_slice(&t), op_id, Some("cavity"));
                 out.faces[nfi].mat_id = rep_mat;
+                out.faces[nfi].crease_encode = rep_crease;
             }
         }
     }

@@ -226,6 +226,27 @@ impl Scene {
         crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
     }
 
+    pub fn render_preview_with_opts(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        size: usize,
+        opts: crate::render::RenderOpts,
+    ) -> Result<(), SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::render_view_png_with_opts(&mesh, path, size, opts).map_err(SceneError::OpFailed)
+    }
+
+    pub fn render_preview_bytes_with_opts(
+        &self,
+        part_opt: Option<&str>,
+        size: usize,
+        opts: crate::render::RenderOpts,
+    ) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::render::render_view_png_bytes_with_opts(&mesh, size, opts).map_err(SceneError::OpFailed)
+    }
+
     /// Render ALL live public scene parts composited together into PNG bytes.
     pub fn render_scene_preview_bytes(
         &self,
@@ -234,6 +255,16 @@ impl Scene {
     ) -> Result<Vec<u8>, SceneError> {
         let mesh = self.all_parts_merged()?;
         crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Render ALL live public scene parts composited together with camera `RenderOpts` into PNG bytes.
+    pub fn render_scene_preview_bytes_with_opts(
+        &self,
+        size: usize,
+        opts: crate::render::RenderOpts,
+    ) -> Result<Vec<u8>, SceneError> {
+        let mesh = self.all_parts_merged()?;
+        crate::render::render_view_png_bytes_with_opts(&mesh, size, opts).map_err(SceneError::OpFailed)
     }
 
     /// Render ALL live public scene parts composited together into a PNG file.
@@ -245,6 +276,17 @@ impl Scene {
     ) -> Result<(), SceneError> {
         let mesh = self.all_parts_merged()?;
         crate::render::render_view_png(&mesh, path, size, view).map_err(SceneError::OpFailed)
+    }
+
+    /// Render ALL live public scene parts composited together with camera `RenderOpts` into a PNG file.
+    pub fn render_scene_preview_with_opts(
+        &self,
+        path: &Path,
+        size: usize,
+        opts: crate::render::RenderOpts,
+    ) -> Result<(), SceneError> {
+        let mesh = self.all_parts_merged()?;
+        crate::render::render_view_png_with_opts(&mesh, path, size, opts).map_err(SceneError::OpFailed)
     }
 
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {

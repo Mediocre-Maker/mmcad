@@ -4,7 +4,7 @@
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -67,7 +67,7 @@ struct GltfMatEntry {
 #[derive(Default)]
 struct GltfMaterialRegistry {
     entries: Vec<GltfMatEntry>,
-    dedup: BTreeMap<(String, [u32; 6]), usize>,
+    dedup: BTreeMap<(String, Option<usize>, [u32; 6]), usize>,
     used_names: BTreeSet<String>,
     warnings: Vec<String>,
     images: Vec<(usize, &'static str)>,
@@ -96,13 +96,28 @@ impl GltfMaterialRegistry {
         }
     }
 
-    fn register(&mut self, mat: &Material) -> usize {
-        let lin = srgb_rgba_to_linear(mat.color);
-        let metallic = mat.metallic.clamp(0.0, 1.0);
-        let roughness = mat.roughness.clamp(0.0, 1.0);
-        let fbits = |v: f32| if v == 0.0 { 0u32 } else { v.to_bits() };
+    fn alloc_texture(&mut self, bv_idx: usize) -> usize {
+        let img_idx = self.images.len();
+        self.images.push((bv_idx, "image/png"));
+        let tex_idx = self.textures.len();
+        self.textures.push((0, img_idx));
+        tex_idx
+    }
+
+    fn register_internal(
+        &mut self,
+        name: &str,
+        lin: [f32; 4],
+        metallic: f32,
+        roughness: f32,
+        tex_idx: Option<usize>,
+    ) -> usize {
+        let metallic = metallic.clamp(0.0, 1.0);
+        let roughness = roughness.clamp(0.0, 1.0);
+        let fbits = |v: f32| if v == 0.0 { 0u32 } else { crate::det_math::canon_f32(v).to_bits() };
         let key = (
-            mat.name.clone(),
+            name.to_string(),
+            tex_idx,
             [
                 fbits(lin[0]),
                 fbits(lin[1]),
@@ -115,34 +130,36 @@ impl GltfMaterialRegistry {
         if let Some(&slot) = self.dedup.get(&key) {
             return slot;
         }
-        let emit_name = self.unique_name(&mat.name);
+        let emit_name = self.unique_name(name);
         let slot = self.entries.len();
         self.entries.push(GltfMatEntry {
             name: emit_name,
             col: lin,
             metallic,
             roughness,
-            tex_idx: None,
+            tex_idx,
         });
         self.dedup.insert(key, slot);
         slot
     }
 
-    fn register_textured(&mut self, name: &str, metallic: f32, roughness: f32, bv_idx: usize) -> usize {
-        let img_idx = self.images.len();
-        self.images.push((bv_idx, "image/png"));
-        let tex_idx = self.textures.len();
-        self.textures.push((0, img_idx));
-        let emit_name = self.unique_name(name);
-        let slot = self.entries.len();
-        self.entries.push(GltfMatEntry {
-            name: emit_name,
-            col: [1.0, 1.0, 1.0, 1.0],
-            metallic: metallic.clamp(0.0, 1.0),
-            roughness: roughness.clamp(0.0, 1.0),
-            tex_idx: Some(tex_idx),
-        });
-        slot
+    fn register(&mut self, mat: &Material) -> usize {
+        let lin = srgb_rgba_to_linear(mat.color);
+        self.register_internal(&mat.name, lin, mat.metallic, mat.roughness, None)
+    }
+
+    fn register_with_texture(&mut self, mat: &Material, tex_idx: usize) -> usize {
+        self.register_internal(&mat.name, [1.0, 1.0, 1.0, 1.0], mat.metallic, mat.roughness, Some(tex_idx))
+    }
+
+    fn register_with_texture_params(
+        &mut self,
+        name: &str,
+        metallic: f32,
+        roughness: f32,
+        tex_idx: usize,
+    ) -> usize {
+        self.register_internal(name, [1.0, 1.0, 1.0, 1.0], metallic, roughness, Some(tex_idx))
     }
 }
 
@@ -390,7 +407,7 @@ fn encode_glb_mesh_data(
         }
     };
 
-    let has_mats = baked_tex.is_none() && !mesh.materials.is_empty();
+    let has_mats = !mesh.materials.is_empty();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
@@ -408,8 +425,8 @@ fn encode_glb_mesh_data(
     let mut uv_max = [f64::NEG_INFINITY; 2];
 
     let use_weld =
-        force_weld || mesh.smooth_angle_deg.is_some() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut vert_cache: HashMap<([i64; 3], [i32; 3], [i32; 2]), u32> = HashMap::new();
+        force_weld || mesh.has_custom_normals() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
+    let mut vert_cache: BTreeMap<([u32; 3], [u32; 3], [u32; 2]), u32> = BTreeMap::new();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
@@ -423,7 +440,17 @@ fn encode_glb_mesh_data(
                 let vi = f.verts[ci];
                 let v = mesh.verts[vi];
                 let p = conv_pos_f64(v);
-                let n = conv_dir_f64(cn[ci]);
+                let n_raw = conv_dir_f64(cn[ci]);
+                let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
+                let n = if n_len > 1e-15 {
+                    [
+                        crate::det_math::canon_f64(n_raw[0] / n_len),
+                        crate::det_math::canon_f64(n_raw[1] / n_len),
+                        crate::det_math::canon_f64(n_raw[2] / n_len),
+                    ]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
                 let uv_f32 = if has_face_uvs {
                     [
                         crate::det_math::canon_f32(f.uvs[ci][0]),
@@ -442,21 +469,20 @@ fn encode_glb_mesh_data(
                     uv_max[k] = uv_max[k].max(uv[k]);
                 }
                 if use_weld {
+                    let pf = [
+                        crate::det_math::canon_f32(p[0] as f32),
+                        crate::det_math::canon_f32(p[1] as f32),
+                        crate::det_math::canon_f32(p[2] as f32),
+                    ];
+                    let nf = [
+                        crate::det_math::canon_f32(n[0] as f32),
+                        crate::det_math::canon_f32(n[1] as f32),
+                        crate::det_math::canon_f32(n[2] as f32),
+                    ];
                     let key = (
-                        [
-                            (p[0] * 1e6).round() as i64,
-                            (p[1] * 1e6).round() as i64,
-                            (p[2] * 1e6).round() as i64,
-                        ],
-                        [
-                            (n[0] * 1e4).round() as i32,
-                            (n[1] * 1e4).round() as i32,
-                            (n[2] * 1e4).round() as i32,
-                        ],
-                        [
-                            (uv[0] * 1e5).round() as i32,
-                            (uv[1] * 1e5).round() as i32,
-                        ],
+                        [pf[0].to_bits(), pf[1].to_bits(), pf[2].to_bits()],
+                        [nf[0].to_bits(), nf[1].to_bits(), nf[2].to_bits()],
+                        [uv_f32[0].to_bits(), uv_f32[1].to_bits()],
                     );
                     let idx = *vert_cache.entry(key).or_insert_with(|| {
                         let id = positions.len() as u32;
@@ -598,14 +624,14 @@ fn encode_glb_mesh_data(
         (pos_acc, nrm_acc, uv_acc, 1.0)
     };
 
-    let tex_mat_slot = if let Some(tex) = baked_tex {
+    let shared_tex_info = if let Some(tex) = baked_tex {
         while bin.len() % 4 != 0 {
             bin.push(0);
         }
         let img_off = bin.len();
         bin.extend_from_slice(&tex.png_bytes);
         let img_bv = push_bv(tables, img_off, tex.png_bytes.len(), 0, 0);
-        Some(mat_reg.register_textured("baked_pbr", tex.metallic, tex.roughness, img_bv))
+        Some((mat_reg.alloc_texture(img_bv), tex.metallic, tex.roughness))
     } else {
         None
     };
@@ -638,7 +664,12 @@ fn encode_glb_mesh_data(
             prims_json,
             "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}}},\"indices\":{iacc},\"mode\":4"
         );
-        if let Some(mslot) = tex_mat_slot {
+        if let Some((tex_idx, fallback_m, fallback_r)) = shared_tex_info {
+            let mslot = if has_mats {
+                mat_reg.register_with_texture(&mesh.materials[gid], tex_idx)
+            } else {
+                mat_reg.register_with_texture_params("baked_pbr", fallback_m, fallback_r, tex_idx)
+            };
             let _ = write!(prims_json, ",\"material\":{mslot}");
         } else if has_mats {
             let mslot = mat_reg.register(&mesh.materials[gid]);
@@ -863,7 +894,7 @@ pub fn write_scene_glb_bytes_with_opts(
     let mut mat_reg = GltfMaterialRegistry::default();
     let mut meshes_json = String::new();
     let mut mesh_count = 0usize;
-    let mut mesh_ptr_map: HashMap<usize, (usize, [f64; 3], f64)> = HashMap::new();
+    let mut mesh_ptr_map: BTreeMap<usize, (usize, [f64; 3], f64)> = BTreeMap::new();
     let mut nodes_json = String::new();
     let mut node_count = 0usize;
 

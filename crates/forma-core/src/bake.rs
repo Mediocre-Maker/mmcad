@@ -23,18 +23,28 @@ pub enum ShadeMode {
     Canopy,
     Foliage,
     Noise,
+    Steel,
+    Wood,
+    Bronze,
+    Stone,
 }
 
 impl ShadeMode {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "strata" | "rock" | "stone" => Ok(Self::Strata),
-            "bark" | "wood" | "trunk" => Ok(Self::Bark),
+            "strata" | "rock" => Ok(Self::Strata),
+            "bark" | "trunk" => Ok(Self::Bark),
             "canopy" | "pad" | "leaves" => Ok(Self::Canopy),
             "foliage" | "tufts" | "grass" | "moss" => Ok(Self::Foliage),
             "noise" | "fbm" | "mottle" => Ok(Self::Noise),
+            "steel" | "damascus" | "forged_steel" | "brushed_steel" | "iron" | "blade" => {
+                Ok(Self::Steel)
+            }
+            "wood" | "hardwood" | "timber" | "shaft" => Ok(Self::Wood),
+            "bronze" | "gold" | "brass" | "gilded" | "copper" => Ok(Self::Bronze),
+            "stone" | "carved_stone" | "masonry" | "ashlar" | "granite" => Ok(Self::Stone),
             other => Err(format!(
-                "unknown shade mode '{other}' (supported: strata, bark, canopy, foliage, noise)"
+                "unknown shade mode '{other}' (supported: strata, bark, canopy, foliage, noise, steel, wood, bronze, stone)"
             )),
         }
     }
@@ -60,6 +70,9 @@ pub struct SpatialShader {
     pub overlay_blend: f64,
     #[serde(default)]
     pub overlay_noise: f64,
+    /// Deterministic topological dihedral ridge/crevice accent strength (`0.0..=1.0`).
+    #[serde(default)]
+    pub edge_accent: f64,
 }
 
 impl SpatialShader {
@@ -71,6 +84,12 @@ impl SpatialShader {
         warp: f64,
         seed: u64,
     ) -> Self {
+        let edge_accent = match mode {
+            ShadeMode::Steel | ShadeMode::Bronze => 0.34,
+            ShadeMode::Stone => 0.28,
+            ShadeMode::Wood => 0.14,
+            _ => 0.0,
+        };
         Self {
             mode,
             base_color,
@@ -83,6 +102,7 @@ impl SpatialShader {
             overlay_min_nz: 0.55,
             overlay_blend: 0.18,
             overlay_noise: 0.16,
+            edge_accent,
         }
     }
 }
@@ -126,8 +146,104 @@ fn smoothstep_range(edge0: f64, edge1: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Compute deterministic signed convex-ridge (`> 0`) / concave-crevice (`< 0`) weights in `[-1, 1]`
+/// per vertex from topological dihedral angles at position-welded vertices.
+pub fn compute_vertex_ridge_cavity(mesh: &PolyMesh) -> Vec<f64> {
+    let nv = mesh.verts.len();
+    let nf = mesh.faces.len();
+    if nv == 0 || nf == 0 {
+        return vec![0.0; nv];
+    }
+    let (welded_pos, v_to_w) = mesh.welded_position_map(1e-8);
+    let nw = welded_pos.len();
+    let mut edge_faces: BTreeMap<(usize, usize), SmallVec<[usize; 2]>> = BTreeMap::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let k = f.verts.len();
+        for i in 0..k {
+            let wu = v_to_w[f.verts[i]];
+            let wv = v_to_w[f.verts[(i + 1) % k]];
+            if wu != wv {
+                let ek = if wu < wv { (wu, wv) } else { (wv, wu) };
+                edge_faces.entry(ek).or_default().push(fi);
+            }
+        }
+    }
+    let fnrm: Vec<Vec3> = (0..nf).map(|fi| mesh.face_normal(fi)).collect();
+    let fc: Vec<Vec3> = (0..nf).map(|fi| mesh.face_centroid(fi)).collect();
+
+    // Accumulate signed dihedral scores above smooth-barrel threshold (~20 deg = 0.35 rad)
+    let mut pos_sum = vec![0.0f64; nw];
+    let mut pos_max = vec![0.0f64; nw];
+    let mut pos_cnt = vec![0u32; nw];
+    let mut neg_sum = vec![0.0f64; nw];
+    let mut neg_min = vec![0.0f64; nw];
+    let mut neg_cnt = vec![0u32; nw];
+
+    for (&(wu, wv), inc) in &edge_faces {
+        if inc.len() != 2 {
+            continue;
+        }
+        let (f0, f1) = (inc[0], inc[1]);
+        if fnrm[f0].len_sq() < 0.5 || fnrm[f1].len_sq() < 0.5 {
+            continue;
+        }
+        let dot = fnrm[f0].dot(fnrm[f1]).clamp(-1.0, 1.0);
+        let ang = det_math::acos(dot);
+        if ang <= 0.35 {
+            continue;
+        }
+        let s = (fnrm[f0] - fnrm[f1]).dot(fc[f0] - fc[f1]);
+        if s.abs() <= 1e-12 {
+            continue;
+        }
+        let mag = ((ang - 0.30) / (0.5 * PI - 0.30)).clamp(0.0, 1.15);
+        if s > 0.0 {
+            for w in [wu, wv] {
+                pos_sum[w] += mag;
+                pos_max[w] = pos_max[w].max(mag);
+                pos_cnt[w] += 1;
+            }
+        } else {
+            let neg = -mag;
+            for w in [wu, wv] {
+                neg_sum[w] += neg;
+                neg_min[w] = neg_min[w].min(neg);
+                neg_cnt[w] += 1;
+            }
+        }
+    }
+
+    let mut w_val = vec![0.0f64; nw];
+    for w in 0..nw {
+        let p = if pos_cnt[w] > 0 {
+            0.55 * pos_max[w] + 0.45 * (pos_sum[w] / pos_cnt[w] as f64)
+        } else {
+            0.0
+        };
+        let n = if neg_cnt[w] > 0 {
+            0.55 * neg_min[w] + 0.45 * (neg_sum[w] / neg_cnt[w] as f64)
+        } else {
+            0.0
+        };
+        w_val[w] = canon_f64((p + n).clamp(-1.0, 1.0));
+    }
+
+    (0..nv).map(|vi| w_val[v_to_w[vi]]).collect()
+}
+
 /// Evaluate a `SpatialShader` at 3D point `p` and outward unit normal `n`, returning sRGB `[0..1]^3`.
 pub fn eval_spatial_shader(sh: &SpatialShader, p: Vec3, n: Vec3) -> [f32; 3] {
+    eval_spatial_shader_with_ridge(sh, p, n, 0.0)
+}
+
+/// Evaluate a `SpatialShader` at 3D point `p`, unit normal `n`, and topological `ridge_cavity` weight
+/// in `[-1, 1]` (convex bevel ridges `> 0`, concave crevices `< 0`), returning sRGB `[0..1]^3`.
+pub fn eval_spatial_shader_with_ridge(
+    sh: &SpatialShader,
+    p: Vec3,
+    n: Vec3,
+    ridge_cavity: f64,
+) -> [f32; 3] {
     let mut rgb = match sh.mode {
         ShadeMode::Strata => {
             let w = sh.warp * fbm_3d(p * (sh.freq * 0.42), 3, 2.05, 0.5, sh.seed ^ 0x1A2B);
@@ -167,6 +283,59 @@ pub fn eval_spatial_shader(sh: &SpatialShader, p: Vec3, n: Vec3) -> [f32; 3] {
             let m = 0.5 + 0.5 * fbm_3d(p * sh.freq, 3, 2.05, 0.5, sh.seed ^ 0xD3E4);
             lerp_rgb(sh.base_color, sh.accent_color, m)
         }
+        ShadeMode::Steel => {
+            let warp_v = sh.warp
+                * fbm_3d(
+                    Vec3::new(p.x * 1.1, p.y * 1.1, p.z * 0.8) * (sh.freq * 0.45),
+                    3,
+                    2.05,
+                    0.5,
+                    sh.seed ^ 0x2468,
+                );
+            let damascus = 0.5
+                + 0.5
+                    * det_math::sin(
+                        (p.x * 3.1 + p.y * 1.7 + p.z * 2.3) * sh.freq + warp_v * 3.6,
+                    );
+            let brush_p = Vec3::new(p.x * 6.5, p.y * 6.5, p.z * 0.65);
+            let brush = 0.5 + 0.5 * fbm_3d(brush_p * sh.freq, 2, 2.1, 0.5, sh.seed ^ 0x468A);
+            let forged_fold = 0.5
+                + 0.5
+                    * ridged_3d(
+                        p * (sh.freq * 0.85) + Vec3::splat(warp_v * 0.45),
+                        3,
+                        2.05,
+                        0.5,
+                        sh.seed ^ 0x1357,
+                    );
+            let t = (damascus * 0.48 + brush * 0.30 + forged_fold * 0.22).clamp(0.0, 1.0);
+            lerp_rgb(sh.base_color, sh.accent_color, t)
+        }
+        ShadeMode::Wood => {
+            let p_grain = Vec3::new(p.x * 5.2, p.y * 5.2, p.z * 0.32);
+            let w = sh.warp * 0.45 * fbm_3d(p_grain * (sh.freq * 0.55), 3, 2.0, 0.5, sh.seed ^ 0x5E6F);
+            let r_cyl = det_math::hypot(p.x, p.y);
+            let rings =
+                0.5 + 0.5 * det_math::sin((r_cyl * 4.5 + p.x * 1.3 + w) * sh.freq * 2.2);
+            let fiber = 0.5 + 0.5 * fbm_3d(p_grain * (sh.freq * 1.8), 3, 2.1, 0.5, sh.seed ^ 0x7A8B);
+            let t = (rings * 0.54 + fiber * 0.46).clamp(0.0, 1.0);
+            lerp_rgb(sh.base_color, sh.accent_color, t)
+        }
+        ShadeMode::Bronze => {
+            let peen = 0.5 + 0.5 * ridged_3d(p * (sh.freq * 1.6), 3, 2.05, 0.52, sh.seed ^ 0x9E37);
+            let sheen = 0.5 + 0.5 * fbm_3d(p * (sh.freq * 0.65), 3, 2.0, 0.5, sh.seed ^ 0xB529);
+            let dir_grad = (0.5 + 0.3 * n.z + 0.2 * n.x).clamp(0.0, 1.0);
+            let t = (peen * 0.36 + sheen * 0.42 + dir_grad * 0.22).clamp(0.0, 1.0);
+            lerp_rgb(sh.base_color, sh.accent_color, t)
+        }
+        ShadeMode::Stone => {
+            let warp_s = sh.warp * 0.5 * fbm_3d(p * (sh.freq * 0.6), 2, 2.0, 0.5, sh.seed ^ 0x3A1F);
+            let block = 0.5 + 0.5 * det_math::sin(p.z * sh.freq * 1.8 + warp_s);
+            let vein = 0.5 + 0.5 * ridged_3d(p * (sh.freq * 1.25), 3, 2.1, 0.5, sh.seed ^ 0x5C3D);
+            let speck = 0.5 + 0.5 * fbm_3d(p * (sh.freq * 4.2), 2, 2.0, 0.5, sh.seed ^ 0x7E5B);
+            let t = (block * 0.30 + vein * 0.42 + speck * 0.28).clamp(0.0, 1.0);
+            lerp_rgb(sh.base_color, sh.accent_color, t)
+        }
     };
 
     if let Some(ov) = sh.overlay_color {
@@ -188,6 +357,26 @@ pub fn eval_spatial_shader(sh: &SpatialShader, p: Vec3, n: Vec3) -> [f32; 3] {
         }
     }
 
+    let edge_sig = (sh.edge_accent * ridge_cavity).clamp(-0.85, 0.85);
+    if edge_sig > 0.005 {
+        let hi = match sh.mode {
+            ShadeMode::Bronze => [0.99f32, 0.89, 0.58],
+            ShadeMode::Wood => [0.72, 0.52, 0.32],
+            ShadeMode::Stone => [0.82, 0.81, 0.78],
+            _ => [0.96, 0.97, 0.99],
+        };
+        rgb = lerp_rgb(rgb, hi, edge_sig);
+    } else if edge_sig < -0.005 {
+        let cav = (-edge_sig).clamp(0.0, 0.80);
+        let lo = match sh.mode {
+            ShadeMode::Bronze => [0.16f32, 0.14, 0.09],
+            ShadeMode::Steel => [0.12, 0.14, 0.18],
+            ShadeMode::Stone => [0.14, 0.14, 0.15],
+            _ => [0.12, 0.09, 0.06],
+        };
+        rgb = lerp_rgb(rgb, lo, cav);
+    }
+
     [
         canon_f32(rgb[0].clamp(0.0, 1.0)),
         canon_f32(rgb[1].clamp(0.0, 1.0)),
@@ -195,60 +384,8 @@ pub fn eval_spatial_shader(sh: &SpatialShader, p: Vec3, n: Vec3) -> [f32; 3] {
     ]
 }
 
-fn rebuild_quantized_materials(
-    mesh: &mut PolyMesh,
-    face_shaders: &[(SpatialShader, f32, f32, String)],
-) {
-    let nf = mesh.faces.len();
-    let mut new_mats: Vec<Material> = Vec::new();
-    let mut bucket_map: BTreeMap<(usize, [u8; 3]), u16> = BTreeMap::new();
-    // Deduplicate unique shaders by index
-    let mut unique_shaders: Vec<(SpatialShader, f32, f32, String)> = Vec::new();
-    let mut mat_to_sh_idx: Vec<usize> = Vec::with_capacity(face_shaders.len());
-    for item in face_shaders {
-        if let Some(pos) = unique_shaders.iter().position(|u| u.0 == item.0 && (u.1 - item.1).abs() < 1e-4 && (u.2 - item.2).abs() < 1e-4) {
-            mat_to_sh_idx.push(pos);
-        } else {
-            mat_to_sh_idx.push(unique_shaders.len());
-            unique_shaders.push(item.clone());
-        }
-    }
-
-    for fi in 0..nf {
-        let orig_mid = (mesh.faces[fi].mat_id as usize).min(mat_to_sh_idx.len().saturating_sub(1));
-        let sh_idx = mat_to_sh_idx[orig_mid];
-        let (ref sh, metallic, roughness, ref base_name) = unique_shaders[sh_idx];
-        let c = mesh.face_centroid(fi);
-        let n = mesh.face_normal(fi);
-        let rgb = eval_spatial_shader(sh, c, n);
-        let q = [
-            (rgb[0] * 14.0).round().clamp(0.0, 14.0) as u8,
-            (rgb[1] * 14.0).round().clamp(0.0, 14.0) as u8,
-            (rgb[2] * 14.0).round().clamp(0.0, 14.0) as u8,
-        ];
-        let mid = *bucket_map.entry((sh_idx, q)).or_insert_with(|| {
-            let id = new_mats.len() as u16;
-            new_mats.push(Material {
-                name: format!("{base_name}_{id}"),
-                color: [
-                    canon_f32((q[0] as f32) / 14.0),
-                    canon_f32((q[1] as f32) / 14.0),
-                    canon_f32((q[2] as f32) / 14.0),
-                    1.0,
-                ],
-                metallic,
-                roughness,
-                shader: Some(sh.clone()),
-            });
-            id
-        });
-        mesh.faces[fi].mat_id = mid;
-    }
-    mesh.materials = new_mats;
-}
-
-/// Assign a procedural `SpatialShader` across all faces (or matching `tag_filter`), updating
-/// representative preview face colors while retaining full continuous shader parameters for baking.
+/// Assign a procedural `SpatialShader` across all faces (or matching `tag_filter`), preserving
+/// a single clean PBR material slot per shader assignment for multi-material glTF export.
 pub fn apply_spatial_shader(
     mesh: &mut PolyMesh,
     name: &str,
@@ -264,40 +401,28 @@ pub fn apply_spatial_shader(
     mesh.baked_texture = None;
     let m = canon_f32(metallic.clamp(0.0, 1.0));
     let r = canon_f32(roughness.clamp(0.0, 1.0));
+    let rep = lerp_rgb(shader.base_color, shader.accent_color, 0.5);
+    let mat = Material {
+        name: name.to_string(),
+        color: [
+            canon_f32(rep[0].clamp(0.0, 1.0)),
+            canon_f32(rep[1].clamp(0.0, 1.0)),
+            canon_f32(rep[2].clamp(0.0, 1.0)),
+            1.0,
+        ],
+        metallic: m,
+        roughness: r,
+        shader: Some(shader),
+    };
 
     if tag_filter.is_none() {
-        let pairs = vec![(shader, m, r, name.to_string())];
+        mesh.materials = vec![mat];
         for f in &mut mesh.faces {
             f.mat_id = 0;
         }
-        rebuild_quantized_materials(mesh, &pairs);
-        return;
-    }
-
-    let tag = tag_filter.unwrap();
-    let existing = if mesh.materials.is_empty() {
-        vec![Material::default()]
     } else {
-        mesh.materials.clone()
-    };
-    let mut face_shaders: Vec<(SpatialShader, f32, f32, String)> = existing
-        .iter()
-        .map(|mat| {
-            let sh = mat.shader.clone().unwrap_or_else(|| {
-                let c = [mat.color[0], mat.color[1], mat.color[2]];
-                SpatialShader::new(ShadeMode::Noise, c, c, 1.0, 0.0, 1)
-            });
-            (sh, mat.metallic, mat.roughness, mat.name.clone())
-        })
-        .collect();
-    let target_idx = face_shaders.len() as u16;
-    face_shaders.push((shader, m, r, name.to_string()));
-    for f in &mut mesh.faces {
-        if f.has_tag(tag) {
-            f.mat_id = target_idx;
-        }
+        mesh.assign_material(mat, tag_filter);
     }
-    rebuild_quantized_materials(mesh, &face_shaders);
 }
 
 /// Layer a slope/normal-driven surface overlay (e.g. moss or snow) onto all existing materials.
@@ -310,30 +435,25 @@ pub fn apply_slope_overlay(
     seed: u64,
 ) {
     mesh.baked_texture = None;
-    let existing = if mesh.materials.is_empty() {
-        vec![Material::default()]
-    } else {
-        mesh.materials.clone()
-    };
-    let face_shaders: Vec<(SpatialShader, f32, f32, String)> = existing
-        .iter()
-        .map(|mat| {
-            let mut sh = mat.shader.clone().unwrap_or_else(|| {
-                let c = [mat.color[0], mat.color[1], mat.color[2]];
-                SpatialShader::new(ShadeMode::Noise, c, c, 1.5, 0.5, seed)
-            });
-            sh.overlay_color = Some([
-                canon_f32(overlay_color[0].clamp(0.0, 1.0)),
-                canon_f32(overlay_color[1].clamp(0.0, 1.0)),
-                canon_f32(overlay_color[2].clamp(0.0, 1.0)),
-            ]);
-            sh.overlay_min_nz = min_nz;
-            sh.overlay_blend = blend.max(0.01);
-            sh.overlay_noise = noise;
-            (sh, mat.metallic, mat.roughness, mat.name.clone())
-        })
-        .collect();
-    rebuild_quantized_materials(mesh, &face_shaders);
+    if mesh.materials.is_empty() {
+        mesh.materials.push(Material::default());
+    }
+    let ov = [
+        canon_f32(overlay_color[0].clamp(0.0, 1.0)),
+        canon_f32(overlay_color[1].clamp(0.0, 1.0)),
+        canon_f32(overlay_color[2].clamp(0.0, 1.0)),
+    ];
+    for mat in &mut mesh.materials {
+        let mut sh = mat.shader.take().unwrap_or_else(|| {
+            let c = [mat.color[0], mat.color[1], mat.color[2]];
+            SpatialShader::new(ShadeMode::Noise, c, c, 1.5, 0.5, seed)
+        });
+        sh.overlay_color = Some(ov);
+        sh.overlay_min_nz = min_nz;
+        sh.overlay_blend = blend.max(0.01);
+        sh.overlay_noise = noise;
+        mat.shader = Some(sh);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -555,18 +675,28 @@ fn project_chart_if_valid(mesh: &PolyMesh, faces: &[usize]) -> Option<BakeChart>
         })
         .collect();
 
-    // Verify zero flipped / zero degenerate / zero overlapping triangles inside this chart
+    // Verify zero flipped / zero degenerate / zero overlapping triangles (including f32-safe altitude)
     let mut tris_uv: Vec<([[f64; 2]; 3], [usize; 3])> = Vec::with_capacity(faces.len());
     let mut uv_area_sum = 0.0;
     for (idx, &fi) in faces.iter().enumerate() {
         let lv = &face_lv[idx];
         let a3 = mesh.face_area(fi).max(1e-12);
-        let sa = 0.5 * cross2(uvs[lv[0]], uvs[lv[1]], uvs[lv[2]]);
+        let (p0, p1, p2) = (uvs[lv[0]], uvs[lv[1]], uvs[lv[2]]);
+        let sa = 0.5 * cross2(p0, p1, p2);
         if sa <= 1e-6 * a3 || sa <= 1e-13 {
             return None;
         }
+        let e0 = det_math::hypot(p1[0] - p0[0], p1[1] - p0[1]);
+        let e1 = det_math::hypot(p2[0] - p1[0], p2[1] - p1[1]);
+        let e2 = det_math::hypot(p0[0] - p2[0], p0[1] - p2[1]);
+        let max_e = e0.max(e1).max(e2).max(1e-12);
+        // Reject ultra-thin needle slivers from multi-face planar projection so f32 quantization
+        // can never flip winding; they decompose cleanly to single-tri charts.
+        if (2.0 * sa) / max_e < max_e * 5e-3 {
+            return None;
+        }
         uv_area_sum += sa;
-        tris_uv.push(([uvs[lv[0]], uvs[lv[1]], uvs[lv[2]]], [lv[0], lv[1], lv[2]]));
+        tris_uv.push(([p0, p1, p2], [lv[0], lv[1], lv[2]]));
     }
     if faces.len() > 1 {
         for i in 0..tris_uv.len() {
@@ -599,27 +729,52 @@ fn project_chart_if_valid(mesh: &PolyMesh, faces: &[usize]) -> Option<BakeChart>
 
 fn build_single_tri_chart(mesh: &PolyMesh, fi: usize) -> BakeChart {
     let f = &mesh.faces[fi];
-    let (i0, i1, i2) = (f.verts[0], f.verts[1], f.verts[2]);
-    let p0 = mesh.verts[i0];
-    let p1 = mesh.verts[i1];
-    let p2 = mesh.verts[i2];
-    let e1 = p1 - p0;
-    let l1 = e1.len();
-    let (x1, x2, y2) = if l1 > 1e-12 {
+    let q = [
+        mesh.verts[f.verts[0]],
+        mesh.verts[f.verts[1]],
+        mesh.verts[f.verts[2]],
+    ];
+    let d = [
+        (q[1] - q[0]).len(),
+        (q[2] - q[1]).len(),
+        (q[0] - q[2]).len(),
+    ];
+    let mut s = 0usize;
+    if d[1] > d[s] {
+        s = 1;
+    }
+    if d[2] > d[s] {
+        s = 2;
+    }
+    let s1 = (s + 1) % 3;
+    let s2 = (s + 2) % 3;
+    let (a, b, c) = (q[s], q[s1], q[s2]);
+    let e1 = b - a;
+    let l1 = d[s];
+    let l_safe = l1.max(1e-4);
+    let min_alt = (l_safe * 5e-3).max(1e-4);
+    let (x2, y2) = if l1 > 1e-12 {
         let x_ax = e1 / l1;
-        let e2 = p2 - p0;
+        let e2 = c - a;
         let n = e1.cross(e2);
         let nl = n.len();
         if nl > 1e-15 {
             let y_ax = (n / nl).cross(x_ax);
-            (l1, e2.dot(x_ax), e2.dot(y_ax).abs().max(1e-7))
+            (
+                e2.dot(x_ax).clamp(0.0, l_safe),
+                e2.dot(y_ax).abs().max(min_alt),
+            )
         } else {
-            (l1, 0.5 * l1, 1e-4)
+            (0.5 * l_safe, min_alt)
         }
     } else {
-        (1e-4, 0.5e-4, 1e-4)
+        (0.5 * l_safe, min_alt)
     };
-    let mut uvs = vec![[0.0, 0.0], [x1, 0.0], [x2, y2]];
+    let mut uv_orig = [[0.0, 0.0]; 3];
+    uv_orig[s] = [0.0, 0.0];
+    uv_orig[s1] = [l_safe, 0.0];
+    uv_orig[s2] = [x2, y2];
+    let mut uvs = uv_orig.to_vec();
     let (w, h) = orient_chart_obb(&mut uvs);
     BakeChart {
         faces: vec![fi],
@@ -663,6 +818,7 @@ fn segment_non_overlapping_charts(mesh: &PolyMesh) -> Vec<BakeChart> {
             }
             for &nb in &nbrs[fi] {
                 if !visited[nb]
+                    && mesh.faces[fi].mat_id == mesh.faces[nb].mat_id
                     && face_n[fi].dot(face_n[nb]) >= cos_local
                     && seed_n.dot(face_n[nb]) >= 0.65
                 {
@@ -767,9 +923,9 @@ fn pack_charts_atlas(charts: &mut [BakeChart], tex_size: u32) -> (Vec<(f64, f64,
         for c in charts_mut.iter() {
             let min_side = c.w.min(c.h).max(1e-12);
             let max_side = c.w.max(c.h).max(1e-12);
-            let max_safe_boost = ((0.25 * bin) / max_side).max(1.0);
+            let max_safe_boost = ((0.18 * bin) / max_side).max(1.0);
             let boost = if min_side < min_world {
-                (min_world / min_side).min(max_safe_boost).min(12.0)
+                (min_world / min_side).min(max_safe_boost).min(64.0)
             } else {
                 1.0
             };
@@ -828,9 +984,9 @@ fn pack_charts_atlas(charts: &mut [BakeChart], tex_size: u32) -> (Vec<(f64, f64,
     for c in charts.iter_mut() {
         let min_side = c.w.min(c.h).max(1e-12);
         let max_side = c.w.max(c.h).max(1e-12);
-        let max_safe_boost = ((0.25 * best_bin) / max_side).max(1.0);
+        let max_safe_boost = ((0.18 * best_bin) / max_side).max(1.0);
         if min_side < min_world {
-            let boost = (min_world / min_side).min(max_safe_boost).min(12.0);
+            let boost = (min_world / min_side).min(max_safe_boost).min(64.0);
             for uv in &mut c.uvs {
                 uv[0] *= boost;
                 uv[1] *= boost;
@@ -893,6 +1049,7 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
             weighted_rough += area * (mat.roughness as f64);
             let mut nf = Face::new(SmallVec::from_slice(&[a, b, c]), f.lineage, f.op_id);
             nf.mat_id = mid as u16;
+            nf.crease_encode = f.crease_encode;
             nf.tags = f.tags.clone();
             tri_mesh.faces.push(nf);
         }
@@ -964,9 +1121,9 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
             }
         }
     }
-    if overlapping_charts > 0 || inverted_tris > 0 {
+    if overlapping_charts > 0 || inverted_tris > 0 || degenerate_tris > 0 {
         return Err(format!(
-            "bake UV verification failed (overlapping_charts={overlapping_charts}, inverted_tris={inverted_tris})"
+            "bake UV verification failed (overlapping_charts={overlapping_charts}, inverted_tris={inverted_tris}, degenerate_tris={degenerate_tris})"
         ));
     }
 
@@ -976,6 +1133,7 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
     let mut rgb = vec![0u8; w * h * 3];
     let mut filled = vec![false; w * h];
     let corner_normals = tri_mesh.compute_corner_normals();
+    let ridge_cav = compute_vertex_ridge_cavity(&tri_mesh);
     let mut sum_rgb = [0u64; 3];
     let mut filled_cnt = 0u64;
 
@@ -991,6 +1149,9 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
         let n0 = cn[0];
         let n1 = cn[1];
         let n2 = cn[2];
+        let rc0 = ridge_cav[f.verts[0]];
+        let rc1 = ridge_cav[f.verts[1]];
+        let rc2 = ridge_cav[f.verts[2]];
 
         let t0 = [f.uvs[0][0] as f64 * wf, f.uvs[0][1] as f64 * hf];
         let t1 = [f.uvs[1][0] as f64 * wf, f.uvs[1][1] as f64 * hf];
@@ -1051,8 +1212,9 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
                 } else {
                     flat_n
                 };
+                let rc = rc0 * b0 + rc1 * b1 + rc2 * b2;
                 let col_f = if let Some(ref sh) = mat.shader {
-                    eval_spatial_shader(sh, pos, nrm)
+                    eval_spatial_shader_with_ridge(sh, pos, nrm, rc)
                 } else {
                     [mat.color[0], mat.color[1], mat.color[2]]
                 };
