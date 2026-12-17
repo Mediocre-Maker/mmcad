@@ -215,54 +215,67 @@ pub(crate) fn poly_has_self_intersection_2d(poly: &[(f64, f64)], eps: f64) -> bo
     false
 }
 
-pub(crate) fn validate_outer_and_holes_2d(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> bool {
+/// Validate outer contour and optional inner holes prior to 2D triangulation / extrusion.
+/// Expects `outer` in CCW order (`area > 0`) and each hole in CW order (`area < 0`).
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn validate_extrude2d_contours(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> Result<(), String> {
     if outer.len() < 3 || outer.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-        return false;
+        return Err("extrude2d: outer contour requires >= 3 finite points".into());
     }
     let scale = poly_scale_2d(outer);
     let eps = (1e-8 * scale).max(1e-12);
     let min_area = 1e-10 * scale * scale;
     let outer_area = poly_area_2d(outer);
-    if !outer_area.is_finite() || outer_area <= min_area || poly_has_self_intersection_2d(outer, eps) {
-        return false;
+    if !outer_area.is_finite() || outer_area <= min_area {
+        return Err("extrude2d: outer contour is degenerate (near-zero area)".into());
+    }
+    if poly_has_self_intersection_2d(outer, eps) {
+        return Err("extrude2d: outer contour self-intersects".into());
     }
     for (hi, h) in holes.iter().enumerate() {
         if h.len() < 3 || h.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-            return false;
+            return Err("extrude2d: hole contour requires >= 3 finite points".into());
         }
         let ha = poly_area_2d(h);
-        if !ha.is_finite() || ha >= -min_area || poly_has_self_intersection_2d(h, eps) {
-            return false;
+        if !ha.is_finite() || ha >= -min_area {
+            return Err("extrude2d: hole contour is degenerate (near-zero area)".into());
         }
-        if !h.iter().all(|&p| point_in_poly_2d(p, outer)) {
-            return false;
+        if poly_has_self_intersection_2d(h, eps) {
+            return Err("extrude2d: hole contour self-intersects".into());
         }
         for i in 0..h.len() {
             let ha0 = h[i];
             let ha1 = h[(i + 1) % h.len()];
             for j in 0..outer.len() {
                 if segs_intersect_2d(ha0, ha1, outer[j], outer[(j + 1) % outer.len()], eps) {
-                    return false;
+                    return Err("extrude2d: hole crosses or touches outer contour boundary".into());
                 }
             }
         }
-        for hj in (hi + 1)..holes.len() {
-            let h2 = &holes[hj];
-            if point_in_poly_2d(h[0], h2) || point_in_poly_2d(h2[0], h) {
-                return false;
-            }
+        if !h.iter().all(|&p| point_in_poly_2d(p, outer)) {
+            return Err("extrude2d: hole lies outside outer contour".into());
+        }
+        for h2 in holes.iter().skip(hi + 1) {
             for i in 0..h.len() {
                 let ha0 = h[i];
                 let ha1 = h[(i + 1) % h.len()];
                 for j in 0..h2.len() {
                     if segs_intersect_2d(ha0, ha1, h2[j], h2[(j + 1) % h2.len()], eps) {
-                        return false;
+                        return Err("extrude2d: holes intersect or touch".into());
                     }
                 }
             }
+            if point_in_poly_2d(h[0], h2) || point_in_poly_2d(h2[0], h) {
+                return Err("extrude2d: holes overlap or are nested".into());
+            }
         }
     }
-    true
+    Ok(())
+}
+
+pub(crate) fn validate_outer_and_holes_2d(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) -> bool {
+    validate_extrude2d_contours(outer, holes).is_ok()
 }
 
 fn poly_scale_2d(pts: &[(f64, f64)]) -> f64 {
@@ -491,7 +504,20 @@ pub(crate) fn triangulate_planar_loops_with_holes(
             (hi, best_j, best_x)
         })
         .collect();
-    hole_order.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    for i in 1..hole_order.len() {
+        let mut j = i;
+        while j > 0 {
+            let a = hole_order[j];
+            let b = hole_order[j - 1];
+            let ord = b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0));
+            if ord.is_lt() {
+                hole_order.swap(j, j - 1);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
 
     let mut stitched_pts: Vec<(f64, f64)> = outer.to_vec();
     let mut stitched_ids: Vec<usize> = outer_ids.to_vec();
@@ -627,6 +653,8 @@ pub fn make_extrude_2d_with_holes(
         }
         holes.push(hv);
     }
+
+    validate_extrude2d_contours(&outer, &holes)?;
 
     // Add all bottom and top vertices directly to PolyMesh
     let mut m = PolyMesh::new();

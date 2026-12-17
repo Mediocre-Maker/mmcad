@@ -94,7 +94,13 @@ pub fn remesh_voxel(mesh: &PolyMesh, voxel_size: f64, op_id: u32) -> Result<Poly
             if xs.len() < 2 {
                 continue;
             }
-            xs.sort_unstable_by(|a, b| a.total_cmp(b));
+            for i in 1..xs.len() {
+                let mut j = i;
+                while j > 0 && xs[j].total_cmp(&xs[j - 1]).is_lt() {
+                    xs.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
             let base = (iz * ny + iy) * nx;
             let mut k = 0usize;
             while k + 1 < xs.len() {

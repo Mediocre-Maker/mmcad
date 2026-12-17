@@ -135,6 +135,9 @@ pub struct PolyMesh {
     pub tip_frames: Vec<crate::nature::Frame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baked_texture: Option<crate::bake::BakedTexture>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default, skip_serializing)]
+    pub imported_split_edges: u32,
     next_lineage: LineageId,
 }
 
@@ -155,6 +158,8 @@ impl PolyMesh {
             intents: Vec::new(),
             tip_frames: Vec::new(),
             baked_texture: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            imported_split_edges: 0,
             next_lineage: 1,
         }
     }
@@ -605,6 +610,10 @@ impl PolyMesh {
         out.weighted_normals = self.weighted_normals;
         out.intents = self.intents.clone();
         out.tip_frames = self.tip_frames.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            out.imported_split_edges = self.imported_split_edges;
+        }
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
             for tri in self.triangulate_face(fi) {
@@ -654,6 +663,9 @@ impl PolyMesh {
     pub fn flip_winding(&mut self) {
         for f in &mut self.faces {
             f.verts.reverse();
+            if !f.uvs.is_empty() {
+                f.uvs.reverse();
+            }
         }
     }
 

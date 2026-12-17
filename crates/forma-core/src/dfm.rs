@@ -129,6 +129,7 @@ pub struct PrintCheckReport {
 
 impl PrintCheckReport {
     /// Format a compact, human-readable English summary of all DFM gate checks.
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     pub fn summary_text(&self) -> String {
         let verdict = if self.pass { "PASS" } else { "FAIL" };
         let mut lines = Vec::new();
@@ -208,7 +209,7 @@ struct DfmTri {
 }
 
 #[inline]
-fn ray_aabb_tmin(orig: Vec3, dir: Vec3, bb: &Aabb, pad: f64, min_t: f64, max_t: f64) -> Option<f64> {
+pub(crate) fn ray_aabb_tmin(orig: Vec3, dir: Vec3, bb: &Aabb, pad: f64, min_t: f64, max_t: f64) -> Option<f64> {
     let mut tmin = min_t;
     let mut tmax = max_t;
     let o = [orig.x, orig.y, orig.z];
@@ -239,7 +240,7 @@ fn ray_aabb_tmin(orig: Vec3, dir: Vec3, bb: &Aabb, pad: f64, min_t: f64, max_t: 
 }
 
 #[inline]
-fn ray_tri_hit(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3, min_t: f64, max_t: f64) -> Option<f64> {
+pub(crate) fn ray_tri_hit(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3, min_t: f64, max_t: f64) -> Option<f64> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let h = dir.cross(e2);
@@ -417,6 +418,7 @@ struct PlatInfo {
     lower_nbr: bool,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 fn detect_floating_islands(
     mesh: &PolyMesh,
@@ -531,6 +533,7 @@ fn detect_floating_islands(
     (total_islands, attached_islands, locs_mm)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 fn slice_axis_moments(
     tris: &[DfmTri],
@@ -620,6 +623,7 @@ fn slice_axis_moments(
     (area, imin, env)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 fn audit_structural_sections(
     mesh: &PolyMesh,
@@ -777,7 +781,8 @@ fn audit_structural_sections(
 }
 
 #[inline(never)]
-fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+pub fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
     let hb = hay.as_bytes();
     let nb = needle.as_bytes();
     !nb.is_empty() && hb.len() >= nb.len() && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
@@ -808,6 +813,159 @@ pub fn intent_allows_interference(note: &str, part_a: &str, part_b: &str) -> boo
     KEYS.iter().any(|k| contains_ascii_ci(trimmed, k))
         || (!part_a.is_empty() && contains_ascii_ci(trimmed, part_a))
         || (!part_b.is_empty() && contains_ascii_ci(trimmed, part_b))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+pub fn meshes_strictly_interpenetrate(a: &PolyMesh, b: &PolyMesh, tol: f64) -> bool {
+    let ba = a.aabb();
+    let bb = b.aabb();
+    if !ba.is_valid() || !bb.is_valid() {
+        return false;
+    }
+    let ox = ba.max.x.min(bb.max.x) - ba.min.x.max(bb.min.x);
+    let oy = ba.max.y.min(bb.max.y) - ba.min.y.max(bb.min.y);
+    let oz = ba.max.z.min(bb.max.z) - ba.min.z.max(bb.min.z);
+    if ox <= tol || oy <= tol || oz <= tol {
+        return false;
+    }
+    let mut comb = a.clone();
+    comb.append_mesh(b);
+    crate::boolean::has_strict_interpenetration(&comb)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+pub fn min_vertical_support_gap(
+    upper: &PolyMesh,
+    lower: &PolyMesh,
+    seat_tol: f64,
+    max_dist: f64,
+) -> Option<f64> {
+    #[cold]
+    fn extract_flat_tris(m: &PolyMesh) -> (Vec<Vec3>, Vec<Aabb>, AabbBvh, f64) {
+        let mut pts: Vec<Vec3> = Vec::with_capacity(m.faces.len() * 8);
+        let mut bbs: Vec<Aabb> = Vec::with_capacity(m.faces.len() * 2);
+        let mut min_z = f64::INFINITY;
+        for fi in 0..m.faces.len() {
+            for [ia, ib, ic] in m.triangulate_face(fi) {
+                let (va, vb, vc) = (m.verts[ia], m.verts[ib], m.verts[ic]);
+                let cr = (vb - va).cross(vc - va);
+                let cl = cr.len();
+                if !cl.is_finite() || cl < 1e-15 {
+                    continue;
+                }
+                let n = cr / cl;
+                let bb = Aabb {
+                    min: va.min(vb).min(vc),
+                    max: va.max(vb).max(vc),
+                };
+                min_z = min_z.min(bb.min.z);
+                pts.push(va);
+                pts.push(vb);
+                pts.push(vc);
+                pts.push(n);
+                bbs.push(bb);
+            }
+        }
+        let bvh = AabbBvh::build(&bbs);
+        (pts, bbs, bvh, min_z)
+    }
+
+    #[cold]
+    fn cast_z(
+        pts: &[Vec3],
+        bbs: &[Aabb],
+        bvh: &AabbBvh,
+        orig: Vec3,
+        dir_z: f64,
+        req_sign: f64,
+        min_t: f64,
+        max_t: f64,
+        stack: &mut Vec<u32>,
+    ) -> Option<f64> {
+        let dir = Vec3::new(0.0, 0.0, dir_z);
+        let mut best: Option<f64> = None;
+        stack.clear();
+        if !bvh.nodes.is_empty()
+            && ray_aabb_tmin(orig, dir, &bvh.nodes[0].aabb, 1e-5, min_t, max_t).is_some()
+        {
+            stack.push(0);
+        }
+        while let Some(ni) = stack.pop() {
+            let node = &bvh.nodes[ni as usize];
+            if node.count > 0 {
+                let s = node.left as usize;
+                for &ti_u32 in &bvh.indices[s..s + node.count as usize] {
+                    let ti = ti_u32 as usize;
+                    let bb = &bbs[ti];
+                    let base = ti * 4;
+                    if pts[base + 3].z * req_sign <= 0.15
+                        || orig.x < bb.min.x - 1e-5
+                        || orig.x > bb.max.x + 1e-5
+                        || orig.y < bb.min.y - 1e-5
+                        || orig.y > bb.max.y + 1e-5
+                    {
+                        continue;
+                    }
+                    if let Some(h) =
+                        ray_tri_hit(orig, dir, pts[base], pts[base + 1], pts[base + 2], min_t, max_t)
+                    {
+                        best = Some(best.map_or(h, |p| p.min(h)));
+                    }
+                }
+            } else {
+                for c in [node.left, node.right] {
+                    if ray_aabb_tmin(orig, dir, &bvh.nodes[c as usize].aabb, 1e-5, min_t, max_t).is_some()
+                    {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    let (up_pts, up_bbs, up_bvh, up_min_z) = extract_flat_tris(upper);
+    let (lo_pts, lo_bbs, lo_bvh, _) = extract_flat_tris(lower);
+    if up_bbs.is_empty() || lo_bbs.is_empty() {
+        return None;
+    }
+
+    let bot_band = up_min_z + 2.0 * seat_tol;
+    let min_t = -2.0 * seat_tol;
+    let mut best = f64::INFINITY;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+
+    for (ti, bb) in up_bbs.iter().enumerate() {
+        let base = ti * 4;
+        if bb.min.z <= bot_band || up_pts[base + 3].z < -0.15 {
+            let (v0, v1, v2) = (up_pts[base], up_pts[base + 1], up_pts[base + 2]);
+            let cent = (v0 + v1 + v2) * (1.0 / 3.0);
+            for p in [cent, v0, v1, v2] {
+                if p.z <= bot_band {
+                    if let Some(h) = cast_z(&lo_pts, &lo_bbs, &lo_bvh, p, -1.0, 1.0, min_t, max_dist, &mut stack) {
+                        best = best.min(h.max(0.0));
+                    }
+                }
+            }
+        }
+    }
+    for (ti, bb) in lo_bbs.iter().enumerate() {
+        let base = ti * 4;
+        if lo_pts[base + 3].z > 0.15 && bb.max.z <= bot_band {
+            let (v0, v1, v2) = (lo_pts[base], lo_pts[base + 1], lo_pts[base + 2]);
+            let cent = (v0 + v1 + v2) * (1.0 / 3.0);
+            for p in [cent, v0, v1, v2] {
+                if let Some(h) = cast_z(&up_pts, &up_bbs, &up_bvh, p, 1.0, -1.0, min_t, max_dist, &mut stack) {
+                    best = best.min(h.max(0.0));
+                }
+            }
+        }
+    }
+    if best.is_finite() { Some(best) } else { None }
 }
 
 #[inline(never)]
@@ -863,6 +1021,7 @@ fn opt_min(dst: &mut Option<f64>, val: Option<f64>) {
     }
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 pub(crate) fn check_assembly_printability(
     parts: &[(&str, &PolyMesh)],
@@ -1082,6 +1241,7 @@ pub fn count_solid_shells(mesh: &PolyMesh) -> usize {
 }
 
 /// Inspect a `PolyMesh` against 3D-printing manufacturability rules in pure Rust.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn check_printability(mesh: &PolyMesh, config: &PrintCheckConfig) -> PrintCheckReport {
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();

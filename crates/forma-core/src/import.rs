@@ -28,12 +28,15 @@ fn weld_key(v: Vec3) -> (i64, i64, i64) {
 }
 
 /// Import a Wavefront `.obj` mesh from bytes (supports `v`, `f`, `v/vt/vn`, negative indices, n-gons).
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(format!("OBJ exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
     }
     let text = std::str::from_utf8(bytes).map_err(|e| format!("OBJ invalid UTF-8: {e}"))?;
     let mut raw_verts: Vec<Vec3> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut raw_uvs: Vec<[f32; 2]> = Vec::new();
     let mut mesh = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
 
@@ -52,13 +55,25 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 return Err("OBJ contains non-finite vertex coordinate".into());
             }
             raw_verts.push(Vec3::new(x, y, z));
+        } else if cfg!(not(target_arch = "wasm32")) && tag == "vt" {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let (Some(us), Some(vs)) = (parts.next(), parts.next()) {
+                if let (Ok(u), Ok(v)) = (us.parse::<f32>(), vs.parse::<f32>()) {
+                    raw_uvs.push([u, v]);
+                }
+            }
         } else if tag == "f" {
             if mesh.faces.len() >= MAX_IMPORT_FACES {
                 return Err(format!("OBJ exceeds max face budget ({MAX_IMPORT_FACES})"));
             }
             let mut face_verts: SmallVec<[usize; 4]> = SmallVec::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut face_uvs: Vec<[f32; 2]> = Vec::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut uvs_ok = !raw_uvs.is_empty();
             for tok in parts {
-                let idx_str = tok.split('/').next().unwrap_or("");
+                let mut sub = tok.split('/');
+                let idx_str = sub.next().unwrap_or("");
                 if idx_str.is_empty() {
                     continue;
                 }
@@ -79,15 +94,44 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
                 }
                 let p = raw_verts[vi];
                 let mapped = *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p));
+                #[cfg(not(target_arch = "wasm32"))]
+                let uv_pt = if uvs_ok {
+                    sub.next().and_then(|s| s.parse::<isize>().ok()).and_then(|ui| {
+                        let uvi = if ui > 0 {
+                            Some((ui - 1) as usize)
+                        } else if ui < 0 {
+                            raw_uvs.len().checked_sub((-ui) as usize)
+                        } else {
+                            None
+                        }?;
+                        raw_uvs.get(uvi).copied()
+                    })
+                } else {
+                    None
+                };
                 if face_verts.last().copied() != Some(mapped) {
                     face_verts.push(mapped);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(uv) = uv_pt {
+                        face_uvs.push(uv);
+                    } else {
+                        uvs_ok = false;
+                    }
                 }
             }
             if face_verts.len() >= 3 && face_verts.first() == face_verts.last() {
                 face_verts.pop();
+                #[cfg(not(target_arch = "wasm32"))]
+                if face_uvs.len() > face_verts.len() {
+                    face_uvs.pop();
+                }
             }
             if face_verts.len() >= 3 {
-                mesh.add_face(face_verts, 0, Some("imported"));
+                let _fi = mesh.add_face(face_verts, 0, Some("imported"));
+                #[cfg(not(target_arch = "wasm32"))]
+                if uvs_ok && face_uvs.len() == mesh.faces[_fi].verts.len() {
+                    mesh.faces[_fi].uvs = face_uvs;
+                }
             }
         }
     }
@@ -99,6 +143,7 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 }
 
 /// Import a binary or ASCII `.stl` mesh from bytes with automatic vertex welding.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn read_stl_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(format!("STL exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
@@ -204,6 +249,7 @@ fn mat4_det3(m: &[[f64; 4]; 4]) -> f64 {
         + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn node_local_matrix(node: &Value) -> [[f64; 4]; 4] {
     if let Some(arr) = node.get("matrix").and_then(|v| v.as_array()) {
         if arr.len() == 16 {
@@ -288,7 +334,109 @@ fn decode_glb_comp(bin: &[u8], o: usize, ctype: u64, norm: bool) -> f64 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn read_glb_vec_attr(
+    attrs: &Value,
+    key: &str,
+    comps: usize,
+    accessors: &[Value],
+    buffer_views: &[Value],
+    bin: &[u8],
+    expected_count: usize,
+) -> Option<Vec<f64>> {
+    let acc_i = attrs.get(key)?.as_u64()? as usize;
+    let acc = accessors.get(acc_i)?;
+    let bv_i = acc.get("bufferView")?.as_u64()? as usize;
+    let bv = buffer_views.get(bv_i)?;
+    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if count != expected_count || count == 0 {
+        return None;
+    }
+    let ctype = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+    let norm = acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+    let csz = match ctype {
+        5120 | 5121 => 1usize,
+        5122 | 5123 => 2usize,
+        5126 => 4usize,
+        _ => return None,
+    };
+    let elem_sz = csz * comps;
+    let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+        + acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(elem_sz as u64) as usize;
+    if stride < elem_sz || off + (count - 1) * stride + elem_sz > bin.len() {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(count * comps);
+    for i in 0..count {
+        let p = off + i * stride;
+        for c in 0..comps {
+            vals.push(decode_glb_comp(bin, p + c * csz, ctype, norm));
+        }
+    }
+    Some(vals)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
+fn count_glb_split_edges(tri_verts: &[usize], tri_nrms: &[f32], tri_has_nrm: &[u8]) -> u32 {
+    let nt = tri_has_nrm.len();
+    let mut edge_entries: Vec<(u64, usize)> = Vec::with_capacity(nt * 3);
+    for ti in 0..nt {
+        let base = ti * 6;
+        for k in 0..3 {
+            let u = tri_verts[base + k];
+            let v = tri_verts[base + (k + 1) % 3];
+            let (a, b) = if u < v { (u, v) } else { (v, u) };
+            edge_entries.push((((a as u64) << 32) | (b as u64), (ti << 2) | k));
+        }
+    }
+    edge_entries.sort_unstable();
+    let mut idx = 0usize;
+    let mut split_cnt = 0u32;
+    while idx < edge_entries.len() {
+        let ek = edge_entries[idx].0;
+        let mut end = idx + 1;
+        while end < edge_entries.len() && edge_entries[end].0 == ek {
+            end += 1;
+        }
+        if end - idx == 2 {
+            let (t0, k0) = (edge_entries[idx].1 >> 2, edge_entries[idx].1 & 3);
+            let (t1, k1) = (edge_entries[idx + 1].1 >> 2, edge_entries[idx + 1].1 & 3);
+            let (b0, b1) = (t0 * 6, t1 * 6);
+            let (k0n, k1n) = ((k0 + 1) % 3, (k1 + 1) % 3);
+            let (u0, v0) = (tri_verts[b0 + k0], tri_verts[b0 + k0n]);
+            let (u1, v1) = (tri_verts[b1 + k1], tri_verts[b1 + k1n]);
+            if u0 == v1 && v0 == u1 {
+                let (ra0, rb0) = (tri_verts[b0 + 3 + k0], tri_verts[b0 + 3 + k0n]);
+                let (ra1, rb1) = (tri_verts[b1 + 3 + k1], tri_verts[b1 + 3 + k1n]);
+                let n_diff = if tri_has_nrm[t0] != 0 && tri_has_nrm[t1] != 0 {
+                    let (nb0, nb1) = (t0 * 9, t1 * 9);
+                    let d0 = tri_nrms[nb0 + k0 * 3] * tri_nrms[nb1 + k1n * 3]
+                        + tri_nrms[nb0 + k0 * 3 + 1] * tri_nrms[nb1 + k1n * 3 + 1]
+                        + tri_nrms[nb0 + k0 * 3 + 2] * tri_nrms[nb1 + k1n * 3 + 2];
+                    let d1 = tri_nrms[nb0 + k0n * 3] * tri_nrms[nb1 + k1 * 3]
+                        + tri_nrms[nb0 + k0n * 3 + 1] * tri_nrms[nb1 + k1 * 3 + 1]
+                        + tri_nrms[nb0 + k0n * 3 + 2] * tri_nrms[nb1 + k1 * 3 + 2];
+                    d0 < 0.9995 || d1 < 0.9995
+                } else {
+                    ra0 != rb1 || rb0 != ra1
+                };
+                if n_diff {
+                    split_cnt += 1;
+                }
+            }
+        }
+        idx = end;
+    }
+    split_cnt
+}
+
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
     if bytes.len() < 20 {
@@ -435,6 +583,23 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
     let mut out = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_forma_gen = gltf
+        .get("asset")
+        .and_then(|a| a.get("generator"))
+        .and_then(|g| g.as_str())
+        .is_some_and(|g| g.starts_with("forma-core"));
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_textures = gltf
+        .get("textures")
+        .and_then(|t| t.as_array())
+        .is_some_and(|a| !a.is_empty());
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tri_verts: Vec<usize> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tri_nrms: Vec<f32> = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut tri_has_nrm: Vec<u8> = Vec::new();
 
     for (mesh_idx, world_m) in mesh_instances {
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
@@ -529,6 +694,32 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     Some(slot)
                 });
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let attrs = prim.get("attributes").unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            let raw_uvs = read_glb_vec_attr(attrs, "TEXCOORD_0", 2, accessors, buffer_views, bin, pos_count);
+            #[cfg(not(target_arch = "wasm32"))]
+            let raw_nrms = read_glb_vec_attr(attrs, "NORMAL", 3, accessors, buffer_views, bin, pos_count);
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut raw_ixs: Vec<usize> = Vec::new();
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let keep_uvs = match &raw_uvs {
+                None => false,
+                Some(_) if !is_forma_gen || has_textures => true,
+                Some(uvs) => {
+                    // Reject synthetic fallback triplanar_uv(p, n) on untextured forma-core GLBs
+                    !(0..pos_count).all(|k| {
+                        let p = out.verts[local_v[k]];
+                        let tol = 5e-4 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
+                        let (u, v) = (uvs[k * 2], uvs[k * 2 + 1]);
+                        ((u - p.x).abs() < tol && (v - p.y).abs() < tol)
+                            || ((u - p.y).abs() < tol && (v - p.z).abs() < tol)
+                            || ((u - p.x).abs() < tol && (v - p.z).abs() < tol)
+                    })
+                }
+            };
+
             // Read triangle indices (or non-indexed triples)
             let indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
                 let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
@@ -552,6 +743,8 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     return Err("GLB indices buffer out of bounds".into());
                 }
                 let mut v = Vec::with_capacity(count);
+                #[cfg(not(target_arch = "wasm32"))]
+                raw_ixs.reserve(count);
                 for i in 0..count {
                     let o = ioff + i * istride;
                     let ix = match ctype {
@@ -564,13 +757,18 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                         return Err("GLB index exceeds POSITION count".into());
                     }
                     v.push(local_v[ix]);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    raw_ixs.push(ix);
                 }
                 v
             } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                raw_ixs.extend(0..local_v.len());
                 local_v
             };
 
-            for tri in indices.chunks_exact(3) {
+            for (ti, tri) in indices.chunks_exact(3).enumerate() {
+                let _ = ti;
                 if out.faces.len() >= MAX_IMPORT_FACES {
                     return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
                 }
@@ -584,13 +782,46 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     if let Some(slot) = mat_slot {
                         out.faces[fi].mat_id = slot;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        let r0 = raw_ixs[ti * 3];
+                        let r1 = raw_ixs[ti * 3 + 1];
+                        let r2 = raw_ixs[ti * 3 + 2];
+                        let r_ord = if flip_winding { [r0, r2, r1] } else { [r0, r1, r2] };
+                        if keep_uvs {
+                            if let Some(ref uvs) = raw_uvs {
+                                for &r in &r_ord {
+                                    out.faces[fi].uvs.push([uvs[r * 2] as f32, uvs[r * 2 + 1] as f32]);
+                                }
+                            }
+                        }
+                        tri_verts.extend_from_slice(&[ordered[0], ordered[1], ordered[2], r_ord[0], r_ord[1], r_ord[2]]);
+                        if let Some(ref ns) = raw_nrms {
+                            for &r in &r_ord {
+                                let v = Vec3::new(ns[r * 3], ns[r * 3 + 1], ns[r * 3 + 2]).normalized();
+                                tri_nrms.push(v.x as f32);
+                                tri_nrms.push(v.y as f32);
+                                tri_nrms.push(v.z as f32);
+                            }
+                            tri_has_nrm.push(1);
+                        } else {
+                            tri_nrms.resize(tri_nrms.len() + 9, 0.0);
+                            tri_has_nrm.push(0);
+                        }
+                    }
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            let _ = indices;
         }
     }
 
     if out.faces.is_empty() {
         return Err("GLB contained no triangle meshes".into());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        out.imported_split_edges = count_glb_split_edges(&tri_verts, &tri_nrms, &tri_has_nrm);
     }
     ensure_outward_winding_if_closed(&mut out);
     Ok(out)
@@ -970,6 +1201,7 @@ fn index_zip_entries(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(entries)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn read_zip_entry(bytes: &[u8], entry: &ZipEntry) -> Result<Vec<u8>, String> {
     let off = entry.local_off;
     if off + 30 > bytes.len() || &bytes[off..off + 4] != b"PK\x03\x04" {
@@ -1004,6 +1236,7 @@ fn strip_xml_ns(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn parse_xml_tokens(xml: &str) -> Result<Vec<XmlToken<'_>>, String> {
     let mut tokens = Vec::new();
     let b = xml.as_bytes();
@@ -1173,6 +1406,7 @@ struct ThreeMfModel {
     build_items: Vec<ThreeMfComponent>,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, String> {
     let tokens = parse_xml_tokens(xml)?;
     let mut unit = LengthUnit::Mm;
@@ -1288,6 +1522,7 @@ fn parse_3mf_model(xml: &str) -> Result<ThreeMfModel, String> {
     })
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn find_3mf_root_model_path(entries: &[ZipEntry], zip_bytes: &[u8]) -> Result<String, String> {
     if let Some(rels_entry) = entries.iter().find(|e| e.name.eq_ignore_ascii_case("_rels/.rels")) {
         if let Ok(rels_raw) = read_zip_entry(zip_bytes, rels_entry) {
@@ -1322,6 +1557,7 @@ fn find_3mf_root_model_path(entries: &[ZipEntry], zip_bytes: &[u8]) -> Result<St
         .ok_or_else(|| "3MF archive missing .model entry".to_string())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn load_3mf_model<'a>(
     path: &str,
     entries: &[ZipEntry],
@@ -1342,6 +1578,7 @@ fn load_3mf_model<'a>(
     Ok(models.get(&key).unwrap())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn emit_3mf_object(
     model_key: &str,
     object_id: &str,
@@ -1418,6 +1655,7 @@ fn emit_3mf_object(
 }
 
 /// Import a `.3mf` archive from bytes, returning the merged `PolyMesh` and its declared `LengthUnit`.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), String> {
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(format!("3MF exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
@@ -1481,6 +1719,7 @@ pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), 
 }
 
 /// Import a `.3mf` archive from bytes.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn read_3mf_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     read_3mf_bytes_with_unit(bytes).map(|(mesh, _)| mesh)
 }

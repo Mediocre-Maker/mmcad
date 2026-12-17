@@ -766,3 +766,69 @@ pub fn powf(base: f64, exp_val: f64) -> f64 {
     };
     if base < 0.0 && is_odd { -mag } else { mag }
 }
+
+/// Bit-exact IEEE-754 total-order key matching `f64::total_cmp` in ascending `i64` order.
+#[inline]
+pub fn f64_total_key(x: f64) -> i64 {
+    let mut b = x.to_bits() as i64;
+    b ^= (((b >> 63) as u64) >> 1) as i64;
+    b
+}
+
+/// Descending bit-exact IEEE-754 total-order key.
+#[inline]
+pub fn f64_total_key_desc(x: f64) -> i64 {
+    !f64_total_key(x)
+}
+
+#[inline(never)]
+pub(crate) fn sort_keys2_usize(keys: &mut [(i64, i64, usize)]) -> Vec<usize> {
+    keys.sort_unstable();
+    let mut out = Vec::with_capacity(keys.len());
+    for &(_, _, idx) in keys.iter() {
+        out.push(idx);
+    }
+    out
+}
+
+#[inline(never)]
+pub(crate) fn sort_f64_usize_slice(slice: &mut [(f64, usize)]) {
+    if slice.len() <= 24 {
+        for i in 1..slice.len() {
+            let mut j = i;
+            while j > 0
+                && (f64_total_key(slice[j].0), slice[j].1)
+                    < (f64_total_key(slice[j - 1].0), slice[j - 1].1)
+            {
+                slice.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    let mut keys: Vec<(i64, i64, usize)> = Vec::with_capacity(slice.len());
+    for &(x, vi) in slice.iter() {
+        keys.push((f64_total_key(x), 0, vi));
+    }
+    keys.sort_unstable();
+    for (dst, &(k, _, vi)) in slice.iter_mut().zip(keys.iter()) {
+        let bits = (k ^ ((((k >> 63) as u64) >> 1) as i64)) as u64;
+        *dst = (f64::from_bits(bits), vi);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn sort_pts_2d(pts: &mut [[f64; 2]]) {
+    if pts.len() <= 1 {
+        return;
+    }
+    let mut keys: Vec<(i64, i64, usize)> = Vec::with_capacity(pts.len());
+    for (i, p) in pts.iter().enumerate() {
+        keys.push((f64_total_key(p[0]), f64_total_key(p[1]), i));
+    }
+    let ord = sort_keys2_usize(&mut keys);
+    let orig = pts.to_vec();
+    for (dst, idx) in pts.iter_mut().zip(ord) {
+        *dst = orig[idx];
+    }
+}

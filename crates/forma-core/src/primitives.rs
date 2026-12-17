@@ -488,6 +488,7 @@ pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> R
     } else {
         pts_2d.to_vec()
     };
+    crate::curves::validate_extrude2d_contours(&pts, &[])?;
 
     let mut m = PolyMesh::new();
     let mut bot = Vec::with_capacity(n);
@@ -624,7 +625,16 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
     }
     let segs = segs.clamp(8, 128);
     let mut ordered = sections.to_vec();
-    ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in 1..ordered.len() {
+        let mut j = i;
+        while j > 0
+            && crate::det_math::f64_total_key(ordered[j].0)
+                < crate::det_math::f64_total_key(ordered[j - 1].0)
+        {
+            ordered.swap(j, j - 1);
+            j -= 1;
+        }
+    }
 
     let mut m = PolyMesh::new();
     let mut rings = Vec::with_capacity(ordered.len());

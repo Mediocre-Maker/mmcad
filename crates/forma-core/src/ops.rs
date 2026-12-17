@@ -1382,7 +1382,7 @@ fn bevel_general_polyhedron(
                     Some((crate::det_math::atan2(d.dot(v_ax), d.dot(u_ax)), nvi))
                 })
                 .collect();
-            corners.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            crate::det_math::sort_f64_usize_slice(&mut corners);
             let mut poly: SmallVec<[usize; 4]> = SmallVec::new();
             for (_, vi) in corners {
                 if !poly.contains(&vi) {

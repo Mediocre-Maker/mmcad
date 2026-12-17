@@ -571,7 +571,7 @@ fn tris_2d_overlap(t1: [[f64; 2]; 3], t2: [[f64; 2]; 3], v1: [usize; 3], v2: [us
 
 fn orient_chart_obb(uvs: &mut [[f64; 2]]) -> (f64, f64) {
     let mut pts = uvs.to_vec();
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    crate::det_math::sort_pts_2d(&mut pts);
     pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
 
     let mut hull: Vec<[f64; 2]> = Vec::new();
@@ -951,14 +951,15 @@ fn pack_charts_atlas(charts: &mut [BakeChart], tex_size: u32) -> (Vec<(f64, f64,
                 rects_wide.push((ew, eh, false));
             }
         }
-        let mut ord_h: Vec<usize> = (0..n).collect();
-        ord_h.sort_by(|&a, &b| {
-            rects_wide[b]
-                .1
-                .total_cmp(&rects_wide[a].1)
-                .then_with(|| rects_wide[b].0.total_cmp(&rects_wide[a].0))
-                .then_with(|| a.cmp(&b))
-        });
+        let mut keys: Vec<(i64, i64, usize)> = Vec::with_capacity(n);
+        for (i, r) in rects_wide.iter().enumerate() {
+            keys.push((
+                crate::det_math::f64_total_key_desc(r.1),
+                crate::det_math::f64_total_key_desc(r.0),
+                i,
+            ));
+        }
+        let ord_h = crate::det_math::sort_keys2_usize(&mut keys);
         let packed = try_pack_shelves(&rects_wide, &ord_h, bin, pad)?;
         // Commit boosts to charts when accepted? No, return placements and apply boost only on best bin!
         Some(

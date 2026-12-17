@@ -820,7 +820,7 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
     let diag = bb.size().len().max(1e-9);
     let dedup_tol_sq = (1e-7 * diag) * (1e-7 * diag);
 
-    pts.sort_by(|a, b| {
+    pts.sort_unstable_by(|a, b| {
         a.x.total_cmp(&b.x)
             .then_with(|| a.y.total_cmp(&b.y))
             .then_with(|| a.z.total_cmp(&b.z))
@@ -883,15 +883,11 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
 
     // Sort remaining points descending by distance from initial centroid
     let cent = (uniq[a] + uniq[b] + uniq[c] + uniq[d]) * 0.25;
-    let mut rem: Vec<usize> = (0..uniq.len())
+    let mut rem_keys: Vec<(i64, i64, usize)> = (0..uniq.len())
         .filter(|&k| k != a && k != b && k != c && k != d)
+        .map(|u| (crate::det_math::f64_total_key_desc((uniq[u] - cent).len_sq()), 0, u))
         .collect();
-    rem.sort_by(|&u, &v| {
-        (uniq[v] - cent)
-            .len_sq()
-            .total_cmp(&(uniq[u] - cent).len_sq())
-            .then_with(|| u.cmp(&v))
-    });
+    let rem = crate::det_math::sort_keys2_usize(&mut rem_keys);
 
     let eps = 1e-8 * diag;
     let min_area2 = 1e-11 * diag * diag;

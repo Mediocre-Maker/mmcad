@@ -78,6 +78,8 @@ pub struct Scene {
     pub eval_warnings: Vec<String>,
     consumed_in_bool: Vec<String>,
     pub scene_intents: Vec<String>,
+    pub authoring_traps: Vec<(&'static str, String)>,
+    pub defer_trap_errors: bool,
 }
 
 impl Default for Scene {
@@ -104,7 +106,31 @@ impl Scene {
             eval_warnings: Vec::new(),
             consumed_in_bool: Vec::new(),
             scene_intents: Vec::new(),
+            authoring_traps: Vec::new(),
+            defer_trap_errors: false,
         }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    pub fn record_authoring_trap(&mut self, code: &'static str, msg: String) -> Result<(), String> {
+        if !self.authoring_traps.iter().any(|(c, m)| *c == code && m == &msg) {
+            self.authoring_traps.push((code, msg.clone()));
+        }
+        if !self.eval_warnings.iter().any(|w| w == &msg) {
+            self.eval_warnings.push(msg.clone());
+        }
+        if self.strict_manifold && !self.defer_trap_errors {
+            Err(format!("authoring trap [{code}]: {msg}"))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    pub fn take_authoring_traps(&mut self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut self.authoring_traps)
     }
 
     pub fn mark_part_consumed(&mut self, name: &str) {

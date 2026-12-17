@@ -402,7 +402,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
 
     // Exact 2D Monotone-Chain Convex Hull + Exact Edge-Aligned Rotating Calipers OBB!
     let mut pts: Vec<[f64; 2]> = uvs.clone();
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    crate::det_math::sort_pts_2d(&mut pts);
     pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-11 && (a[1] - b[1]).abs() < 1e-11);
     let cross2 = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| -> f64 {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
@@ -627,36 +627,23 @@ fn try_pack_single(
 /// Multi-strategy MaxRects packer: evaluates 3 sort orders (MaxSide, Area, Perimeter) x
 /// 3 heuristics (BSSF, BAF, BL), returning the first feasible packing at target bin size!
 fn try_pack_maxrects(sizes: &[(f64, f64)], bin: f64, pad: f64) -> Option<Vec<(f64, f64, bool)>> {
+    use crate::det_math::{f64_total_key_desc, sort_keys2_usize};
     let n = sizes.len();
-    let mut ord_max: Vec<usize> = (0..n).collect();
-    ord_max.sort_by(|&a, &b| {
-        sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1))
-            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
-            .then_with(|| a.cmp(&b))
-    });
-    let mut ord_area: Vec<usize> = (0..n).collect();
-    ord_area.sort_by(|&a, &b| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)).then_with(|| a.cmp(&b)));
-    let mut ord_perim: Vec<usize> = (0..n).collect();
-    ord_perim.sort_by(|&a, &b| (sizes[b].0 + sizes[b].1).total_cmp(&(sizes[a].0 + sizes[a].1)).then_with(|| a.cmp(&b)));
-
-    let mut ord_diff: Vec<usize> = (0..n).collect();
-    ord_diff.sort_by(|&a, &b| {
-        (sizes[b].0 - sizes[b].1).abs().total_cmp(&(sizes[a].0 - sizes[a].1).abs())
-            .then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1)))
-            .then_with(|| a.cmp(&b))
-    });
-    let mut ord_min: Vec<usize> = (0..n).collect();
-    ord_min.sort_by(|&a, &b| {
-        sizes[b].0.min(sizes[b].1).total_cmp(&sizes[a].0.min(sizes[a].1))
-            .then_with(|| sizes[b].0.max(sizes[b].1).total_cmp(&sizes[a].0.max(sizes[a].1)))
-            .then_with(|| a.cmp(&b))
-    });
-    let mut ord_ratio: Vec<usize> = (0..n).collect();
-    ord_ratio.sort_by(|&a, &b| {
-        let ra = sizes[a].0.max(sizes[a].1) / sizes[a].0.min(sizes[a].1).max(1e-6);
-        let rb = sizes[b].0.max(sizes[b].1) / sizes[b].0.min(sizes[b].1).max(1e-6);
-        rb.total_cmp(&ra).then_with(|| (sizes[b].0 * sizes[b].1).total_cmp(&(sizes[a].0 * sizes[a].1))).then_with(|| a.cmp(&b))
-    });
+    let mut keys: Vec<(i64, i64, usize)> = Vec::with_capacity(n);
+    let mut make_ord = |f: fn(f64, f64) -> (i64, i64)| -> Vec<usize> {
+        keys.clear();
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            let (k0, k1) = f(w, h);
+            keys.push((k0, k1, i));
+        }
+        sort_keys2_usize(&mut keys)
+    };
+    let ord_max = make_ord(|w, h| (f64_total_key_desc(w.max(h)), f64_total_key_desc(w * h)));
+    let ord_area = make_ord(|w, h| (f64_total_key_desc(w * h), 0));
+    let ord_perim = make_ord(|w, h| (f64_total_key_desc(w + h), 0));
+    let ord_diff = make_ord(|w, h| (f64_total_key_desc((w - h).abs()), f64_total_key_desc(w * h)));
+    let ord_min = make_ord(|w, h| (f64_total_key_desc(w.min(h)), f64_total_key_desc(w.max(h))));
+    let ord_ratio = make_ord(|w, h| (f64_total_key_desc(w.max(h) / w.min(h).max(1e-6)), f64_total_key_desc(w * h)));
 
     // Fast heuristics first, then deeper ContactPoint & extra sort orders
     for ord in [&ord_max, &ord_area, &ord_perim, &ord_diff, &ord_min, &ord_ratio] {

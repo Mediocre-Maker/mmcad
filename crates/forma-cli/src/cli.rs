@@ -5,6 +5,9 @@
 //! - `1`: usage/CLI argument error, file I/O error, parse/evaluation runtime error
 //! - `2`: geometry invariant (`--strict`) or 3D-printing DFM gate failure
 
+#[path = "verify.rs"]
+mod verify;
+
 use forma_core::dfm::count_solid_shells;
 use forma_core::import::import_mesh_with_meta;
 use forma_core::math::Vec3;
@@ -13,11 +16,15 @@ use forma_core::{
     PrintCheckReport, RenderOpts, RenderView, Scene,
 };
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
+use verify::{
+    build_canonical_baseline, diff_canonical_baseline, map_bool, map_str, map_u64,
+    verify_asset_parts, verify_scene_parts, VerifyIntent, VerifyReport,
+};
 
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
@@ -60,6 +67,10 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--min-wall"
             | "--max-overhang"
             | "--bed"
+            | "--intent"
+            | "--max-tris"
+            | "--save-baseline"
+            | "--baseline"
             | "-t"
             | "--topic"
     )
@@ -95,6 +106,8 @@ fn split_long_flag(arg: &str) -> (&str, Option<&str>) {
     (arg, None)
 }
 
+#[cold]
+#[inline(never)]
 fn take_val(
     args: &[String],
     i: &mut usize,
@@ -115,6 +128,8 @@ fn take_val(
     exit_error(as_json, EXIT_ERROR, &format!("{flag} requires {expect}"));
 }
 
+#[cold]
+#[inline(never)]
 fn exit_error(as_json: bool, exit_code: i32, msg: &str) -> ! {
     if as_json {
         println!(
@@ -131,6 +146,8 @@ fn exit_error(as_json: bool, exit_code: i32, msg: &str) -> ! {
     process::exit(exit_code);
 }
 
+#[cold]
+#[inline(never)]
 fn exit_invariant_error(as_json: bool, msg: &str) -> ! {
     if as_json {
         println!(
@@ -152,10 +169,24 @@ fn exit_invariant_error(as_json: bool, msg: &str) -> ! {
     process::exit(EXIT_GATE_FAIL);
 }
 
+#[cold]
 fn is_invariant_error(err: &str) -> bool {
-    err.contains("invariant violation on ")
+    forma_core::dfm::contains_ascii_ci(err, "invariant violation on ")
 }
 
+#[cold]
+fn join_issue_msgs(issues: &[DfmIssue]) -> String {
+    let mut s = String::new();
+    for (idx, it) in issues.iter().enumerate() {
+        if idx > 0 {
+            s.push_str("; ");
+        }
+        s.push_str(&it.message);
+    }
+    s
+}
+
+#[cold]
 fn parse_min_wall(raw: &str, as_json: bool) -> f64 {
     let val = raw.parse::<f64>().unwrap_or(f64::NAN);
     if !val.is_finite() || val <= 0.0 {
@@ -168,6 +199,7 @@ fn parse_min_wall(raw: &str, as_json: bool) -> f64 {
     val
 }
 
+#[cold]
 fn parse_max_overhang(raw: &str, as_json: bool) -> f64 {
     let val = raw.parse::<f64>().unwrap_or(f64::NAN);
     if !val.is_finite() || val <= 0.0 || val >= 90.0 {
@@ -180,6 +212,7 @@ fn parse_max_overhang(raw: &str, as_json: bool) -> f64 {
     val
 }
 
+#[cold]
 fn parse_render_size(raw: &str, as_json: bool) -> usize {
     match raw.parse::<usize>() {
         Ok(n) if n > 0 => n,
@@ -187,6 +220,76 @@ fn parse_render_size(raw: &str, as_json: bool) -> usize {
     }
 }
 
+#[cold]
+fn parse_max_tris(raw: &str, as_json: bool) -> usize {
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => n,
+        _ => exit_error(as_json, EXIT_ERROR, "--max-tris must be a positive integer"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn handle_baseline(
+    baseline_doc: &Value,
+    save_path: Option<&Path>,
+    cmp_path: Option<&Path>,
+    intent: VerifyIntent,
+    as_json: bool,
+) -> Option<i32> {
+    if let Some(sp) = save_path {
+        let s = serde_json::to_string(baseline_doc).unwrap_or_else(|e| {
+            exit_error(as_json, EXIT_ERROR, &format!("baseline serialize error: {e}"))
+        });
+        if let Err(e) = std::fs::write(sp, s) {
+            exit_error(
+                as_json,
+                EXIT_ERROR,
+                &format!("cannot write baseline '{}': {e}", sp.display()),
+            );
+        }
+    }
+    let bp = cmp_path?;
+    let raw = std::fs::read_to_string(bp).unwrap_or_else(|e| {
+        exit_error(
+            as_json,
+            EXIT_ERROR,
+            &format!("cannot read baseline '{}': {e}", bp.display()),
+        )
+    });
+    let saved: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+        exit_error(
+            as_json,
+            EXIT_ERROR,
+            &format!("invalid baseline JSON '{}': {e}", bp.display()),
+        )
+    });
+    let regressions = diff_canonical_baseline(baseline_doc, &saved)
+        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+    let pass = regressions.is_empty();
+    let code = if pass { EXIT_OK } else { EXIT_GATE_FAIL };
+    if as_json {
+        let mut m = Map::new();
+        map_bool(&mut m, &[("ok", pass), ("baseline_pass", pass)]);
+        m.insert("exit_code".into(), Value::from(code));
+        map_str(&mut m, &[("intent", intent.as_str())]);
+        let rval = serde_json::to_value(&regressions).unwrap_or(Value::Null);
+        m.insert("regressions".into(), rval.clone());
+        if !pass {
+            let summary = join_issue_msgs(&regressions);
+            map_str(&mut m, &[("error", &summary)]);
+            m.insert("violations".into(), rval);
+        }
+        println!("{}", Value::Object(m));
+    } else if !pass {
+        for r in &regressions {
+            println!("REGRESSION [{}]: {}", r.code, r.message);
+        }
+    }
+    Some(code)
+}
+
+#[cold]
 fn parse_focus_vec3(raw: &str, as_json: bool) -> Vec3 {
     let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
     if parts.len() != 3 {
@@ -204,15 +307,16 @@ fn parse_focus_vec3(raw: &str, as_json: bool) -> Vec3 {
     Vec3::new(parse_f(parts[0]), parse_f(parts[1]), parse_f(parts[2]))
 }
 
+#[cold]
 fn print_help(bin: &str) {
     println!(
         "{bin} {VERSION} — lightweight pure-Rust headless 3D polyhedral modeling & DFM engine\n\
          \n\
          USAGE:\n\
            {bin} schema [--json]\n\
-           {bin} eval [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--json]\n\
-           {bin} check|lint [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-print-check] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
-           {bin} inspect <file.(glb|3mf|stl|obj)> [--unit mm|cm|m|in] [--print-check] [--strict] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--yup|--no-yup] [--json]\n\
+           {bin} eval [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--json]\n\
+           {bin} check|lint [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
+           {bin} inspect <file.(glb|3mf|stl|obj)> [--unit mm|cm|m|in] [--print-check] [--strict] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--yup|--no-yup] [--json]\n\
            {bin} render [-e SCRIPT | file | -] --out preview.png [--size 512] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
            {bin} draw [-e SCRIPT | file | -] --out blueprint.svg [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
            {bin} spec [--dialect pipe|compact] [--gbnf] [--topic NAME] [--json]\n\
@@ -227,14 +331,16 @@ fn print_help(bin: &str) {
     );
 }
 
-const SCHEMA_JSON_TEMPLATE: &str = r#"{"commands":[{"args":[],"examples":["mmcad schema --json"],"flags":[{"default":false,"description":"Emit single-line compact JSON to stdout.","name":"--json","type":"boolean"}],"name":"schema","summary":"Emit machine-readable CLI schema describing commands, flags, formats, units, and exit codes."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad eval -e \"b = box(20, 20, 10, z0=0)\" --out box.glb --json","mmcad eval --strict --print-check --bed 256x256x256 --json part.forma"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold/watertight topological invariants (exit 2 on failure).","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks during evaluation.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate after evaluation (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm (e.g. 256x256x256).","name":"--bed","type":"string"},{"default":false,"description":"Export/render/check all named scene parts together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit KHR_mesh_quantization compressed .glb vertex attributes.","name":"--quantize","type":"boolean"},{"description":"Export CAD/mesh output (.glb, .3mf, .step, .stl, .obj, .blend).","name":"--out","short":"-o","type":"path"},{"description":"Render studio preview PNG.","name":"--render","type":"path"},{"description":"Export dimensioned orthographic SVG blueprint.","name":"--draw","type":"path"},{"default":512,"description":"Studio PNG view size in pixels.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":1.0,"description":"Studio PNG orthographic zoom factor.","name":"--zoom","type":"number"},{"description":"Studio PNG camera focus point x,y,z in active units.","name":"--focus","type":"string"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"eval","summary":"Evaluate a modeling script from -e, file, or stdin with transactional strict checks, optional DFM gate, and exports."},{"aliases":["lint"],"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad check -e \"enc = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)\" --json","mmcad check --bed 256x256x256 --min-wall 1.0 --json bracket.forma"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Allow non-manifold geometry past evaluation into DFM report.","name":"--no-strict","type":"boolean"},{"default":false,"description":"Skip 3D-printing DFM checks and run strict manifold check only.","name":"--no-print-check","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm.","name":"--bed","type":"string"},{"default":false,"description":"Check all named scene parts merged together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"check","summary":"Validate script geometry and 3D-printing/structural DFM printability (--strict + --print-check enabled by default; alias: lint)."},{"args":[{"description":"Path to external mesh file (.glb, .3mf, .stl, .obj).","name":"file","required":true}],"examples":["mmcad inspect part.3mf --print-check --json","mmcad inspect model.glb --unit m --json"],"flags":[{"description":"Override mesh unit (defaults to 3MF <model unit>, GLB meters, or mm).","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate on the imported mesh (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":false,"description":"Exit 2 if the imported mesh is not a valid closed manifold solid.","name":"--strict","type":"boolean"},{"default":0.8,"description":"Minimum wall thickness threshold in mm for --print-check.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning threshold in degrees for --print-check.","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm for --print-check.","name":"--bed","type":"string"},{"description":"Force Y-up -> Z-up conversion when importing .glb.","name":"--yup","type":"boolean"},{"description":"Disable Y-up -> Z-up conversion when importing .glb.","name":"--no-yup","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"inspect","summary":"Inspect an external .glb, .3mf, .stl, or .obj mesh file for dimensions in mm, topology, volume, and optional DFM checks."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad render -e \"b = box(20, 20, 10)\" --out preview.png --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output PNG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":512,"description":"Pixel size per image.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":1.0,"description":"Studio PNG orthographic zoom factor.","name":"--zoom","type":"number"},{"description":"Studio PNG camera focus point x,y,z in active units.","name":"--focus","type":"string"},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"render","summary":"Evaluate a script and render a 4-view studio PNG preview."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad draw -e \"b = box(20, 20, 10)\" --out blueprint.svg --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output SVG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"draw","summary":"Evaluate a script and export a dimensioned orthographic SVG engineering blueprint."},{"args":[{"description":"Optional topic name (hardsurface, nature, deform, curves, uv, remesh, scene, print).","name":"topic","required":false}],"examples":["mmcad spec --json","mmcad spec --topic print --json"],"flags":[{"default":"pipe","description":"Language dialect specification.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"description":"On-demand domain topic guide.","name":"--topic","short":"-t","type":"string","values":["hardsurface","nature","deform","curves","uv","remesh","scene","print"]},{"default":false,"description":"Emit formal GBNF grammar for constrained decoding.","name":"--gbnf","type":"boolean"},{"default":false,"description":"Emit single JSON envelope containing the spec string.","name":"--json","type":"boolean"}],"name":"spec","summary":"Print Forma-Pipe or Forma-DSL modeling specification, topic guide, or formal GBNF grammar."},{"args":[],"examples":["mmcad version --json"],"flags":[{"default":false,"description":"Emit JSON version metadata.","name":"--json","type":"boolean"}],"name":"version","summary":"Print CLI version metadata."}],"default_dialect":"pipe","default_unit":"mm","dialects":["pipe","compact"],"exit_code":0,"exit_codes":{"0":"success / all requested checks passed","1":"usage/CLI argument error, file I/O error, or parse/evaluation runtime error","2":"geometry invariant (--strict) or 3D-printing DFM gate failure"},"export_formats":["glb","3mf","step","stp","stl","obj","png","svg","blend"],"import_formats":["glb","3mf","stl","obj"],"license":"MIT","ok":true,"schema_version":"1.0.0","tool":"mmcad","units":["mm","cm","m","in"]}"#;
+const SCHEMA_JSON_TEMPLATE: &str = r#"{"commands":[{"args":[],"examples":["mmcad schema --json"],"flags":[{"default":false,"description":"Emit single-line compact JSON to stdout.","name":"--json","type":"boolean"}],"name":"schema","summary":"Emit machine-readable CLI schema describing commands, flags, formats, units, and exit codes."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad eval -e \"b = box(20, 20, 10, z0=0)\" --out box.glb --json","mmcad eval --strict --print-check --bed 256x256x256 --json part.forma"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold/watertight topological invariants (exit 2 on failure).","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks during evaluation.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate after evaluation (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":"manufacture","description":"Verification profile intent.","name":"--intent","type":"string","values":["manufacture","asset","scene"]},{"description":"Max triangle budget.","name":"--max-tris","type":"integer"},{"description":"Save baseline JSON.","name":"--save-baseline","type":"path"},{"description":"Compare against baseline JSON.","name":"--baseline","type":"path"},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm (e.g. 256x256x256).","name":"--bed","type":"string"},{"default":false,"description":"Export/render/check all named scene parts together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit KHR_mesh_quantization compressed .glb vertex attributes.","name":"--quantize","type":"boolean"},{"description":"Export CAD/mesh output (.glb, .3mf, .step, .stl, .obj, .blend).","name":"--out","short":"-o","type":"path"},{"description":"Render studio preview PNG.","name":"--render","type":"path"},{"description":"Export dimensioned orthographic SVG blueprint.","name":"--draw","type":"path"},{"default":512,"description":"Studio PNG view size in pixels.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":1.0,"description":"Studio PNG orthographic zoom factor.","name":"--zoom","type":"number"},{"description":"Studio PNG camera focus point x,y,z in active units.","name":"--focus","type":"string"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"eval","summary":"Evaluate a modeling script from -e, file, or stdin with transactional strict checks, optional DFM gate, and exports."},{"aliases":["lint"],"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad check -e \"enc = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)\" --json","mmcad check --intent asset --max-tris 5000 --json prop.fp"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Allow non-manifold geometry past evaluation into DFM report.","name":"--no-strict","type":"boolean"},{"default":false,"description":"Skip 3D-printing DFM checks and run strict manifold check only.","name":"--no-print-check","type":"boolean"},{"default":"manufacture","description":"Verification profile intent.","name":"--intent","type":"string","values":["manufacture","asset","scene"]},{"description":"Max triangle budget.","name":"--max-tris","type":"integer"},{"description":"Save baseline JSON.","name":"--save-baseline","type":"path"},{"description":"Compare against baseline JSON.","name":"--baseline","type":"path"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":0.8,"description":"Minimum wall thickness threshold in mm.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning angle from vertical (0..90 deg).","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm.","name":"--bed","type":"string"},{"default":false,"description":"Check all named scene parts merged together.","name":"--scene","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"check","summary":"Validate script geometry against manufacture, asset, or scene verification profile (alias: lint)."},{"args":[{"description":"Path to external mesh file (.glb, .3mf, .stl, .obj).","name":"file","required":true}],"examples":["mmcad inspect part.3mf --print-check --json","mmcad inspect model.glb --intent asset --json"],"flags":[{"description":"Override mesh unit (defaults to 3MF <model unit>, GLB meters, or mm).","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Run 3D-printing DFM gate on the imported mesh (exit 2 on failure).","name":"--print-check","type":"boolean"},{"default":false,"description":"Exit 2 if the imported mesh is not a valid closed manifold solid.","name":"--strict","type":"boolean"},{"default":"manufacture","description":"Verification profile intent.","name":"--intent","type":"string","values":["manufacture","asset","scene"]},{"description":"Max triangle budget.","name":"--max-tris","type":"integer"},{"description":"Save baseline JSON.","name":"--save-baseline","type":"path"},{"description":"Compare against baseline JSON.","name":"--baseline","type":"path"},{"default":0.8,"description":"Minimum wall thickness threshold in mm for --print-check.","name":"--min-wall","type":"number","unit":"mm"},{"default":45.0,"description":"Overhang warning threshold in degrees for --print-check.","name":"--max-overhang","type":"number","unit":"deg"},{"description":"Optional printer build volume WxDxH in mm for --print-check.","name":"--bed","type":"string"},{"description":"Force Y-up -> Z-up conversion when importing .glb.","name":"--yup","type":"boolean"},{"description":"Disable Y-up -> Z-up conversion when importing .glb.","name":"--no-yup","type":"boolean"},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"inspect","summary":"Inspect an external .glb, .3mf, .stl, or .obj mesh file for dimensions in mm, topology, volume, and optional DFM checks."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad render -e \"b = box(20, 20, 10)\" --out preview.png --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output PNG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":512,"description":"Pixel size per image.","name":"--size","type":"integer"},{"default":"quad","description":"Studio PNG camera view.","name":"--view","type":"string","values":["quad","iso","front","right","top","back","left","bottom"]},{"default":1.0,"description":"Studio PNG orthographic zoom factor.","name":"--zoom","type":"number"},{"description":"Studio PNG camera focus point x,y,z in active units.","name":"--focus","type":"string"},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"render","summary":"Evaluate a script and render a 4-view studio PNG preview."},{"args":[{"description":"Script file path or '-' for stdin (omit when using -e/--expr).","name":"input","required":false}],"examples":["mmcad draw -e \"b = box(20, 20, 10)\" --out blueprint.svg --json"],"flags":[{"description":"Inline modeling script expression.","name":"--expr","short":"-e","type":"string"},{"description":"Output SVG file path.","name":"--out","required":true,"short":"-o","type":"path"},{"default":false,"description":"Composite all public scene parts.","name":"--scene","type":"boolean"},{"default":"pipe","description":"Script syntax dialect.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"default":true,"description":"Enforce strict manifold invariants.","name":"--strict","type":"boolean"},{"default":false,"description":"Disable strict topological rollbacks.","name":"--no-strict","type":"boolean"},{"default":"mm","description":"Override modeling length unit.","name":"--unit","short":"-u","type":"string","values":["mm","cm","m","in"]},{"default":false,"description":"Emit exactly one valid JSON object on stdout.","name":"--json","type":"boolean"}],"name":"draw","summary":"Evaluate a script and export a dimensioned orthographic SVG engineering blueprint."},{"args":[{"description":"Optional topic name (hardsurface, nature, deform, curves, uv, remesh, scene, print).","name":"topic","required":false}],"examples":["mmcad spec --json","mmcad spec --topic print --json"],"flags":[{"default":"pipe","description":"Language dialect specification.","name":"--dialect","short":"-d","type":"string","values":["pipe","compact"]},{"description":"On-demand domain topic guide.","name":"--topic","short":"-t","type":"string","values":["hardsurface","nature","deform","curves","uv","remesh","scene","print"]},{"default":false,"description":"Emit formal GBNF grammar for constrained decoding.","name":"--gbnf","type":"boolean"},{"default":false,"description":"Emit single JSON envelope containing the spec string.","name":"--json","type":"boolean"}],"name":"spec","summary":"Print Forma-Pipe or Forma-DSL modeling specification, topic guide, or formal GBNF grammar."},{"args":[],"examples":["mmcad version --json"],"flags":[{"default":false,"description":"Emit JSON version metadata.","name":"--json","type":"boolean"}],"name":"version","summary":"Print CLI version metadata."}],"default_dialect":"pipe","default_unit":"mm","dialects":["pipe","compact"],"exit_code":0,"exit_codes":{"0":"success / all requested checks passed","1":"usage/CLI argument error, file I/O error, or parse/evaluation runtime error","2":"geometry invariant (--strict) or DFM/verification gate failure"},"export_formats":["glb","3mf","step","stp","stl","obj","png","svg","blend"],"import_formats":["glb","3mf","stl","obj"],"license":"MIT","ok":true,"schema_version":"1.0.0","tool":"mmcad","units":["mm","cm","m","in"]}"#;
 
+#[cold]
 fn build_schema_json() -> Value {
     let mut v: Value = serde_json::from_str(SCHEMA_JSON_TEMPLATE).expect("valid schema json");
     v["version"] = Value::String(VERSION.to_string());
     v
 }
 
+#[cold]
 fn cmd_schema(args: &[String], bin: &str, as_json: bool) {
     for arg in args {
         match arg.as_str() {
@@ -254,6 +360,7 @@ fn cmd_schema(args: &[String], bin: &str, as_json: bool) {
     }
 }
 
+#[cold]
 fn cmd_version(args: &[String], bin: &str, as_json: bool) {
     for arg in args {
         match arg.as_str() {
@@ -278,6 +385,7 @@ fn cmd_version(args: &[String], bin: &str, as_json: bool) {
     }
 }
 
+#[cold]
 fn cmd_spec(args: &[String], bin: &str, as_json: bool) {
     let mut dialect = Dialect::Pipe;
     let mut gbnf = false;
@@ -367,6 +475,7 @@ fn cmd_spec(args: &[String], bin: &str, as_json: bool) {
     }
 }
 
+#[cold]
 fn export_with_blend_bridge(
     scene: &Scene,
     out: &Path,
@@ -429,6 +538,7 @@ fn export_with_blend_bridge(
     }
 }
 
+#[cold]
 fn load_script(expr: Option<String>, in_file: Option<String>, as_json: bool) -> String {
     if expr.is_some() && in_file.is_some() {
         exit_error(
@@ -481,6 +591,11 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     let mut quantize = false;
     let mut cli_unit: Option<LengthUnit> = None;
     let mut print_check = mode == ScriptMode::Check;
+    let mut intent = VerifyIntent::Manufacture;
+    let mut intent_explicit = false;
+    let mut max_tris: Option<usize> = None;
+    let mut save_baseline: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
     let mut min_wall_mm: f64 = 0.8;
     let mut max_overhang_deg: f64 = 45.0;
     let mut bed_mm: Option<[f64; 3]> = None;
@@ -557,6 +672,24 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
                 }
                 print_check = false;
                 i += 1;
+            }
+            "--intent" if matches!(mode, ScriptMode::Eval | ScriptMode::Check) => {
+                let val = take_val(args, &mut i, inline, flag, "manufacture|asset|scene", as_json);
+                intent = VerifyIntent::parse(&val)
+                    .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+                intent_explicit = true;
+            }
+            "--max-tris" if matches!(mode, ScriptMode::Eval | ScriptMode::Check) => {
+                let val = take_val(args, &mut i, inline, flag, "positive integer", as_json);
+                max_tris = Some(parse_max_tris(&val, as_json));
+            }
+            "--save-baseline" if matches!(mode, ScriptMode::Eval | ScriptMode::Check) => {
+                let val = take_val(args, &mut i, inline, flag, "baseline JSON path", as_json);
+                save_baseline = Some(PathBuf::from(val));
+            }
+            "--baseline" if matches!(mode, ScriptMode::Eval | ScriptMode::Check) => {
+                let val = take_val(args, &mut i, inline, flag, "baseline JSON path", as_json);
+                baseline_path = Some(PathBuf::from(val));
             }
             "--min-wall" if matches!(mode, ScriptMode::Eval | ScriptMode::Check) => {
                 let val = take_val(args, &mut i, inline, flag, "thickness in mm", as_json);
@@ -660,7 +793,8 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
 
     let src = load_script(expr, in_file, as_json);
     let mut scene = Scene::new();
-    scene.strict_manifold = strict;
+    scene.strict_manifold = strict && intent == VerifyIntent::Manufacture;
+    scene.defer_trap_errors = true;
     scene.unit = cli_unit.unwrap_or(LengthUnit::Mm);
 
     let mut obs = match eval_script(&mut scene, dialect, &src) {
@@ -677,7 +811,9 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
         if obs.unit != u {
             let old_tok = format!("unit={}", obs.unit);
             let new_tok = format!("unit={u}");
-            obs.text = obs.text.replacen(&old_tok, &new_tok, 1);
+            if let Some(p) = obs.text.as_bytes().windows(old_tok.len()).position(|w| w == old_tok.as_bytes()) {
+                obs.text.replace_range(p..p + old_tok.len(), &new_tok);
+            }
             scene.unit = u;
             obs.unit = u;
         }
@@ -763,82 +899,242 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
         return;
     }
 
-    let dfm_report: Option<PrintCheckReport> = if print_check {
-        let cfg = PrintCheckConfig {
-            unit: scene.unit,
+    let traps = scene.take_authoring_traps();
+    let empty_parts = scene.part_names().is_empty();
+    let run_verify = mode == ScriptMode::Check
+        || print_check
+        || intent_explicit
+        || max_tris.is_some()
+        || save_baseline.is_some()
+        || baseline_path.is_some();
+
+    let mut violations: Vec<DfmIssue> = Vec::new();
+    for &(code, ref msg) in &traps {
+        violations.push(DfmIssue {
+            severity: "error".into(),
+            code: code.to_string(),
+            message: msg.clone(),
+        });
+    }
+    if empty_parts {
+        violations.push(DfmIssue {
+            severity: "error".into(),
+            code: "empty_export".into(),
+            message: "evaluation produced 0 exported parts (parts=0)".into(),
+        });
+    }
+
+    if run_verify {
+        run_script_verification(
+            mode,
+            &scene,
+            &obs,
+            strict,
+            export_scene,
+            print_check,
+            intent,
+            max_tris,
+            save_baseline.as_deref(),
+            baseline_path.as_deref(),
             min_wall_mm,
             max_overhang_deg,
             bed_mm,
-        };
-        Some(
-            scene
-                .check_scene_printability(export_scene, None, &cfg)
-                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e.to_string())),
-        )
-    } else {
-        None
-    };
+            as_json,
+            violations,
+            &traps,
+            empty_parts,
+        );
+        return;
+    }
 
-    let mut violations: Vec<DfmIssue> = Vec::new();
-    if strict && !obs.ok {
-        violations.push(DfmIssue {
+    let trap_fail = strict && !violations.is_empty();
+    let exit_code = if trap_fail { EXIT_GATE_FAIL } else { EXIT_OK };
+    if as_json {
+        let mut val = serde_json::to_value(&obs).unwrap();
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".into(), json!(!trap_fail));
+            obj.insert("exit_code".into(), json!(exit_code));
+            if trap_fail {
+                let summary = join_issue_msgs(&violations);
+                obj.insert("error".into(), json!(summary));
+                obj.insert("violations".into(), serde_json::to_value(&violations).unwrap());
+            }
+        }
+        println!("{}", serde_json::to_string(&val).unwrap());
+    } else {
+        println!("{}", obs.text);
+        if trap_fail {
+            for v in &violations {
+                eprintln!("ERR [{}]: {}", v.code, v.message);
+            }
+        }
+    }
+    if exit_code != EXIT_OK {
+        process::exit(exit_code);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_script_verification(
+    mode: ScriptMode,
+    scene: &Scene,
+    obs: &forma_core::Observation,
+    strict: bool,
+    export_scene: bool,
+    print_check: bool,
+    intent: VerifyIntent,
+    max_tris: Option<usize>,
+    save_baseline: Option<&Path>,
+    baseline_path: Option<&Path>,
+    min_wall_mm: f64,
+    max_overhang_deg: f64,
+    bed_mm: Option<[f64; 3]>,
+    as_json: bool,
+    mut violations: Vec<DfmIssue>,
+    traps: &[(&'static str, String)],
+    empty_parts: bool,
+) {
+    let active_parts = scene.active_assembly_parts();
+    let mut dfm_report: Option<PrintCheckReport> = None;
+    let mut verify_rep: Option<VerifyReport> = None;
+    let mut extra_errors: Vec<DfmIssue> = Vec::new();
+
+    match intent {
+        VerifyIntent::Manufacture => {
+            if print_check && !empty_parts {
+                let cfg = PrintCheckConfig {
+                    unit: scene.unit,
+                    min_wall_mm,
+                    max_overhang_deg,
+                    bed_mm,
+                };
+                dfm_report = Some(
+                    scene
+                        .check_scene_printability(export_scene, None, &cfg)
+                        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e.to_string())),
+                );
+            }
+            if let Some(limit) = max_tris {
+                let t: usize = active_parts.iter().map(|&(_, m)| MeshInvariants::compute(m).tris).sum();
+                if t > limit {
+                    let issue = DfmIssue {
+                        severity: "error".into(),
+                        code: "max_tris_exceeded".into(),
+                        message: format!("triangle count {t} exceeds --max-tris budget {limit}"),
+                    };
+                    extra_errors.push(issue.clone());
+                    violations.push(issue);
+                }
+            }
+        }
+        VerifyIntent::Asset => {
+            let r = verify_asset_parts(&active_parts, &scene.scene_intents, scene.unit, max_tris);
+            violations.extend(r.errors.clone());
+            verify_rep = Some(r);
+        }
+        VerifyIntent::Scene => {
+            let r = verify_scene_parts(&active_parts, &scene.scene_intents, scene.unit, max_tris);
+            violations.extend(r.errors.clone());
+            verify_rep = Some(r);
+        }
+    }
+
+    if intent == VerifyIntent::Manufacture && strict && !obs.ok {
+        let issue = DfmIssue {
             severity: "error".into(),
             code: "invariant_violation".into(),
             message: "strict manifold/watertight invariant check failed".into(),
-        });
+        };
+        extra_errors.push(issue.clone());
+        violations.push(issue);
     }
     if let Some(ref dfm) = dfm_report {
         violations.extend(dfm.errors.clone());
     }
-    let gate_failed = (strict && !obs.ok) || dfm_report.as_ref().is_some_and(|d| !d.pass);
+
+    if save_baseline.is_some() || baseline_path.is_some() {
+        let base_doc = build_canonical_baseline(
+            intent,
+            scene.unit,
+            &active_parts,
+            &scene.scene_intents,
+            dfm_report.as_ref(),
+            verify_rep.as_ref(),
+            traps,
+            &extra_errors,
+        );
+        if let Some(code) = handle_baseline(
+            &base_doc,
+            save_baseline,
+            baseline_path,
+            intent,
+            as_json,
+        ) {
+            if code != EXIT_OK {
+                process::exit(code);
+            }
+            return;
+        }
+    }
+
+    let gate_failed = (intent == VerifyIntent::Manufacture && strict && !obs.ok)
+        || dfm_report.as_ref().is_some_and(|d| !d.pass)
+        || verify_rep.as_ref().is_some_and(|v| !v.pass)
+        || !traps.is_empty()
+        || empty_parts
+        || !extra_errors.is_empty();
     let exit_code = if gate_failed { EXIT_GATE_FAIL } else { EXIT_OK };
 
     if as_json {
-        if mode == ScriptMode::Check {
-            let mut obj = json!({
-                "ok": !gate_failed,
-                "exit_code": exit_code,
-                "unit": obs.unit,
-                "elapsed_ms": obs.elapsed_ms,
-                "strict": strict,
-                "parts": obs.parts,
-                "warnings": obs.warnings,
-                "violations": violations,
-                "dfm": dfm_report,
-            });
-            if gate_failed {
-                let summary = violations
-                    .iter()
-                    .map(|v| v.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                obj["error"] = json!(summary);
-            }
-            println!("{}", serde_json::to_string(&obj).unwrap());
+        let mut obj = if mode == ScriptMode::Check {
+            let mut m = Map::new();
+            map_bool(&mut m, &[("ok", !gate_failed), ("strict", strict)]);
+            m.insert("exit_code".into(), Value::from(exit_code));
+            map_str(&mut m, &[("intent", intent.as_str()), ("unit", obs.unit.as_str())]);
+            m.insert("elapsed_ms".into(), Value::from(obs.elapsed_ms));
+            m.insert("parts".into(), serde_json::to_value(&obs.parts).unwrap_or(Value::Null));
+            m.insert("warnings".into(), serde_json::to_value(&obs.warnings).unwrap_or(Value::Null));
+            m.insert("violations".into(), serde_json::to_value(&violations).unwrap_or(Value::Null));
+            m.insert("dfm".into(), serde_json::to_value(&dfm_report).unwrap_or(Value::Null));
+            m
         } else {
-            let mut val = serde_json::to_value(&obs).unwrap();
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("ok".into(), json!(!gate_failed));
-                obj.insert("exit_code".into(), json!(exit_code));
-                if let Some(ref dfm) = dfm_report {
-                    obj.insert("print_check".into(), serde_json::to_value(dfm).unwrap());
-                }
-                if gate_failed {
-                    let summary = violations
-                        .iter()
-                        .map(|v| v.message.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    obj.insert("error".into(), json!(summary));
-                    obj.insert("violations".into(), serde_json::to_value(&violations).unwrap());
-                }
+            let mut m = serde_json::to_value(obs)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            map_bool(&mut m, &[("ok", !gate_failed)]);
+            m.insert("exit_code".into(), Value::from(exit_code));
+            map_str(&mut m, &[("intent", intent.as_str())]);
+            if let Some(ref dfm) = dfm_report {
+                m.insert("print_check".into(), serde_json::to_value(dfm).unwrap_or(Value::Null));
             }
-            println!("{}", serde_json::to_string(&val).unwrap());
+            m
+        };
+        if let Some(ref vr) = verify_rep {
+            obj.insert("verify".into(), vr.to_json_value());
         }
+        if gate_failed {
+            let summary = join_issue_msgs(&violations);
+            obj.insert("error".into(), Value::from(summary));
+            if mode != ScriptMode::Check {
+                obj.insert("violations".into(), serde_json::to_value(&violations).unwrap_or(Value::Null));
+            }
+        }
+        println!("{}", Value::Object(obj));
     } else {
         println!("{}", obs.text);
         if let Some(ref dfm) = dfm_report {
             println!("{}", dfm.summary_text());
+        }
+        if let Some(ref vr) = verify_rep {
+            println!("{}", vr.summary_text());
+        }
+        for v in &violations {
+            if dfm_report.is_none() && verify_rep.is_none() {
+                eprintln!("ERR [{}]: {}", v.code, v.message);
+            }
         }
     }
 
@@ -847,6 +1143,8 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
     let mut file_path: Option<String> = None;
     let mut cli_unit: Option<LengthUnit> = None;
@@ -856,6 +1154,10 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
     let mut max_overhang_deg: f64 = 45.0;
     let mut bed_mm: Option<[f64; 3]> = None;
     let mut yup_override: Option<bool> = None;
+    let mut intent = VerifyIntent::Manufacture;
+    let mut max_tris: Option<usize> = None;
+    let mut save_baseline: Option<PathBuf> = None;
+    let mut baseline_path: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -909,6 +1211,23 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
                 bed_mm = Some(
                     parse_bed_mm(&val).unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e)),
                 );
+            }
+            "--intent" => {
+                let val = take_val(args, &mut i, inline, flag, "manufacture|asset|scene", as_json);
+                intent = VerifyIntent::parse(&val)
+                    .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+            }
+            "--max-tris" => {
+                let val = take_val(args, &mut i, inline, flag, "positive integer", as_json);
+                max_tris = Some(parse_max_tris(&val, as_json));
+            }
+            "--save-baseline" => {
+                let val = take_val(args, &mut i, inline, flag, "baseline JSON path", as_json);
+                save_baseline = Some(PathBuf::from(val));
+            }
+            "--baseline" => {
+                let val = take_val(args, &mut i, inline, flag, "baseline JSON path", as_json);
+                baseline_path = Some(PathBuf::from(val));
             }
             "--yup" => {
                 if inline.is_some() {
@@ -1000,86 +1319,159 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
     let positive_volume = !inv.has_negligible_volume() && inv.signed_volume > 0.0;
     let watertight = inv.watertight && consistent_winding && positive_volume;
 
-    let dfm_report = if print_check {
-        let cfg = PrintCheckConfig {
-            unit,
-            min_wall_mm,
-            max_overhang_deg,
-            bed_mm,
-        };
-        Some(check_printability(&mesh, &cfg))
-    } else {
-        None
-    };
-
+    let mut dfm_report: Option<PrintCheckReport> = None;
+    let mut verify_rep: Option<VerifyReport> = None;
     let mut violations: Vec<DfmIssue> = Vec::new();
-    let exit_code = if let Some(ref dfm) = dfm_report {
-        if !dfm.pass {
-            violations = dfm.errors.clone();
-            EXIT_GATE_FAIL
-        } else {
-            EXIT_OK
+    let mut extra_errors: Vec<DfmIssue> = Vec::new();
+    let mut exit_code = EXIT_OK;
+
+    match intent {
+        VerifyIntent::Manufacture => {
+            if print_check {
+                let cfg = PrintCheckConfig {
+                    unit,
+                    min_wall_mm,
+                    max_overhang_deg,
+                    bed_mm,
+                };
+                let dfm = check_printability(&mesh, &cfg);
+                if !dfm.pass {
+                    violations.extend(dfm.errors.clone());
+                    exit_code = EXIT_GATE_FAIL;
+                }
+                dfm_report = Some(dfm);
+            } else if strict && !inv.is_valid_solid() {
+                let issue = DfmIssue {
+                    severity: "error".into(),
+                    code: "invalid_solid".into(),
+                    message: format!(
+                        "mesh failed strict solid check (WT={watertight} CW={consistent_winding} NM={} B={} NaN={} vol={:.4e})",
+                        inv.non_manifold_edges, inv.boundary_edges, inv.nan_verts, inv.signed_volume
+                    ),
+                };
+                extra_errors.push(issue.clone());
+                violations.push(issue);
+                exit_code = EXIT_GATE_FAIL;
+            }
+            if let Some(limit) = max_tris {
+                if inv.tris > limit {
+                    let issue = DfmIssue {
+                        severity: "error".into(),
+                        code: "max_tris_exceeded".into(),
+                        message: format!("triangle count {} exceeds --max-tris budget {}", inv.tris, limit),
+                    };
+                    extra_errors.push(issue.clone());
+                    violations.push(issue);
+                    exit_code = EXIT_GATE_FAIL;
+                }
+            }
         }
-    } else if strict && !inv.is_valid_solid() {
-        violations.push(DfmIssue {
-            severity: "error".into(),
-            code: "invalid_solid".into(),
-            message: format!(
-                "mesh failed strict solid check (WT={watertight} CW={consistent_winding} NM={} B={} NaN={} vol={:.4e})",
-                inv.non_manifold_edges, inv.boundary_edges, inv.nan_verts, inv.signed_volume
-            ),
-        });
-        EXIT_GATE_FAIL
-    } else {
-        EXIT_OK
-    };
+        VerifyIntent::Asset => {
+            let vr = verify_asset_parts(&[("mesh", &mesh)], &[], unit, max_tris);
+            if !vr.pass {
+                violations.extend(vr.errors.clone());
+                exit_code = EXIT_GATE_FAIL;
+            }
+            verify_rep = Some(vr);
+        }
+        VerifyIntent::Scene => {
+            let vr = verify_scene_parts(&[("mesh", &mesh)], &[], unit, max_tris);
+            if !vr.pass {
+                violations.extend(vr.errors.clone());
+                exit_code = EXIT_GATE_FAIL;
+            }
+            verify_rep = Some(vr);
+        }
+    }
+
+    if save_baseline.is_some() || baseline_path.is_some() {
+        let base_doc = build_canonical_baseline(
+            intent,
+            unit,
+            &[("mesh", &mesh)],
+            &[],
+            dfm_report.as_ref(),
+            verify_rep.as_ref(),
+            &[],
+            &extra_errors,
+        );
+        if let Some(code) = handle_baseline(
+            &base_doc,
+            save_baseline.as_deref(),
+            baseline_path.as_deref(),
+            intent,
+            as_json,
+        ) {
+            if code != EXIT_OK {
+                process::exit(code);
+            }
+            return;
+        }
+    }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     if as_json {
-        let mut obj = json!({
-            "ok": exit_code == EXIT_OK,
-            "exit_code": exit_code,
-            "file": path_str,
-            "format": format,
-            "unit": unit,
-            "unit_source": unit_source,
-            "verts": inv.verts,
-            "edges": inv.edges,
-            "faces": inv.faces,
-            "tris": inv.tris,
-            "shells": inv.components,
-            "solid_shells": solid_shells,
-            "euler": inv.euler,
-            "genus": inv.genus,
-            "watertight": watertight,
-            "manifold": manifold,
-            "consistent_winding": consistent_winding,
-            "finite_verts": finite_verts,
-            "positive_volume": positive_volume,
-            "non_manifold_edges": inv.non_manifold_edges,
-            "boundary_edges": inv.boundary_edges,
-            "degenerate_faces": inv.degenerate_faces,
-            "nan_verts": inv.nan_verts,
-            "bbox_min_mm": bbox_min_mm,
-            "bbox_max_mm": bbox_max_mm,
-            "size_mm": size_mm,
-            "volume_mm3": volume_mm3,
-            "surface_area_mm2": surface_area_mm2,
-            "elapsed_ms": elapsed_ms,
-            "violations": violations,
-        });
+        let mut obj = Map::new();
+        map_bool(
+            &mut obj,
+            &[
+                ("ok", exit_code == EXIT_OK),
+                ("watertight", watertight),
+                ("manifold", manifold),
+                ("consistent_winding", consistent_winding),
+                ("finite_verts", finite_verts),
+                ("positive_volume", positive_volume),
+            ],
+        );
+        obj.insert("exit_code".into(), Value::from(exit_code));
+        map_str(
+            &mut obj,
+            &[
+                ("intent", intent.as_str()),
+                ("file", path_str.as_str()),
+                ("format", format.as_str()),
+                ("unit", unit.as_str()),
+                ("unit_source", unit_source),
+            ],
+        );
+        map_u64(
+            &mut obj,
+            &[
+                ("verts", inv.verts),
+                ("edges", inv.edges),
+                ("faces", inv.faces),
+                ("tris", inv.tris),
+                ("shells", inv.components),
+                ("solid_shells", solid_shells),
+                ("non_manifold_edges", inv.non_manifold_edges),
+                ("boundary_edges", inv.boundary_edges),
+                ("degenerate_faces", inv.degenerate_faces),
+                ("nan_verts", inv.nan_verts),
+            ],
+        );
+        obj.insert("euler".into(), Value::from(inv.euler));
+        obj.insert("genus".into(), Value::from(inv.genus));
+        obj.insert("bbox_min_mm".into(), json!(bbox_min_mm));
+        obj.insert("bbox_max_mm".into(), json!(bbox_max_mm));
+        obj.insert("size_mm".into(), json!(size_mm));
+        obj.insert("volume_mm3".into(), Value::from(volume_mm3));
+        obj.insert("surface_area_mm2".into(), Value::from(surface_area_mm2));
+        obj.insert("elapsed_ms".into(), Value::from(elapsed_ms));
+        obj.insert(
+            "violations".into(),
+            serde_json::to_value(&violations).unwrap_or(Value::Null),
+        );
         if let Some(ref dfm) = dfm_report {
-            obj["dfm"] = serde_json::to_value(dfm).unwrap();
+            obj.insert("dfm".into(), serde_json::to_value(dfm).unwrap_or(Value::Null));
+        }
+        if let Some(ref vr) = verify_rep {
+            obj.insert("verify".into(), vr.to_json_value());
         }
         if exit_code != EXIT_OK {
-            let summary = violations
-                .iter()
-                .map(|v| v.message.as_str())
-                .collect::<Vec<_>>()
-                .join("; ");
-            obj["error"] = json!(summary);
+            let summary = join_issue_msgs(&violations);
+            obj.insert("error".into(), Value::from(summary));
         }
-        println!("{}", serde_json::to_string(&obj).unwrap());
+        println!("{}", Value::Object(obj));
     } else {
         let wt = if watertight { "ok" } else { "BAD" };
         println!(
@@ -1106,6 +1498,9 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
         );
         if let Some(ref dfm) = dfm_report {
             println!("{}", dfm.summary_text());
+        }
+        if let Some(ref vr) = verify_rep {
+            println!("{}", vr.summary_text());
         }
     }
 

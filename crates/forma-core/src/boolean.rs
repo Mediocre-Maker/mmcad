@@ -27,6 +27,7 @@ use smallvec::SmallVec;
 use std::f64::consts::PI;
 
 const PLANE_EPS: f64 = 1e-7;
+const COPLANAR_EPS: f64 = 2e-6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoolOp {
@@ -302,13 +303,13 @@ fn winding_number(tris: &[Tri], p: Vec3) -> f64 {
 /// given vertex signed distances `d` to that plane. Returns `None` if all vertices are
 /// strictly on one side of the plane.
 #[inline]
-fn tri_plane_interval(v: &[Vec3; 3], d: [f64; 3], dir: Vec3) -> Option<(f64, f64)> {
+fn tri_plane_interval(v: &[Vec3; 3], d: [f64; 3], dir: Vec3, eps: f64) -> Option<(f64, f64)> {
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
     let mut any = false;
     for i in 0..3 {
         let di = d[i];
-        if di.abs() <= PLANE_EPS {
+        if di.abs() <= eps {
             let t = dir.dot(v[i]);
             lo = lo.min(t);
             hi = hi.max(t);
@@ -316,7 +317,7 @@ fn tri_plane_interval(v: &[Vec3; 3], d: [f64; 3], dir: Vec3) -> Option<(f64, f64
         }
         let j = (i + 1) % 3;
         let dj = d[j];
-        if (di > PLANE_EPS && dj < -PLANE_EPS) || (di < -PLANE_EPS && dj > PLANE_EPS) {
+        if (di > eps && dj < -eps) || (di < -eps && dj > eps) {
             let s = (di / (di - dj)).clamp(0.0, 1.0);
             let p = v[i].lerp(v[j], s);
             let t = dir.dot(p);
@@ -330,8 +331,7 @@ fn tri_plane_interval(v: &[Vec3; 3], d: [f64; 3], dir: Vec3) -> Option<(f64, f64
 
 /// Fast 2D Separating Axis Test for two coplanar triangles sharing normal `n`.
 #[inline]
-fn coplanar_tris_overlap(ta: &Tri, tb: &Tri) -> bool {
-    let n = ta.normal;
+fn coplanar_tris_overlap(ta: &Tri, tb: &Tri, n: Vec3) -> bool {
     for (p, q) in [(ta, tb), (tb, ta)] {
         for i in 0..3 {
             let a = p.v[i];
@@ -348,9 +348,9 @@ fn coplanar_tris_overlap(ta: &Tri, tb: &Tri) -> bool {
             }
             let en = en / l;
             let w = en.dot(a);
-            if en.dot(q.v[0]) - w > PLANE_EPS
-                && en.dot(q.v[1]) - w > PLANE_EPS
-                && en.dot(q.v[2]) - w > PLANE_EPS
+            if en.dot(q.v[0]) - w > COPLANAR_EPS
+                && en.dot(q.v[1]) - w > COPLANAR_EPS
+                && en.dot(q.v[2]) - w > COPLANAR_EPS
             {
                 return false;
             }
@@ -488,26 +488,35 @@ fn subdivide_tri_local(
         let d0 = ta.normal.dot(tb.v[0]) - ta.w;
         let d1 = ta.normal.dot(tb.v[1]) - ta.w;
         let d2 = ta.normal.dot(tb.v[2]) - ta.w;
-        if (d0 > PLANE_EPS && d1 > PLANE_EPS && d2 > PLANE_EPS)
-            || (d0 < -PLANE_EPS && d1 < -PLANE_EPS && d2 < -PLANE_EPS)
+        if (d0 > COPLANAR_EPS && d1 > COPLANAR_EPS && d2 > COPLANAR_EPS)
+            || (d0 < -COPLANAR_EPS && d1 < -COPLANAR_EPS && d2 < -COPLANAR_EPS)
         {
             continue;
         }
         let dot_n = ta.normal.dot(tb.normal).abs();
-        if dot_n > 1.0 - 1e-6 {
-            if !coplanar_tris_overlap(ta, tb) {
+        if dot_n > 1.0 - 1e-5 {
+            // Project near-coplanar triangle onto `ta`'s plane so ~1e-6 offset still cuts cleanly
+            let tb_proj = Tri {
+                v: [
+                    tb.v[0] - ta.normal * d0,
+                    tb.v[1] - ta.normal * d1,
+                    tb.v[2] - ta.normal * d2,
+                ],
+                ..*tb
+            };
+            if !coplanar_tris_overlap(ta, &tb_proj, ta.normal) {
                 continue;
             }
             for ei in 0..3 {
-                let va = tb.v[ei];
-                let vb = tb.v[(ei + 1) % 3];
+                let va = tb_proj.v[ei];
+                let vb = tb_proj.v[(ei + 1) % 3];
                 let edge = vb - va;
                 let elen = edge.len();
                 if elen < 1e-12 {
                     continue;
                 }
                 let edge_dir = edge / elen;
-                let en = edge.cross(tb.normal).normalized();
+                let en = edge.cross(ta.normal).normalized();
                 if en.len_sq() < 1e-12 {
                     continue;
                 }
@@ -515,15 +524,16 @@ fn subdivide_tri_local(
                 let s0 = edge_dir.dot(va);
                 let s1 = edge_dir.dot(vb);
                 let (seg_lo, seg_hi) = if s0 <= s1 { (s0, s1) } else { (s1, s0) };
-                let ebb = Aabb { min: va.min(vb), max: va.max(vb) };
+                let pad = Vec3::splat(COPLANAR_EPS);
+                let ebb = Aabb { min: va.min(vb) - pad, max: va.max(vb) + pad };
                 push_or_merge_cut(cuts, en, ew, edge_dir, seg_lo, seg_hi, ebb);
             }
         } else {
             let e0 = tb.normal.dot(ta.v[0]) - tb.w;
             let e1 = tb.normal.dot(ta.v[1]) - tb.w;
             let e2 = tb.normal.dot(ta.v[2]) - tb.w;
-            if (e0 > PLANE_EPS && e1 > PLANE_EPS && e2 > PLANE_EPS)
-                || (e0 < -PLANE_EPS && e1 < -PLANE_EPS && e2 < -PLANE_EPS)
+            if (e0 > COPLANAR_EPS && e1 > COPLANAR_EPS && e2 > COPLANAR_EPS)
+                || (e0 < -COPLANAR_EPS && e1 < -COPLANAR_EPS && e2 < -COPLANAR_EPS)
             {
                 continue;
             }
@@ -533,10 +543,10 @@ fn subdivide_tri_local(
                 continue;
             }
             let line_dir = line_dir / llen;
-            let Some((tb_lo, tb_hi)) = tri_plane_interval(&tb.v, [d0, d1, d2], line_dir) else {
+            let Some((tb_lo, tb_hi)) = tri_plane_interval(&tb.v, [d0, d1, d2], line_dir, COPLANAR_EPS) else {
                 continue;
             };
-            let Some((ta_lo, ta_hi)) = tri_plane_interval(&ta.v, [e0, e1, e2], line_dir) else {
+            let Some((ta_lo, ta_hi)) = tri_plane_interval(&ta.v, [e0, e1, e2], line_dir, COPLANAR_EPS) else {
                 continue;
             };
             if ta_hi < tb_lo - 1e-5 || tb_hi < ta_lo - 1e-5 {
@@ -619,7 +629,7 @@ fn point_in_tri_3d(p: Vec3, t: &Tri) -> bool {
     let c0 = e0.cross(p - t.v[0]).dot(t.normal);
     let c1 = e1.cross(p - t.v[1]).dot(t.normal);
     let c2 = e2.cross(p - t.v[2]).dot(t.normal);
-    c0 >= -1e-7 && c1 >= -1e-7 && c2 >= -1e-7
+    c0 >= -1e-6 * e0.len() && c1 >= -1e-6 * e1.len() && c2 >= -1e-6 * e2.len()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -637,12 +647,14 @@ fn classify_point_vs_mesh(
     other_bvh: &TriBvh,
     local_cands: &[u32],
 ) -> Loc {
-    // Check if `p` lies on a coplanar triangle of `other`
+    // Check if `p` lies on a coplanar triangle of `other` (matching subdivide COPLANAR_EPS)
     for &ci in local_cands {
         let tb = &other_tris[ci as usize];
         let dn = n_p.dot(tb.normal);
-        if dn.abs() > 1.0 - 1e-5 && (tb.normal.dot(p) - tb.w).abs() < 1e-5 {
-            if point_in_tri_3d(p, tb) {
+        let dp = tb.normal.dot(p) - tb.w;
+        if dn.abs() > 1.0 - 1e-5 && dp.abs() <= COPLANAR_EPS {
+            let p_proj = p - tb.normal * dp;
+            if point_in_tri_3d(p_proj, tb) {
                 return if dn > 0.0 {
                     Loc::CoplanarSame
                 } else {
@@ -957,7 +969,7 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
             BoolOp::Union => b.clone(),
             BoolOp::Difference | BoolOp::Intersect => PolyMesh::new(),
         };
-        let bad = count_bad_edges(&m);
+        let bad = count_bad_or_unoriented_edges(&m);
         return (m, bad, collapsed);
     }
     if tris_b.is_empty() {
@@ -966,7 +978,7 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
             BoolOp::Union | BoolOp::Difference => a.clone(),
             BoolOp::Intersect => PolyMesh::new(),
         };
-        let bad = count_bad_edges(&m);
+        let bad = count_bad_or_unoriented_edges(&m);
         return (m, bad, collapsed);
     }
 
@@ -1029,28 +1041,103 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         m.faces.push(f);
     }
 
-    m.weld_and_clean(1e-6);
+    m.weld_and_clean(2.5e-6);
     cancel_opposing_and_dup_tris(&mut m);
-    let mut bad = count_bad_edges(&m);
+    let mut bad = count_bad_or_unoriented_edges(&m);
     if bad > 0 {
         eliminate_t_junctions(&mut m, 1e-5);
         cancel_opposing_and_dup_tris(&mut m);
-        bad = count_bad_edges(&m);
+        bad = count_bad_or_unoriented_edges(&m);
         if bad > 0 {
             repair_seam_micro_edges(&mut m);
             prune_folded_flaps(&mut m);
+            cancel_opposing_and_dup_tris(&mut m);
             m.compact_unused_verts();
-            bad = count_bad_edges(&m);
+            bad = count_bad_or_unoriented_edges(&m);
         }
     }
     let surviving_b = m.faces.iter().filter(|f| f.op_id == 1).count();
     for f in &mut m.faces {
         f.op_id = op_id;
     }
-    if bad == 0 && m.faces.len() > 24 {
-        simplify_coplanar_mesh(&mut m);
+    if bad == 0 {
+        repair_collinear_caps(&mut m);
+        if m.faces.len() > 24 {
+            simplify_coplanar_mesh(&mut m);
+        }
     }
     (m, bad, surviving_b)
+}
+
+/// Remove zero-height collinear cap triangles in a closed manifold via zero-alloc diagonal flip `(c,a) -> (d,b)`.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn repair_collinear_caps(mesh: &mut PolyMesh) {
+    let nf = mesh.faces.len();
+    for fi in 0..nf {
+        if mesh.faces[fi].verts.len() != 3 {
+            continue;
+        }
+        let a0 = mesh.faces[fi].verts[0];
+        let a1 = mesh.faces[fi].verts[1];
+        let a2 = mesh.faces[fi].verts[2];
+        let p0 = mesh.verts[a0];
+        let p1 = mesh.verts[a1];
+        let p2 = mesh.verts[a2];
+        let cr = (p1 - p0).cross(p2 - p0).len();
+        let l0 = (p1 - p0).len();
+        let l1 = (p2 - p1).len();
+        let l2 = (p0 - p2).len();
+        let max_e = l0.max(l1).max(l2).max(1e-12);
+        if cr * 0.5 >= 1e-11 && cr / max_e >= 1e-8 {
+            continue;
+        }
+        let (a, c, b) = if l0 >= l1 && l0 >= l2 {
+            (a0, a1, a2)
+        } else if l1 >= l2 {
+            (a1, a2, a0)
+        } else {
+            (a2, a0, a1)
+        };
+        let mut found_nbr = None;
+        for (ni, f) in mesh.faces.iter().enumerate() {
+            if f.verts.len() != 3 || ni == fi {
+                continue;
+            }
+            let (u, v, w) = (f.verts[0], f.verts[1], f.verts[2]);
+            if u == c && v == a {
+                found_nbr = Some((ni, w));
+                break;
+            } else if v == c && w == a {
+                found_nbr = Some((ni, u));
+                break;
+            } else if w == c && u == a {
+                found_nbr = Some((ni, v));
+                break;
+            }
+        }
+        let Some((nbr, d)) = found_nbr else {
+            continue;
+        };
+        if d == b || mesh.faces.iter().any(|f| f.verts.contains(&b) && f.verts.contains(&d)) {
+            continue;
+        }
+        let (pa, pb, pc, pd) = (mesh.verts[a], mesh.verts[b], mesh.verts[c], mesh.verts[d]);
+        let a1 = (pd - pa).cross(pb - pa).len() * 0.5;
+        let a2 = (pc - pd).cross(pb - pd).len() * 0.5;
+        if a1 <= 1e-11 || a2 <= 1e-11 {
+            continue;
+        }
+        mesh.faces[fi].verts[0] = a;
+        mesh.faces[fi].verts[1] = d;
+        mesh.faces[fi].verts[2] = b;
+        mesh.faces[fi].tags = mesh.faces[nbr].tags.clone();
+        mesh.faces[fi].mat_id = mesh.faces[nbr].mat_id;
+        mesh.faces[fi].crease_encode = mesh.faces[nbr].crease_encode;
+        mesh.faces[nbr].verts[0] = d;
+        mesh.faces[nbr].verts[1] = c;
+        mesh.faces[nbr].verts[2] = b;
+    }
 }
 
 /// Strictly manifold-preserving, zero-error coplanar & collinear-ridge half-edge collapse.
@@ -1236,40 +1323,6 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
     }
 }
 
-/// Fast sort-based count of boundary + non-manifold edges (zero HashMaps).
-fn count_bad_edges(mesh: &PolyMesh) -> usize {
-    if mesh.faces.is_empty() {
-        return 1;
-    }
-    let mut edges: Vec<u64> = Vec::with_capacity(mesh.faces.len() * 3);
-    for f in &mesh.faces {
-        let n = f.verts.len();
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u != v {
-                let (a, b) = if u < v { (u, v) } else { (v, u) };
-                edges.push(((a as u64) << 32) | (b as u64));
-            }
-        }
-    }
-    edges.sort_unstable();
-    let mut bad = 0usize;
-    let mut i = 0;
-    let m = edges.len();
-    while i < m {
-        let e = edges[i];
-        let mut j = i + 1;
-        while j < m && edges[j] == e {
-            j += 1;
-        }
-        if j - i != 2 {
-            bad += 1;
-        }
-        i = j;
-    }
-    bad
-}
 
 /// Sort-based deterministic opposing/duplicate triangle cancellation (zero BTreeMap/HashMap/String clones).
 fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
@@ -1380,7 +1433,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
         }
         // Sort boundary vertices by X coordinate for binary-search windowing!
         let mut bx: Vec<(f64, usize)> = bverts.iter().map(|&vi| (mesh.verts[vi].x, vi)).collect();
-        bx.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        crate::det_math::sort_f64_usize_slice(&mut bx);
 
         let mut new_faces: Vec<Face> = Vec::with_capacity(mesh.faces.len() + 64);
         let mut did_split = false;
@@ -1451,7 +1504,7 @@ fn eliminate_t_junctions(mesh: &mut PolyMesh, seg_tol: f64) {
                     }
                 }
                 if !hits.is_empty() {
-                    hits.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+                    crate::det_math::sort_f64_usize_slice(&mut hits);
                     // Deduplicate hits that are too close together along the edge
                     let mut filtered: SmallVec<[(f64, usize); 4]> = SmallVec::new();
                     for &(t, bv) in &hits {
@@ -1559,7 +1612,7 @@ fn repair_seam_micro_edges(mesh: &mut PolyMesh) {
 
 fn prune_folded_flaps(mesh: &mut PolyMesh) {
     for _ in 0..8 {
-        if count_bad_edges(mesh) == 0 {
+        if count_bad_or_unoriented_edges(mesh) == 0 {
             return;
         }
         // Build edge -> incident faces lookup (zero HashMap via sort)
@@ -1819,8 +1872,9 @@ pub fn boolean_op(
         if mn.is_finite() { mn } else { max_s }
     };
     let feature_scale = min_pos_ext(&bb_a).min(min_pos_ext(&bb_b));
+    let small_feat = feature_scale < 0.25;
     let high_ratio = feature_scale < combined_scale * 0.05;
-    let norm_scale = if feature_scale < combined_scale * 0.1 {
+    let norm_scale = if small_feat || feature_scale < combined_scale * 0.1 {
         feature_scale.max(combined_scale * 1e-5)
     } else {
         combined_scale
@@ -1849,8 +1903,8 @@ pub fn boolean_op(
     };
 
     // Normalize both operands around their overlap center at feature scale whenever operands
-    // have extreme size ratios, non-unit scale, or sit far from the origin.
-    let needs_norm = high_ratio || combined_scale < 0.25 || combined_scale > 8.0 || overlap_center.len() > 1e3;
+    // have extreme size ratios, non-unit scale, small features, or sit far from the origin.
+    let needs_norm = high_ratio || small_feat || combined_scale < 0.25 || combined_scale > 8.0 || overlap_center.len() > 1e3;
     let (an_buf, bn_buf);
     let (a_ref, b_ref): (&PolyMesh, &PolyMesh) = if needs_norm {
         let inv_scale = 1.0 / norm_scale;
@@ -1885,15 +1939,22 @@ pub fn boolean_op(
         return Ok(unnormalize(res));
     }
 
-    // Deterministic perturbation retry on grazing curved seams (only reached when exact pass has bad/unoriented edges)
+    // Deterministic perturbation retry on grazing curved/flush seams (only reached when exact pass has bad/unoriented edges)
     let perturbations = [
-        (Vec3::new(1.37e-5, -2.11e-5, 1.73e-5), 1.0 + 1.9e-5, (0.0, 0.0, 0.0)),
-        (Vec3::new(-2.91e-5, 1.63e-5, -1.49e-5), 1.0 - 2.3e-5, (0.0, 0.0, 0.0)),
+        (Vec3::new(1.37e-5, -2.11e-5, -1.73e-5), 1.0 + 1.9e-5, (0.0, 0.0, 0.0)),
+        (Vec3::new(-2.91e-5, 1.63e-5, 1.49e-5), 1.0 - 2.3e-5, (0.0, 0.0, 0.0)),
+        (Vec3::new(-1.79e-5, -1.61e-5, -1.91e-5), 1.0 + 2.7e-5, (0.0, 0.0, 0.0)),
         (Vec3::new(3.13e-5, 2.71e-5, -2.29e-5), 1.0 + 3.7e-5, (0.013, -0.017, 0.011)),
         (Vec3::new(-4.19e-5, -3.53e-5, 2.81e-5), 1.0 - 4.1e-5, (-0.019, 0.014, -0.016)),
     ];
+    let base_comps = if op == BoolOp::Union && !collapsed0 && !res.faces.is_empty() {
+        face_components(&res).0
+    } else {
+        0
+    };
     let mut best = res;
     let mut best_bad = bad0;
+    let mut best_detached_ok: Option<PolyMesh> = None;
     let mut any_valid_b = !collapsed0;
 
     for (shift, sc, (rx, ry, rz)) in perturbations {
@@ -1912,12 +1973,22 @@ pub fn boolean_op(
             any_valid_b = true;
         }
         if !collapsed && bad == 0 && !cand.faces.is_empty() {
+            if base_comps > 0 && face_components(&cand).0 > base_comps {
+                if best_detached_ok.is_none() {
+                    best_detached_ok = Some(cand);
+                }
+                continue;
+            }
             return Ok(unnormalize(cand));
         }
         if bad < best_bad {
             best_bad = bad;
             best = cand;
         }
+    }
+
+    if let Some(detached) = best_detached_ok {
+        return Ok(unnormalize(detached));
     }
 
     if !any_valid_b {
@@ -2127,16 +2198,16 @@ fn tri_plane_overlap_interval(tri: &[Vec3; 3], dists: [f64; 3], line_dir: Vec3, 
     }
 }
 
-fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
+fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, allow_opposite_coplanar: bool) -> bool {
     let plane_eps = 1e-7 * scale.max(1e-9);
     let da = [
         b.normal.dot(a.v[0]) - b.w,
         b.normal.dot(a.v[1]) - b.w,
         b.normal.dot(a.v[2]) - b.w,
     ];
-    if (da[0] > plane_eps && da[1] > plane_eps && da[2] > plane_eps)
-        || (da[0] < -plane_eps && da[1] < -plane_eps && da[2] < -plane_eps)
-    {
+    let min_da = da[0].min(da[1]).min(da[2]);
+    let max_da = da[0].max(da[1]).max(da[2]);
+    if min_da > plane_eps || max_da < -plane_eps {
         return false;
     }
     let db = [
@@ -2144,16 +2215,24 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
         a.normal.dot(b.v[1]) - a.w,
         a.normal.dot(b.v[2]) - a.w,
     ];
-    if (db[0] > plane_eps && db[1] > plane_eps && db[2] > plane_eps)
-        || (db[0] < -plane_eps && db[1] < -plane_eps && db[2] < -plane_eps)
-    {
+    let min_db = db[0].min(db[1]).min(db[2]);
+    let max_db = db[0].max(db[1]).max(db[2]);
+    if min_db > plane_eps || max_db < -plane_eps {
         return false;
     }
     let line_dir = a.normal.cross(b.normal);
     if line_dir.len_sq() < 1e-10 {
+        if allow_opposite_coplanar && a.normal.dot(b.normal) <= 0.998 {
+            return false;
+        }
         let area = coplanar_tris_overlap_area(&a.v, &b.v, a.normal);
         let area_eps = 1e-10 * scale * scale;
         return area > area_eps;
+    }
+    if allow_opposite_coplanar
+        && (max_da <= plane_eps || min_da >= -plane_eps || max_db <= plane_eps || min_db >= -plane_eps)
+    {
+        return false;
     }
     let d = line_dir.normalized();
     let Some((ta0, ta1)) = tri_plane_overlap_interval(&a.v, da, d, plane_eps) else {
@@ -2169,18 +2248,23 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64) -> bool {
 /// Uses a shell-level BVH + single global triangle BVH with bounded work budgets;
 /// cleanly permits valid negative-volume inner cavities whose triangles do not intersect the outer shell.
 pub fn has_overlapping_components(mesh: &PolyMesh) -> bool {
-    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), true, false).0
+    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), true, false, false).0
 }
 
 /// Combined overlap and intra-component self-intersection check sharing `face_components`,
 /// component AABBs, and scratch buffers so clean multi-shell parts never build redundant BVHs.
 pub(crate) fn check_overlap_and_self(mesh: &PolyMesh, components_hint: usize) -> (bool, bool) {
-    check_overlap_and_self_impl(mesh, components_hint, true, true)
+    check_overlap_and_self_impl(mesh, components_hint, true, true, false)
 }
 
 /// Check intra-component self-intersections only (permitting intentional socket-embedded multi-shell overlap).
 pub(crate) fn has_intra_component_self_intersections(mesh: &PolyMesh) -> bool {
-    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false, true).1
+    check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false, true, false).1
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_strict_interpenetration(mesh: &PolyMesh) -> bool {
+    check_overlap_and_self_impl(mesh, 2, true, false, true).0
 }
 
 fn check_overlap_and_self_impl(
@@ -2188,6 +2272,7 @@ fn check_overlap_and_self_impl(
     components_hint: usize,
     check_overlap: bool,
     check_self: bool,
+    allow_opposite_coplanar: bool,
 ) -> (bool, bool) {
     let n_faces = mesh.faces.len();
     if n_faces < 2 {
@@ -2278,7 +2363,11 @@ fn check_overlap_and_self_impl(
                     for [a, b, c] in mesh.triangulate_face(fi) {
                         if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
                             if comp_sample[cid].is_none() {
-                                comp_sample[cid] = Some(t.centroid);
+                                comp_sample[cid] = Some(if allow_opposite_coplanar {
+                                    t.centroid - t.normal * (1e-5 * mesh_scale)
+                                } else {
+                                    t.centroid
+                                });
                             }
                             tri_aabbs.push(t.aabb);
                             tris.push(t);
@@ -2309,7 +2398,7 @@ fn check_overlap_and_self_impl(
                                 break;
                             }
                             tri_budget -= 1;
-                            if tris_overlap_3d(ti, &tris[j], mesh_scale) {
+                            if tris_overlap_3d(ti, &tris[j], mesh_scale, allow_opposite_coplanar) {
                                 return (true, false);
                             }
                         }
@@ -2498,7 +2587,7 @@ fn tris_slice_has_self_intersection(
                     return false;
                 }
                 *budget -= 1;
-                tris_overlap_3d(ti, tj, mesh_scale)
+                tris_overlap_3d(ti, tj, mesh_scale, false)
             }
         }
     };

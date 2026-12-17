@@ -69,6 +69,7 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
     };
     scene.take_notes();
     scene.take_warnings();
+    scene.take_authoring_traps();
     scene.push_undo();
     let res = match dialect {
         Dialect::Pipe => pipeline::eval_pipe(scene, src),

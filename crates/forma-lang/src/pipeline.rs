@@ -536,6 +536,7 @@ struct Parser<'a> {
     globals: HashMap<String, Val>,
     local_frames: Vec<HashMap<String, Val>>,
     macros: HashMap<String, MacroDef>,
+    consumed_ptrs: Vec<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -580,10 +581,14 @@ impl<'a> Parser<'a> {
 
     fn mark_consumed_val(&mut self, val: &Val) {
         match val {
-            Val::Mesh(arc) => self.scene.mark_part_consumed_arc(arc),
+            Val::Mesh(arc) => {
+                self.consumed_ptrs.push(Arc::as_ptr(arc) as usize);
+                self.scene.mark_part_consumed_arc(arc);
+            }
             Val::List(items) => {
                 for it in items {
                     if let Val::Mesh(arc) = it {
+                        self.consumed_ptrs.push(Arc::as_ptr(arc) as usize);
                         self.scene.mark_part_consumed_arc(arc);
                     }
                 }
@@ -719,6 +724,42 @@ impl<'a> Parser<'a> {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
             }
+        }
+        if self.globals.values().any(|v| matches!(v, Val::List(_))) {
+            self.check_dropped_mesh_lists()?;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn check_dropped_mesh_lists(&mut self) -> Result<(), String> {
+        let mut dropped: Vec<(&str, usize)> = Vec::new();
+        for (name, val) in &self.globals {
+            if !name.starts_with('_') {
+                if let Val::List(items) = val {
+                    let cnt = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
+                    let any_used = items.iter().any(|x| {
+                        matches!(x, Val::Mesh(a) if self.consumed_ptrs.contains(&(Arc::as_ptr(a) as usize)))
+                    });
+                    if cnt > 0 && !any_used {
+                        dropped.push((name.as_str(), cnt));
+                    }
+                }
+            }
+        }
+        for i in 1..dropped.len() {
+            let mut j = i;
+            while j > 0 && dropped[j].0 < dropped[j - 1].0 {
+                dropped.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        for (name, cnt) in dropped {
+            self.scene.record_authoring_trap(
+                "dropped_mesh_list",
+                format!("binding '{name}' holds {cnt} meshes dropped from export (use union/merge or '_')"),
+            )?;
         }
         Ok(())
     }
@@ -926,6 +967,14 @@ impl<'a> Parser<'a> {
         if let Val::Mesh(m) = val {
             if self.scene.part_names().is_empty() {
                 self.scene.set_part("result", (*m).clone()).map_err(|e| e.to_string())?;
+            }
+        } else if let Val::List(items) = &val {
+            let n = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
+            if n > 0 {
+                self.scene.record_authoring_trap(
+                    "dropped_mesh_list",
+                    format!("un-unioned list of {n} meshes dropped from export (use union/merge)"),
+                )?;
             }
         }
         Ok(())
@@ -2571,7 +2620,9 @@ impl<'a> Parser<'a> {
             "mat" | "material" => {
                 let mname = kw.get("name").or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("mat").to_string();
                 let col_v = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
-                    cv.as_vec3(&ctx)?
+                    let c = cv.as_vec3(&ctx)?;
+                    check_rgb_unit_range(self.scene, c, &ctx)?;
+                    c
                 } else {
                     Vec3::new(0.78, 0.80, 0.84)
                 };
@@ -2603,6 +2654,7 @@ impl<'a> Parser<'a> {
                         pos.get(2).ok_or(format!("{ctx}: missing b"))?.as_num(&ctx)?,
                     )
                 };
+                check_rgb_unit_range(self.scene, col_v, &ctx)?;
                 let r = (col_v.x as f32).clamp(0.0, 1.0);
                 let g = (col_v.y as f32).clamp(0.0, 1.0);
                 let b = (col_v.z as f32).clamp(0.0, 1.0);
@@ -3308,12 +3360,16 @@ impl<'a> Parser<'a> {
                     forma_core::bake::ShadeMode::Stone => (Vec3::new(0.40, 0.39, 0.37), Vec3::new(0.58, 0.56, 0.53), 0.0, 0.82),
                 };
                 let c_base = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
-                    cv.as_vec3(ctx)?
+                    let c = cv.as_vec3(ctx)?;
+                    check_rgb_unit_range(self.scene, c, ctx)?;
+                    c
                 } else {
                     def_base
                 };
                 let c_acc = if let Some(av) = kw.get("accent").or_else(|| pos.get(2)) {
-                    av.as_vec3(ctx)?
+                    let c = av.as_vec3(ctx)?;
+                    check_rgb_unit_range(self.scene, c, ctx)?;
+                    c
                 } else {
                     def_acc
                 };
@@ -3375,6 +3431,7 @@ impl<'a> Parser<'a> {
                         Val::Bool(true) => sh.overlay_color = Some([0.22, 0.42, 0.16]),
                         _ => {
                             let mc = mv.as_vec3(ctx)?;
+                            check_rgb_unit_range(self.scene, mc, ctx)?;
                             sh.overlay_color = Some([
                                 (mc.x as f32).clamp(0.0, 1.0),
                                 (mc.y as f32).clamp(0.0, 1.0),
@@ -3391,7 +3448,9 @@ impl<'a> Parser<'a> {
             }
             "moss" => {
                 let mc = if let Some(cv) = kw.get("color").or_else(|| pos.first()) {
-                    cv.as_vec3(ctx)?
+                    let c = cv.as_vec3(ctx)?;
+                    check_rgb_unit_range(self.scene, c, ctx)?;
+                    c
                 } else {
                     Vec3::new(0.22, 0.42, 0.16)
                 };
@@ -3480,6 +3539,33 @@ fn apply_optional_crease(
     Ok(())
 }
 
+#[inline]
+fn check_rgb_unit_range(scene: &mut Scene, c: Vec3, op_name: &str) -> Result<(), String> {
+    if c.is_finite()
+        && c.x >= 0.0
+        && c.y >= 0.0
+        && c.z >= 0.0
+        && c.x <= 1.0
+        && c.y <= 1.0
+        && c.z <= 1.0
+    {
+        return Ok(());
+    }
+    report_rgb_out_of_range(scene, c, op_name)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn report_rgb_out_of_range(scene: &mut Scene, c: Vec3, op_name: &str) -> Result<(), String> {
+    scene.record_authoring_trap(
+        "rgb_out_of_range",
+        format!(
+            "{op_name}: RGB ({:.2}, {:.2}, {:.2}) outside normalized 0.0..1.0 sRGB range (divide 0..255 by 255.0)",
+            c.x, c.y, c.z
+        ),
+    )
+}
+
 pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
     let toks = tokenize(src)?;
     let end = toks.len().saturating_sub(1);
@@ -3496,6 +3582,7 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         globals: HashMap::new(),
         local_frames: Vec::new(),
         macros: HashMap::new(),
+        consumed_ptrs: Vec::new(),
     };
     p.run()
 }
