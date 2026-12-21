@@ -5,8 +5,8 @@
  */
 
 import { createInterface } from "node:readline";
-import { writeFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadForma } from "../lib/index.mjs";
 
@@ -15,11 +15,12 @@ const VERSION = "0.4.1";
 function buildToolsSchema(specPipe) {
   return [
     {
-      description: `Eval Forma-Pipe; returns bbox/vol/WT diff.\n${specPipe}`,
+      description: specPipe,
       inputSchema: {
         properties: {
           code: { type: "string" },
           strict: { type: "boolean" },
+          variants: { items: { type: "string" }, type: "array" },
         },
         required: ["code"],
         type: "object",
@@ -27,7 +28,7 @@ function buildToolsSchema(specPipe) {
       name: "eval",
     },
     {
-      description: "Scene invariants, DFM print_check, or spec topic.",
+      description: "Invariants/print_check/topic",
       inputSchema: {
         properties: {
           print_check: { type: "boolean" },
@@ -38,7 +39,7 @@ function buildToolsSchema(specPipe) {
       name: "inspect",
     },
     {
-      description: "Snapshot: checkpoint|rollback|undo|reset.",
+      description: "checkpoint|rollback|undo|reset",
       inputSchema: {
         properties: {
           action: { enum: ["checkpoint", "rollback", "undo", "reset"], type: "string" },
@@ -50,7 +51,7 @@ function buildToolsSchema(specPipe) {
       name: "tx",
     },
     {
-      description: "Export .glb/.step/.3mf/.stl/.obj/.svg/.png.",
+      description: "Export glb|step|3mf|stl|obj|svg|png",
       inputSchema: {
         properties: {
           part: { type: "string" },
@@ -75,6 +76,76 @@ async function handleToolCall(session, name, args) {
       }
       const t0 = performance.now();
       const strict = args.strict === undefined ? true : Boolean(args.strict);
+      if (args.variants !== undefined && args.variants !== null) {
+        if (!Array.isArray(args.variants) || args.variants.length === 0) {
+          return [true, "ERR: 'variants' must be a non-empty array of 'k=v;...' strings"];
+        }
+        const vspecs = [];
+        for (const item of args.variants) {
+          const vspec =
+            typeof item === "string"
+              ? item
+              : item && typeof item === "object"
+                ? Object.entries(item)
+                    .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+                    .join(";")
+                : null;
+          if (!vspec) {
+            return [true, "ERR: each variant must be a 'k=v;...' string or object"];
+          }
+          vspecs.push(vspec);
+        }
+        const outDir = typeof args.out_dir === "string" ? args.out_dir : null;
+        if (outDir) await mkdir(outDir, { recursive: true });
+        const isScene = Boolean(args.scene);
+        const lines = [];
+        const usedSlugs = new Map();
+        let passed = 0;
+        let failed = 0;
+        let hasOk = false;
+        session.tx("checkpoint", "__mcp_var_orig");
+        try {
+          for (const vspec of vspecs) {
+            session.tx("rollback", "__mcp_var_orig");
+            try {
+              const obs = session.evalVariant(args.code, vspec, { strict });
+              let outNote = "";
+              if (outDir) {
+                const slug = obs.slug || vspec.replace(/[^a-zA-Z0-9._-]+/g, "_");
+                const cnt = (usedSlugs.get(slug) || 0) + 1;
+                usedSlugs.set(slug, cnt);
+                const p = join(outDir, cnt === 1 ? `part__${slug}.glb` : `part__${slug}_${cnt}.glb`);
+                const bytes = session.exportBytes("glb", { scene: isScene });
+                await writeFile(p, bytes);
+                outNote = ` out=${p}`;
+              }
+              const names = Object.keys(obs.parts || {});
+              const inv = names.length > 0 ? obs.parts[names[names.length - 1]] : null;
+              passed++;
+              if (inv) {
+                const openS = Array.isArray(inv.open_at)
+                  ? ` open_at=[${inv.open_at.map((x) => x.toFixed(3)).join(",")}]`
+                  : "";
+                lines.push(
+                  `- ${vspec}: OK V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} B=${inv.boundary_edges} g=${inv.genus} vol=${inv.volume.toFixed(3)} size=[${inv.size.map((x) => x.toFixed(2)).join(",")}]${openS}${outNote}`
+                );
+              } else {
+                lines.push(`- ${vspec}: OK parts=${names.length}${outNote}`);
+              }
+              session.tx("checkpoint", "__mcp_var_last_ok");
+              hasOk = true;
+            } catch (err) {
+              failed++;
+              lines.push(`- ${vspec}: FAIL ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        } finally {
+          session.tx("rollback", hasOk ? "__mcp_var_last_ok" : "__mcp_var_orig");
+        }
+        const ms = performance.now() - t0;
+        lines.unshift(`VARIANTS [${ms.toFixed(2)}ms] total=${vspecs.length} passed=${passed} failed=${failed}`);
+        return [failed > 0, lines.join("\n")];
+      }
       const obs = session.eval(args.code, { strict });
       const ms = performance.now() - t0;
       const text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);

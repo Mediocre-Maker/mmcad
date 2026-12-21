@@ -6,11 +6,58 @@
 //! needing a GPU, X11/Wayland, or Blender).
 
 use crate::math::Vec3;
-use crate::mesh::{edge_key, PolyMesh};
-use std::collections::BTreeMap;
+use crate::mesh::PolyMesh;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+
+#[inline(never)]
+fn collect_feature_edges(
+    mesh: &PolyMesh,
+    pts: &[Vec3],
+    weld_map: Option<&[usize]>,
+    face_normals: &[Vec3],
+    cos_thresh: f64,
+) -> Vec<(Vec3, Vec3)> {
+    let mut edges: Vec<(u64, usize)> = Vec::with_capacity(mesh.faces.len() * 4);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        for i in 0..n {
+            let mut u = f.verts[i];
+            let mut v = f.verts[(i + 1) % n];
+            if let Some(wm) = weld_map {
+                u = wm[u];
+                v = wm[v];
+            }
+            if u != v {
+                let (a, b) = if u < v { (u, v) } else { (v, u) };
+                edges.push((((a as u64) << 32) | (b as u64), fi));
+            }
+        }
+    }
+    crate::det_math::sort_u64_usize(&mut edges);
+    let mut out: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut i = 0;
+    while i < edges.len() {
+        let k = edges[i].0;
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == k {
+            j += 1;
+        }
+        let is_sharp = if j - i != 2 {
+            true
+        } else {
+            face_normals[edges[i].1].dot(face_normals[edges[j - 1].1]) < cos_thresh
+        };
+        if is_sharp {
+            let u = (k >> 32) as usize;
+            let v = (k & 0xffff_ffff) as usize;
+            out.push((pts[u], pts[v]));
+        }
+        i = j;
+    }
+    out
+}
 
 struct Framebuffer {
     w: usize,
@@ -429,29 +476,8 @@ pub fn render_view_png_bytes_with_opts(
     }
 
     // Collect crisp feature edges using position-welded endpoints (dihedral > 22 deg or boundary)
-    let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = f.verts.len();
-        for i in 0..n {
-            let u = weld_map[f.verts[i]];
-            let v = weld_map[f.verts[(i + 1) % n]];
-            if u != v {
-                edge_map.entry(edge_key(u, v)).or_default().push(fi);
-            }
-        }
-    }
     let cos_thresh = crate::det_math::cos(22.0f64.to_radians());
-    let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
-    for ((wu, wv), inc) in edge_map {
-        let is_sharp = if inc.len() != 2 {
-            true
-        } else {
-            face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh
-        };
-        if is_sharp {
-            feature_edges.push((weld_pts[wu], weld_pts[wv]));
-        }
-    }
+    let feature_edges = collect_feature_edges(mesh, &weld_pts, Some(&weld_map), &face_normals, cos_thresh);
 
     // Canonical right-handed engineering + studio views matching SVG blueprint projections
     let full_vp = (0, 0, size as i32, size as i32);
@@ -848,6 +874,7 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 /// Render a crisp vector 1200x900 orthographic + isometric SVG technical blueprint into a String.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<String, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot draw blueprint of empty mesh".into());
@@ -860,24 +887,8 @@ pub fn render_blueprint_svg_string(mesh: &PolyMesh, title: &str) -> Result<Strin
 
     // Collect crisp feature edges (dihedral > 22 deg or boundary)
     let face_normals: Vec<Vec3> = (0..mesh.faces.len()).map(|fi| mesh.face_normal(fi)).collect();
-    let mut edge_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = f.verts.len();
-        for i in 0..n {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % n];
-            if u != v {
-                edge_map.entry(edge_key(u, v)).or_default().push(fi);
-            }
-        }
-    }
     let cos_thresh = crate::det_math::cos(22.0f64.to_radians());
-    let mut feature_edges: Vec<(Vec3, Vec3)> = Vec::new();
-    for ((u, v), inc) in edge_map {
-        if inc.len() != 2 || face_normals[inc[0]].dot(face_normals[inc[1]]) < cos_thresh {
-            feature_edges.push((mesh.verts[u], mesh.verts[v]));
-        }
-    }
+    let feature_edges = collect_feature_edges(mesh, &mesh.verts, None, &face_normals, cos_thresh);
 
     let w = 1200.0f64;
     let h = 900.0f64;

@@ -6,7 +6,6 @@
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
-use std::collections::BTreeMap;
 
 /// Evaluate a Bezier curve (De Casteljau) across `segs` segments.
 pub fn eval_bezier_3d(ctrl: &[Vec3], segs: usize) -> Result<Vec<Vec3>, String> {
@@ -396,7 +395,7 @@ pub(crate) fn extract_face_set_boundary_loops(
     if face_indices.is_empty() {
         return None;
     }
-    let mut half_edges: Vec<(u32, u32, i8)> = Vec::with_capacity(face_indices.len() * 4);
+    let mut half_edges: Vec<(u64, usize)> = Vec::with_capacity(face_indices.len() * 4);
     for &fi in face_indices {
         let fv = &mesh.faces[fi].verts;
         let k = fv.len();
@@ -405,25 +404,27 @@ pub(crate) fn extract_face_set_boundary_loops(
             let b = fv[(i + 1) % k];
             if a != b {
                 if a < b {
-                    half_edges.push((a as u32, b as u32, 1));
+                    half_edges.push((((a as u64) << 32) | (b as u64), 1usize));
                 } else {
-                    half_edges.push((b as u32, a as u32, -1));
+                    half_edges.push((((b as u64) << 32) | (a as u64), 0usize));
                 }
             }
         }
     }
-    half_edges.sort_unstable();
+    crate::det_math::sort_u64_usize(&mut half_edges);
 
     let mut bnd: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < half_edges.len() {
-        let (u, v, dir) = half_edges[i];
+        let (ek, dir) = half_edges[i];
         let mut j = i + 1;
-        while j < half_edges.len() && half_edges[j].0 == u && half_edges[j].1 == v {
+        while j < half_edges.len() && half_edges[j].0 == ek {
             j += 1;
         }
         if j - i == 1 {
-            bnd.push(if dir > 0 { (u as usize, v as usize) } else { (v as usize, u as usize) });
+            let u = (ek >> 32) as usize;
+            let v = (ek & 0xffff_ffff) as usize;
+            bnd.push(if dir != 0 { (u, v) } else { (v, u) });
         }
         i = j;
     }
@@ -1058,30 +1059,51 @@ fn lawson_flip_2d(pts: &[(f64, f64)], tris: &mut Vec<[usize; 3]>, scale: f64) {
     let min_circle = 1e-10 * scale * scale * scale * scale;
     let max_iters = (nt * nt).min(4096);
 
+    let mut he: Vec<(u64, usize)> = Vec::with_capacity(nt * 3);
     for _iter in 0..max_iters {
-        let mut half_edges: BTreeMap<(usize, usize), (usize, usize)> = BTreeMap::new();
+        he.clear();
         for (ti, t) in tris.iter().enumerate() {
-            half_edges.insert((t[0], t[1]), (ti, t[2]));
-            half_edges.insert((t[1], t[2]), (ti, t[0]));
-            half_edges.insert((t[2], t[0]), (ti, t[1]));
+            for &(a, b, opp_slot) in &[(t[0], t[1], 2usize), (t[1], t[2], 0usize), (t[2], t[0], 1usize)] {
+                if a < b {
+                    he.push((((a as u64) << 32) | (b as u64), (ti * 3 + opp_slot) << 1));
+                } else if b < a {
+                    he.push((((b as u64) << 32) | (a as u64), ((ti * 3 + opp_slot) << 1) | 1));
+                }
+            }
         }
+        crate::det_math::sort_u64_usize(&mut he);
 
         let mut flipped = false;
-        let keys: Vec<(usize, usize)> = half_edges.keys().copied().filter(|&(u, v)| u < v).collect();
-        for (u, v) in keys {
-            let Some(&(t0, opp0)) = half_edges.get(&(u, v)) else { continue };
-            let Some(&(t1, opp1)) = half_edges.get(&(v, u)) else { continue };
-            // t0 has CCW (u, v, opp0), t1 has CCW (v, u, opp1) => quad (u, opp1, v, opp0)
-            if cross2d(pts[u], pts[opp1], pts[opp0]) <= min_cross
-                || cross2d(pts[v], pts[opp0], pts[opp1]) <= min_cross
-            {
-                continue;
+        let mut idx = 0usize;
+        while idx < he.len() {
+            let ek = he[idx].0;
+            let mut last0 = usize::MAX;
+            let mut last1 = usize::MAX;
+            while idx < he.len() && he[idx].0 == ek {
+                let p = he[idx].1;
+                if (p & 1) == 0 {
+                    last0 = p >> 1;
+                } else {
+                    last1 = p >> 1;
+                }
+                idx += 1;
             }
-            if in_circle_2d(pts[u], pts[v], pts[opp0], pts[opp1]) > min_circle {
-                tris[t0] = [u, opp1, opp0];
-                tris[t1] = [v, opp0, opp1];
-                flipped = true;
-                break;
+            if last0 != usize::MAX && last1 != usize::MAX {
+                let u = (ek >> 32) as usize;
+                let v = (ek & 0xffff_ffff) as usize;
+                let t0 = last0 / 3;
+                let opp0 = tris[t0][last0 % 3];
+                let t1 = last1 / 3;
+                let opp1 = tris[t1][last1 % 3];
+                if cross2d(pts[u], pts[opp1], pts[opp0]) > min_cross
+                    && cross2d(pts[v], pts[opp0], pts[opp1]) > min_cross
+                    && in_circle_2d(pts[u], pts[v], pts[opp0], pts[opp1]) > min_circle
+                {
+                    tris[t0] = [u, opp1, opp0];
+                    tris[t1] = [v, opp0, opp1];
+                    flipped = true;
+                    break;
+                }
             }
         }
         if !flipped {
@@ -1154,14 +1176,15 @@ fn subdivide_chordal_axis(
     all_segs: &[((f64, f64), (f64, f64))],
     scale: f64,
 ) {
-    let mut edge_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut edge_counts = crate::det_math::EdgeUsizeMap::new();
     for t in tris.iter() {
         for &(u, v) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            *edge_counts.entry(edge_key(u, v)).or_insert(0) += 1;
+            edge_counts.inc(edge_key(u, v));
         }
     }
-    let mut diag_mid: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut diag_mid = crate::det_math::EdgeUsizeMap::new();
     let diag_keys: Vec<(usize, usize)> = edge_counts
+        .sorted_entries()
         .into_iter()
         .filter_map(|(k, cnt)| (cnt == 2).then_some(k))
         .collect();
@@ -1176,9 +1199,9 @@ fn subdivide_chordal_axis(
     tris.reserve(old_tris.len() * 3);
     for t in old_tris {
         let m = [
-            diag_mid.get(&edge_key(t[0], t[1])).copied(),
-            diag_mid.get(&edge_key(t[1], t[2])).copied(),
-            diag_mid.get(&edge_key(t[2], t[0])).copied(),
+            diag_mid.get(edge_key(t[0], t[1])),
+            diag_mid.get(edge_key(t[1], t[2])),
+            diag_mid.get(edge_key(t[2], t[0])),
         ];
         let cnt = m.iter().filter(|x| x.is_some()).count();
         match cnt {
@@ -1288,7 +1311,7 @@ fn split_triangles_at_bevel_isoline(
         }
     };
     let mut sides: Vec<i8> = dists.iter().map(|&d| side_of(d)).collect();
-    let mut split_edge: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut split_edge = crate::det_math::EdgeUsizeMap::new();
 
     let mut get_split = |u: usize,
                          v: usize,
@@ -1297,7 +1320,7 @@ fn split_triangles_at_bevel_isoline(
                          sides: &mut Vec<i8>|
      -> usize {
         let ek = edge_key(u, v);
-        if let Some(&id) = split_edge.get(&ek) {
+        if let Some(id) = split_edge.get(ek) {
             return id;
         }
         let pa = pts[ek.0];
@@ -1383,7 +1406,7 @@ fn split_triangles_at_bevel_isoline(
             let u = boundary[i];
             let v = boundary[(i + 1) % m];
             new_bnd.push(u);
-            if let Some(&mid_vi) = split_edge.get(&edge_key(u, v)) {
+            if let Some(mid_vi) = split_edge.get(edge_key(u, v)) {
                 new_bnd.push(mid_vi);
             }
         }

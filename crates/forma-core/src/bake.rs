@@ -649,7 +649,7 @@ fn orient_chart_obb(uvs: &mut [[f64; 2]]) -> (f64, f64) {
 }
 
 fn project_chart_if_valid(mesh: &PolyMesh, faces: &[usize]) -> Option<BakeChart> {
-    let mut g2l: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut g2l = vec![usize::MAX; mesh.verts.len()];
     let mut l2g: Vec<usize> = Vec::new();
     let mut face_lv: Vec<Vec<usize>> = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f64;
@@ -661,12 +661,11 @@ fn project_chart_if_valid(mesh: &PolyMesh, faces: &[usize]) -> Option<BakeChart>
         avg_n += mesh.face_normal(fi) * a;
         let mut lv = Vec::with_capacity(3);
         for &gvi in &mesh.faces[fi].verts {
-            let lvi = *g2l.entry(gvi).or_insert_with(|| {
-                let id = l2g.len();
+            if g2l[gvi] == usize::MAX {
+                g2l[gvi] = l2g.len();
                 l2g.push(gvi);
-                id
-            });
-            lv.push(lvi);
+            }
+            lv.push(g2l[gvi]);
         }
         face_lv.push(lv);
     }
@@ -1037,6 +1036,7 @@ pub fn bake_mesh_texture(mesh: &mut PolyMesh, tex_size: u32) -> Result<BakeStats
     tri_mesh.materials = orig_mats.clone();
     tri_mesh.smooth_angle_deg = mesh.smooth_angle_deg;
     tri_mesh.weighted_normals = mesh.weighted_normals;
+    tri_mesh.copy_flags_from(mesh);
     tri_mesh.intents = mesh.intents.clone();
     tri_mesh.tip_frames = mesh.tip_frames.clone();
 

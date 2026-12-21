@@ -11,7 +11,6 @@ use crate::invariants::dsu_union;
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use smallvec::{smallvec, SmallVec};
-use std::collections::BTreeMap;
 
 /// Subdivide edges longer than `max_edge_len` via midpoint triangle splitting (preserving watertightness).
 pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u32) -> PolyMesh {
@@ -31,6 +30,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     cur.materials = mesh.materials.clone();
     cur.smooth_angle_deg = mesh.smooth_angle_deg;
     cur.weighted_normals = mesh.weighted_normals;
+    cur.copy_flags_from(mesh);
     for (fi, f) in mesh.faces.iter().enumerate() {
         for tri in mesh.triangulate_face(fi) {
             let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
@@ -57,15 +57,18 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         next.materials = cur.materials.clone();
         next.smooth_angle_deg = cur.smooth_angle_deg;
         next.weighted_normals = cur.weighted_normals;
-        let mut mid_cache: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        next.copy_flags_from(&cur);
+        let mut mid_cache = crate::det_math::EdgeUsizeMap::new();
         let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(a, b);
-            *mid_cache.entry(k).or_insert_with(|| {
-                let p = (verts[a] + verts[b]) * 0.5;
-                let id = verts.len();
-                verts.push(p);
-                id
-            })
+            if let Some(id) = mid_cache.get(k) {
+                return id;
+            }
+            let p = (verts[a] + verts[b]) * 0.5;
+            let id = verts.len();
+            verts.push(p);
+            mid_cache.insert(k, id);
+            id
         };
         for f in &cur.faces {
             if f.verts.len() != 3 { continue; }
@@ -339,6 +342,7 @@ pub fn solidify_mesh(
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
+    out.copy_flags_from(mesh);
 
     let mut outer_map: Vec<Option<usize>> = vec![None; nv];
     let mut inner_map: Vec<Option<usize>> = vec![None; nv];
@@ -356,39 +360,40 @@ pub fn solidify_mesh(
 
     // Group kept faces into connected coplanar patches and collect naked rim edges in one sorted pass
     let nk = keep_faces.len();
-    let mut half_edges: Vec<(u32, u32, u32, i8)> = Vec::with_capacity(nk * 4);
+    let mut half_edges: Vec<(u64, usize)> = Vec::with_capacity(nk * 4);
     for (ki, &fi) in keep_faces.iter().enumerate() {
         let f = &mesh.faces[fi];
         let k = f.verts.len();
-        let ki32 = ki as u32;
         for ci in 0..k {
             let a = f.verts[ci];
             let b = f.verts[(ci + 1) % k];
             if a != b {
                 if a < b {
-                    half_edges.push((a as u32, b as u32, ki32, 1));
+                    half_edges.push((((a as u64) << 32) | (b as u64), (ki << 1) | 1));
                 } else {
-                    half_edges.push((b as u32, a as u32, ki32, -1));
+                    half_edges.push((((b as u64) << 32) | (a as u64), ki << 1));
                 }
             }
         }
     }
-    half_edges.sort_unstable();
+    crate::det_math::sort_u64_usize(&mut half_edges);
     let mut parent: Vec<u32> = (0..nk as u32).collect();
     let mut rim_edges: Vec<(usize, usize)> = Vec::new();
     let mut ei = 0;
     while ei < half_edges.len() {
-        let (u, v, _, _) = half_edges[ei];
+        let ek = half_edges[ei].0;
         let mut ej = ei + 1;
-        while ej < half_edges.len() && half_edges[ej].0 == u && half_edges[ej].1 == v {
+        while ej < half_edges.len() && half_edges[ej].0 == ek {
             ej += 1;
         }
         if ej - ei == 1 {
-            let dir = half_edges[ei].3;
-            rim_edges.push(if dir > 0 { (u as usize, v as usize) } else { (v as usize, u as usize) });
+            let u = (ek >> 32) as usize;
+            let v = (ek & 0xffff_ffff) as usize;
+            let dir = half_edges[ei].1 & 1;
+            rim_edges.push(if dir != 0 { (u, v) } else { (v, u) });
         } else if ej - ei == 2 {
-            let k0 = half_edges[ei].2 as usize;
-            let k1 = half_edges[ei + 1].2 as usize;
+            let k0 = half_edges[ei].1 >> 1;
+            let k1 = half_edges[ei + 1].1 >> 1;
             let n0 = keep_normals[k0];
             let n1 = keep_normals[k1];
             if n0.len_sq() > 1e-12 && n1.len_sq() > 1e-12 && n0.dot(n1) > 1.0 - 1e-4 {
@@ -532,6 +537,56 @@ pub fn solidify_mesh(
     Ok(out)
 }
 
+/// Snapshot per-component signed volume (`vol6`) before a topology-preserving vertex deformation.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn component_signed_vols(mesh: &PolyMesh) -> (usize, Vec<u32>, Vec<f64>) {
+    let (nc, face_comp) = crate::invariants::face_components(mesh);
+    let mut vols = vec![0.0f64; nc];
+    for fi in 0..mesh.faces.len() {
+        let cid = face_comp[fi] as usize;
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            let va = mesh.verts[a];
+            let vb = mesh.verts[b];
+            let vc = mesh.verts[c];
+            vols[cid] += va.dot(vb.cross(vc));
+        }
+    }
+    (nc, face_comp, vols)
+}
+
+/// Detect whether any closed connected component inverted its orientation (signed-volume flip)
+/// during a deformation pass; never masks an inverted component with another positive-volume shell.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn flag_deform_inversion(out: &mut PolyMesh, nc: usize, face_comp: &[u32], vol_before: &[f64]) {
+    if nc == 0 {
+        return;
+    }
+    let mut vol_after = vec![0.0f64; nc];
+    for fi in 0..out.faces.len() {
+        let cid = face_comp[fi] as usize;
+        for [a, b, c] in out.triangulate_face(fi) {
+            let va = out.verts[a];
+            let vb = out.verts[b];
+            let vc = out.verts[c];
+            vol_after[cid] += va.dot(vb.cross(vc));
+        }
+    }
+    let mut inverted = false;
+    for c in 0..nc {
+        let vb = vol_before[c];
+        let va = vol_after[c];
+        if (vb > 1e-18 && va <= 0.0) || (vb < -1e-18 && va >= 0.0) {
+            inverted = true;
+            break;
+        }
+    }
+    if inverted {
+        out.inverted_shell = true;
+    }
+}
+
 /// Non-linear Simple Deform modifiers (`bend`, `twist`, `taper`) matching Blender's SimpleDeform math.
 pub fn deform_simple(
     mesh: &PolyMesh,
@@ -556,6 +611,7 @@ pub fn deform_simple(
 
     // Subdivide along longitudinal axis for smooth curvature
     let mut out = subdivide_for_deform(mesh, axis, auto_steps, op_id);
+    let (nc, face_comp, vol_before) = component_signed_vols(&out);
     let bb = out.aabb();
     let c = bb.center();
     let sz = bb.size();
@@ -637,7 +693,7 @@ pub fn deform_simple(
         other => return Err(format!("deform: unknown mode '{other}' (expected bend|twist|taper)")),
     }
 
-    out.ensure_outward_winding();
+    flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
     Ok(out)
 }
 
@@ -655,6 +711,7 @@ pub fn deform_curve(
         return Err("deform_curve exceeds 256 path points".into());
     }
     let mut out = subdivide_for_deform(mesh, axis, path.len().clamp(8, 24), op_id);
+    let (nc, face_comp, vol_before) = component_signed_vols(&out);
     let bb = out.aabb();
     let c = bb.center();
     let sz = bb.size();
@@ -728,7 +785,7 @@ pub fn deform_curve(
         *v = p + nn * lx + nb * ly;
     }
 
-    out.ensure_outward_winding();
+    flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
     Ok(out)
 }
 
@@ -739,6 +796,7 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
         return Err("lattice: empty mesh".into());
     }
     let mut out = subdivide_for_deform(mesh, 'z', 6, op_id);
+    let (nc, face_comp, vol_before) = component_signed_vols(&out);
     let bb = out.aabb();
     let sz = bb.size();
     let sx = sz.x.max(1e-6);
@@ -757,6 +815,6 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
         let c1 = c01 * (1.0 - w) + c11 * w;
         *v = c0 * (1.0 - t) + c1 * t;
     }
-    out.ensure_outward_winding();
+    flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
     Ok(out)
 }

@@ -17,19 +17,20 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Eval Forma-Pipe; returns bbox/vol/WT diff.\n{SPEC_PIPE}"),
+            "description": SPEC_PIPE,
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
-                    "strict": { "type": "boolean" }
+                    "strict": { "type": "boolean" },
+                    "variants": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["code"]
             }
         },
         {
             "name": "inspect",
-            "description": "Scene invariants, DFM print_check, or spec topic.",
+            "description": "Invariants/print_check/topic",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -40,7 +41,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "tx",
-            "description": "Snapshot: checkpoint|rollback|undo|reset.",
+            "description": "checkpoint|rollback|undo|reset",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -52,7 +53,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.png.",
+            "description": "Export glb|step|3mf|stl|obj|svg|png",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -94,7 +95,124 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
                 return (true, "ERR: missing 'code' string".into());
             };
-            scene.strict_manifold = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
+            let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Some(vars_val) = args.get("variants").filter(|v| !v.is_null()) {
+                let Some(arr) = vars_val.as_array() else {
+                    return (true, "ERR: 'variants' must be an array of 'k=v;...' strings".into());
+                };
+                if arr.is_empty() {
+                    return (true, "ERR: 'variants' must not be empty".into());
+                }
+                let out_dir = args.get("out_dir").and_then(|v| v.as_str()).map(PathBuf::from);
+                if let Some(ref dir) = out_dir {
+                    if let Err(e) = std::fs::create_dir_all(dir) {
+                        return (true, format!("ERR: cannot create out_dir '{}': {e}", dir.display()));
+                    }
+                }
+                let mut parsed = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let spec = if let Some(s) = item.as_str() {
+                        s.to_string()
+                    } else if let Some(obj) = item.as_object() {
+                        obj.iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(";")
+                    } else {
+                        return (true, "ERR: each variant must be a 'k=v;...' string or object".into());
+                    };
+                    match forma_lang::parse_variant_spec(&spec) {
+                        Ok(pv) => parsed.push(pv),
+                        Err(e) => return (true, format!("ERR: {e}")),
+                    }
+                }
+                let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut lines = Vec::with_capacity(parsed.len() + 1);
+                let mut passed = 0usize;
+                let mut failed = 0usize;
+                let mut last_ok: Option<Scene> = None;
+                let mut used_slugs: Vec<(String, usize)> = Vec::new();
+                let t0 = std::time::Instant::now();
+                for pv in &parsed {
+                    let mut sc = scene.clone();
+                    sc.strict_manifold = strict;
+                    match forma_lang::eval_script_with_variant(&mut sc, Dialect::Pipe, code, pv) {
+                        Ok(obs) => {
+                            let mut out_note = String::new();
+                            if let Some(ref dir) = out_dir {
+                                let cnt = if let Some(e) = used_slugs.iter_mut().find(|(s, _)| s == &pv.slug) {
+                                    e.1 += 1;
+                                    e.1
+                                } else {
+                                    used_slugs.push((pv.slug.clone(), 1));
+                                    1
+                                };
+                                let fname = if cnt == 1 {
+                                    format!("part__{}.glb", pv.slug)
+                                } else {
+                                    format!("part__{}_{cnt}.glb", pv.slug)
+                                };
+                                let path = dir.join(fname);
+                                let exp_res = if is_scene {
+                                    sc.export_scene_glb_with_warnings(true, sc.unit)
+                                        .and_then(|(b, _)| std::fs::write(&path, b).map_err(|e| forma_core::SceneError::OpFailed(e.to_string())))
+                                } else {
+                                    sc.export_with_unit(&path, None, sc.unit).map(|_| ())
+                                };
+                                if let Err(e) = exp_res {
+                                    failed += 1;
+                                    lines.push(format!("- {}: FAIL export: {e}", pv.raw));
+                                    continue;
+                                }
+                                out_note = format!(" out={}", path.display());
+                            }
+                            passed += 1;
+                            if let Some(last_name) = sc.last_part_name() {
+                                if let Some(inv) = obs.parts.get(last_name) {
+                                    let open_s = inv
+                                        .open_at
+                                        .map(|p| format!(" open_at=[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]))
+                                        .unwrap_or_default();
+                                    lines.push(format!(
+                                        "- {}: OK V={} F={} WT={} NM={} B={} g={} vol={:.3} size=[{:.2},{:.2},{:.2}]{open_s}{out_note}",
+                                        pv.raw,
+                                        inv.verts,
+                                        inv.faces,
+                                        if inv.watertight { "ok" } else { "BAD" },
+                                        inv.non_manifold_edges,
+                                        inv.boundary_edges,
+                                        inv.genus,
+                                        inv.volume,
+                                        inv.size[0],
+                                        inv.size[1],
+                                        inv.size[2],
+                                    ));
+                                }
+                            } else {
+                                lines.push(format!("- {}: OK parts={}{out_note}", pv.raw, obs.parts.len()));
+                            }
+                            last_ok = Some(sc);
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            lines.push(format!("- {}: FAIL {e}", pv.raw));
+                        }
+                    }
+                }
+                if let Some(ok_sc) = last_ok {
+                    *scene = ok_sc;
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                lines.insert(
+                    0,
+                    format!(
+                        "VARIANTS [{ms:.2}ms] total={} passed={passed} failed={failed}",
+                        parsed.len()
+                    ),
+                );
+                return (failed > 0, lines.join("\n"));
+            }
+            scene.strict_manifold = strict;
             match eval_script(scene, Dialect::Pipe, code) {
                 Ok(obs) => (false, obs.text),
                 Err(e) => (true, format!("ERR: {e}")),

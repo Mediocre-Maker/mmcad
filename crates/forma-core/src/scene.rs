@@ -32,12 +32,22 @@ pub enum SceneError {
     InvariantViolation { part: String, reason: String },
 }
 
+/// Lightweight instance transform specification referencing a shared prototype mesh.
+#[derive(Debug, Clone)]
+pub struct InstanceSpec {
+    pub proto: Arc<PolyMesh>,
+    pub translation: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+}
+
 #[derive(Debug, Clone)]
 struct PartEntry {
     mesh: Arc<PolyMesh>,
     inv: MeshInvariants,
     checked_overlap: Option<bool>,
     checked_self_isect: Option<bool>,
+    instance: Option<InstanceSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +83,7 @@ pub struct Scene {
     pub allow_fs_import: bool,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
-    pub assets: BTreeMap<String, Vec<u8>>,
+    pub assets: Vec<(String, Vec<u8>)>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
     consumed_in_bool: Vec<String>,
@@ -101,7 +111,7 @@ impl Scene {
             allow_fs_import: true,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
-            assets: BTreeMap::new(),
+            assets: Vec::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
             consumed_in_bool: Vec::new(),
@@ -179,18 +189,21 @@ impl Scene {
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
     pub fn insert_asset(&mut self, name: impl Into<String>, bytes: Vec<u8>) {
-        if self.assets.len() >= 32 {
-            if let Some(first) = self.assets.keys().next().cloned() {
-                self.assets.remove(&first);
-            }
+        let key = name.into();
+        if let Some(slot) = self.assets.iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = bytes;
+            return;
         }
-        self.assets.insert(name.into(), bytes);
+        if self.assets.len() >= 32 {
+            self.assets.remove(0);
+        }
+        self.assets.push((key, bytes));
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
     /// with an optional explicit `yup` override for `.glb` imports.
     pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
-        if let Some(bytes) = self.assets.get(path_or_key) {
+        if let Some((_, bytes)) = self.assets.iter().find(|(k, _)| k == path_or_key) {
             let ext = Path::new(path_or_key)
                 .extension()
                 .and_then(|s| s.to_str())
@@ -335,12 +348,30 @@ impl Scene {
         unit: LengthUnit,
         quantize: bool,
     ) -> Result<(Vec<u8>, Vec<String>), SceneError> {
-        let nodes: Vec<(&str, &Arc<PolyMesh>, [f64; 3])> = self
+        let nodes: Vec<crate::export::SceneGlbNode<'_>> = self
             .parts
             .iter()
-            .map(|(name, entry)| (name.as_str(), &entry.mesh, [0.0, 0.0, 0.0]))
+            .map(|(name, entry)| {
+                if let Some(ref spec) = entry.instance {
+                    crate::export::SceneGlbNode {
+                        name: name.as_str(),
+                        mesh: &spec.proto,
+                        translation: spec.translation.to_array(),
+                        rotation_deg: spec.rotation_deg.to_array(),
+                        scale: spec.scale.to_array(),
+                    }
+                } else {
+                    crate::export::SceneGlbNode {
+                        name: name.as_str(),
+                        mesh: &entry.mesh,
+                        translation: [0.0, 0.0, 0.0],
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                    }
+                }
+            })
             .collect();
-        crate::export::write_scene_glb_bytes_with_opts(&nodes, yup, unit, quantize)
+        crate::export::write_scene_instanced_glb_bytes_with_opts(&nodes, yup, unit, quantize)
             .map_err(SceneError::OpFailed)
     }
 
@@ -446,11 +477,82 @@ impl Scene {
     }
 
     pub fn set_part(&mut self, name: impl Into<String>, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
-        self.set_part_inner(name.into(), mesh)
+        self.set_part_with_instance(name.into(), mesh, None)
+    }
+
+    /// Register a named instance referencing `spec.proto` with rigid/scale transform metadata
+    /// preserved for `--scene` `.glb` instancing and world-space mesh cached for verification/queries.
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    pub fn set_instance(
+        &mut self,
+        name: &str,
+        spec: InstanceSpec,
+    ) -> Result<MeshInvariants, SceneError> {
+        let s = spec.scale;
+        if !s.x.is_finite() || !s.y.is_finite() || !s.z.is_finite()
+            || s.x.abs() <= 1e-9 || s.y.abs() <= 1e-9 || s.z.abs() <= 1e-9
+        {
+            return Err(SceneError::OpFailed(format!(
+                "inst scale requires finite non-zero axes (sx={}, sy={}, sz={})",
+                s.x, s.y, s.z
+            )));
+        }
+        if !spec.translation.is_finite() || !spec.rotation_deg.is_finite() {
+            return Err(SceneError::OpFailed("inst transform must be finite".into()));
+        }
+        let mut world = (*spec.proto).clone();
+        if (s.x - 1.0).abs() > 1e-12 || (s.y - 1.0).abs() > 1e-12 || (s.z - 1.0).abs() > 1e-12 {
+            world.scale(s);
+        }
+        if spec.rotation_deg.len_sq() > 1e-12 {
+            world.rotate_deg(spec.rotation_deg.x, spec.rotation_deg.y, spec.rotation_deg.z);
+        }
+        if spec.translation.len_sq() > 1e-12 {
+            world.translate(spec.translation);
+        }
+        self.set_part_with_instance(name.to_string(), world, Some(spec))
+    }
+
+    /// Fast non-boolean join merging named scene parts without CSG overhead.
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    pub fn join_parts(
+        &mut self,
+        target: &str,
+        others: &[&str],
+        keep_others: bool,
+    ) -> Result<MeshInvariants, SceneError> {
+        let mut list = Vec::with_capacity(others.len() + 1);
+        list.push((**self.get_part(target)?).clone());
+        for &o in others {
+            list.push((**self.get_part(o)?).clone());
+        }
+        let joined = PolyMesh::join_meshes(&list).map_err(SceneError::OpFailed)?;
+        let inv = self.set_part(target, joined)?;
+        for &o in others {
+            if o != target {
+                if !keep_others {
+                    self.parts.remove(o);
+                    self.consumed_in_bool.retain(|s| s != o);
+                } else {
+                    self.mark_part_consumed(o);
+                }
+            }
+        }
+        Ok(inv)
     }
 
     #[inline(never)]
-    fn set_part_inner(&mut self, name: String, mut mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
+    fn set_part_inner(&mut self, name: String, mesh: PolyMesh) -> Result<MeshInvariants, SceneError> {
+        self.set_part_with_instance(name, mesh, None)
+    }
+
+    #[inline(never)]
+    fn set_part_with_instance(
+        &mut self,
+        name: String,
+        mut mesh: PolyMesh,
+        instance: Option<InstanceSpec>,
+    ) -> Result<MeshInvariants, SceneError> {
         if self.max_faces_per_part > 0 && mesh.faces.len() > self.max_faces_per_part {
             return Err(SceneError::OpFailed(format!(
                 "part '{name}' has {} faces, exceeding safety budget ({})",
@@ -459,18 +561,39 @@ impl Scene {
             )));
         }
         let mut inv = MeshInvariants::compute(&mesh);
-        if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {
+        if !mesh.inverted_shell
+            && inv.components == 1
+            && inv.boundary_edges == 0
+            && inv.non_manifold_edges == 0
+            && inv.signed_volume < 0.0
+        {
             mesh.flip_winding();
             inv = MeshInvariants::compute(&mesh);
         }
         let mut checked_overlap = None;
         let mut checked_self_isect = None;
         if self.strict_manifold {
-            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+            if mesh.inverted_shell {
+                let open_str = inv
+                    .open_at
+                    .map(|p| format!(" open_at=[{},{},{}]", p[0], p[1], p[2]))
+                    .unwrap_or_default();
                 return Err(SceneError::InvariantViolation {
                     part: name,
                     reason: format!(
-                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={})",
+                        "inverted shell orientation (negative signed volume / inside-out normals){open_str}"
+                    ),
+                });
+            }
+            if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 {
+                let open_str = inv
+                    .open_at
+                    .map(|p| format!(" open_at=[{},{},{}]", p[0], p[1], p[2]))
+                    .unwrap_or_default();
+                return Err(SceneError::InvariantViolation {
+                    part: name,
+                    reason: format!(
+                        "non-manifold result (WT={}, CW={}, NM={}, B={}, NaN={}){open_str}",
                         inv.watertight,
                         inv.consistent_winding,
                         inv.non_manifold_edges,
@@ -485,10 +608,11 @@ impl Scene {
                     reason: format!("zero or negligible volume solid (vol={:.3e})", inv.signed_volume),
                 });
             }
-            let allow_socket = mesh
-                .intents
-                .iter()
-                .any(|s| crate::dfm::intent_allows_interference(s, &name, ""));
+            let allow_socket = mesh.allow_overlap
+                || mesh
+                    .intents
+                    .iter()
+                    .any(|s| crate::dfm::intent_allows_interference(s, &name, ""));
             let (has_overlap, has_self_isect) = if allow_socket {
                 (false, crate::boolean::has_intra_component_self_intersections(&mesh))
             } else {
@@ -521,6 +645,7 @@ impl Scene {
                 inv: inv.clone(),
                 checked_overlap,
                 checked_self_isect,
+                instance,
             }),
         );
         Ok(inv)
@@ -853,7 +978,17 @@ impl Scene {
         Ok(crate::dfm::check_assembly_printability(&active, &self.scene_intents, config))
     }
 
+    /// Return cached invariants for every part currently in the scene (for diff reporting).
+    pub fn current_invariants(&self) -> BTreeMap<String, MeshInvariants> {
+        let mut map = BTreeMap::new();
+        for (name, entry) in &self.parts {
+            map.insert(name.clone(), entry.inv.clone());
+        }
+        map
+    }
+
     /// Build a compact (~80-150 token) spatial & topological observation of the scene.
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     pub fn observe(&self, elapsed_ms: f64, prev: Option<&BTreeMap<String, MeshInvariants>>) -> Observation {
         let mut invs = BTreeMap::new();
         let mut warnings = self.eval_warnings.clone();
@@ -867,14 +1002,22 @@ impl Scene {
             if !inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.nan_verts > 0 || inv.has_negligible_volume() {
                 all_manifold = false;
                 warnings.push(format!(
-                    "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e})",
-                    inv.watertight, inv.consistent_winding, inv.non_manifold_edges, inv.boundary_edges, inv.volume
+                    "part '{name}' invalid solid (WT={} CW={} NM={} B={} vol={:.3e}{})",
+                    inv.watertight,
+                    inv.consistent_winding,
+                    inv.non_manifold_edges,
+                    inv.boundary_edges,
+                    inv.volume,
+                    inv.open_at
+                        .map(|p| format!(" open_at=[{:.3},{:.3},{:.3}]", p[0], p[1], p[2]))
+                        .unwrap_or_default()
                 ));
             }
-            let allow_socket = mesh
-                .intents
-                .iter()
-                .any(|s| crate::dfm::intent_allows_interference(s, name, ""));
+            let allow_socket = mesh.allow_overlap
+                || mesh
+                    .intents
+                    .iter()
+                    .any(|s| crate::dfm::intent_allows_interference(s, name, ""));
             let (has_overlap, has_self_isect) = match (entry.checked_overlap, entry.checked_self_isect) {
                 (Some(ov), Some(si)) => (ov && !allow_socket, si),
                 _ if allow_socket => (false, crate::boolean::has_intra_component_self_intersections(mesh)),

@@ -181,3 +181,89 @@ fn test_mcp_schema_compactness_units_and_print_check() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mcp_eval_variants_and_partial_failure() {
+    let dir = std::env::temp_dir().join(format!("forma_mcp_var_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let var_dir = dir.join("out");
+
+    let requests = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "eval",
+                "arguments": {
+                    "code": "w = 1\nh = 1\nb = box(w, 2, h, z0=0)",
+                    "variants": ["w=2;h=1", "w=4;h=2"],
+                    "out_dir": var_dir.to_str().unwrap(),
+                    "strict": true
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "eval",
+                "arguments": {
+                    "code": "flip = 1\nb = box(2,2,2,z0=0) | deform(\"lattice\", corners=[(flip,-1,0),(-flip,-1,0),(flip,1,0),(-flip,1,0),(flip,-1,2),(-flip,-1,2),(flip,1,2),(-flip,1,2)])",
+                    "variants": ["flip=-1", "flip=1"],
+                    "strict": true
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "eval",
+                "arguments": {
+                    "code": "w = 1\nh = 1\nb = box(w, h, 1, z0=0)",
+                    "variants": ["typo_w=2;h=1"],
+                    "strict": true
+                }
+            }
+        }),
+    ];
+
+    let mut child = Command::new(forma_mcp_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn forma-mcp");
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for r in &requests {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines[1]["result"]["isError"].as_bool(), Some(false));
+    let txt_ok = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt_ok.contains("passed=2 failed=0"), "got: {txt_ok}");
+    assert!(var_dir.join("part__w-2_h-1.glb").exists());
+    assert!(var_dir.join("part__w-4_h-2.glb").exists());
+
+    assert_eq!(lines[2]["result"]["isError"].as_bool(), Some(true));
+    let txt_pf = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt_pf.contains("passed=1 failed=1"), "got: {txt_pf}");
+
+    assert_eq!(lines[3]["result"]["isError"].as_bool(), Some(true));
+    let txt_unk = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt_unk.contains("unknown --variant parameter 'typo_w'"), "got: {txt_unk}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

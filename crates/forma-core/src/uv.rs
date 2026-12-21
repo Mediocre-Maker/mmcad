@@ -7,7 +7,7 @@
 use crate::math::Vec3;
 use crate::mesh::{edge_key, PolyMesh};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UvStats {
@@ -33,18 +33,26 @@ struct Chart {
 
 /// Split a face list into face-edge-connected components so no UV chart ever has disconnected islands.
 fn split_connected_components(faces: &[usize], face_nbrs: &[Vec<usize>]) -> Vec<Vec<usize>> {
-    let set: BTreeSet<usize> = faces.iter().copied().collect();
-    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let nf = face_nbrs.len();
+    let mut in_set = vec![false; nf];
+    for &fi in faces {
+        in_set[fi] = true;
+    }
+    let mut seen = vec![false; nf];
     let mut comps = Vec::new();
     let mut q = VecDeque::new();
     for &start in faces {
-        if !seen.insert(start) { continue; }
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
         q.push_back(start);
         let mut comp = Vec::new();
         while let Some(fi) = q.pop_front() {
             comp.push(fi);
             for &nb in &face_nbrs[fi] {
-                if set.contains(&nb) && seen.insert(nb) {
+                if in_set[nb] && !seen[nb] {
+                    seen[nb] = true;
                     q.push_back(nb);
                 }
             }
@@ -122,21 +130,21 @@ fn segment_charts(mesh: &PolyMesh, angle_deg: f64) -> Vec<Vec<usize>> {
 }
 
 fn has_chart_boundary(mesh: &PolyMesh, faces: &[usize]) -> bool {
-    let mut ec: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut ec = crate::det_math::EdgeUsizeMap::new();
     for &fi in faces {
         let vs = &mesh.faces[fi].verts;
         let k = vs.len();
         for i in 0..k {
-            *ec.entry(edge_key(vs[i], vs[(i + 1) % k])).or_insert(0) += 1;
+            ec.inc(edge_key(vs[i], vs[(i + 1) % k]));
         }
     }
-    ec.values().any(|&c| c == 1)
+    ec.sorted_entries().iter().any(|&(_, c)| c == 1)
 }
 
 /// Project a single chart via planar orthonormal basis (exact 0-distortion for flat charts)
 /// OR Least Squares Conformal Maps (LSCM) via pure-Rust sparse Conjugate Gradient for curved charts!
 fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
-    let mut g2l: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut g2l = vec![usize::MAX; mesh.verts.len()];
     let mut local_to_global: Vec<usize> = Vec::new();
     let mut face_local_verts: Vec<Vec<usize>> = Vec::with_capacity(faces.len());
     let mut area_3d = 0.0f64;
@@ -148,12 +156,11 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         avg_n += mesh.face_normal(fi) * a;
         let mut lv = Vec::with_capacity(mesh.faces[fi].verts.len());
         for &gvi in &mesh.faces[fi].verts {
-            let lvi = *g2l.entry(gvi).or_insert_with(|| {
-                let id = local_to_global.len();
+            if g2l[gvi] == usize::MAX {
+                g2l[gvi] = local_to_global.len();
                 local_to_global.push(gvi);
-                id
-            });
-            lv.push(lvi);
+            }
+            lv.push(g2l[gvi]);
         }
         face_local_verts.push(lv);
     }
@@ -187,21 +194,22 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
         }
 
         // Find boundary vertices of this chart and pin the 2 farthest apart (classic LSCM pinning!)
-        let mut ec: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut ec = crate::det_math::EdgeUsizeMap::new();
         for t in &tris {
             for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                *ec.entry(edge_key(a, b)).or_insert(0) += 1;
+                ec.inc(edge_key(a, b));
             }
         }
-        let mut bverts: BTreeSet<usize> = BTreeSet::new();
-        for (&(a, b), &c) in &ec {
+        let mut is_bv = vec![false; n_verts];
+        for ((a, b), c) in ec.sorted_entries() {
             if c == 1 {
-                bverts.insert(a);
-                bverts.insert(b);
+                is_bv[a] = true;
+                is_bv[b] = true;
             }
         }
-        let bvec: Vec<usize> = if bverts.len() >= 2 {
-            bverts.into_iter().collect()
+        let bvec_raw: Vec<usize> = (0..n_verts).filter(|&i| is_bv[i]).collect();
+        let bvec: Vec<usize> = if bvec_raw.len() >= 2 {
+            bvec_raw
         } else {
             (0..n_verts).collect()
         };
@@ -240,9 +248,21 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             pin_vals[pin0] = p0_uv;
             pin_vals[pin1] = p1_uv;
 
-            // Sparse symmetric matrix stored as Vec<BTreeMap<usize, f64>>
-            let mut ata: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nf_dof];
+            // Sparse symmetric matrix stored as sorted Vec<(col, val)> rows (zero BTreeMap<usize, f64>)
+            let mut ata: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nf_dof];
             let mut atb = vec![0.0f64; nf_dof];
+            let add_sparse = |row: &mut Vec<(usize, f64)>, col: usize, delta: f64| -> f64 {
+                match row.binary_search_by_key(&col, |&(c, _)| c) {
+                    Ok(i) => {
+                        row[i].1 += delta;
+                        row[i].1
+                    }
+                    Err(i) => {
+                        row.insert(i, (col, delta));
+                        delta
+                    }
+                }
+            };
 
             for &[i0, i1, i2] in &tris {
                 let p0 = mesh.verts[local_to_global[i0]];
@@ -299,7 +319,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
                         atb[ra] += va * rhs;
                         for b in 0..n_terms {
                             let (cb, vb) = terms[b];
-                            *ata[ra].entry(cb).or_insert(0.0) += va * vb;
+                            add_sparse(&mut ata[ra], cb, va * vb);
                         }
                     }
                 }
@@ -308,9 +328,8 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             // Add tiny Tikhonov regularization for guaranteed SPD stability + solve with Jacobi-PCG
             let mut inv_diag = vec![1.0f64; nf_dof];
             for r in 0..nf_dof {
-                let d = ata[r].entry(r).or_insert(0.0);
-                *d += 1e-9;
-                inv_diag[r] = 1.0 / (*d);
+                let d = add_sparse(&mut ata[r], r, 1e-9);
+                inv_diag[r] = 1.0 / d;
             }
             let mut x = vec![0.0f64; nf_dof];
             for (fi, &vi) in free_verts.iter().enumerate() {
@@ -323,7 +342,7 @@ fn solve_chart_lscm(mesh: &PolyMesh, faces: &[usize]) -> Chart {
             let mut row_val = Vec::with_capacity(nf_dof * 8);
             row_ptr.push(0usize);
             for r in 0..nf_dof {
-                for (&c, &v) in &ata[r] {
+                for &(c, v) in &ata[r] {
                     col_idx.push(c);
                     row_val.push(v);
                 }

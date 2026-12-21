@@ -4,13 +4,11 @@
 
 use forma_core::{LengthUnit, MeshInvariants, PrintCheckConfig, RenderView, Scene};
 use forma_lang::{eval_script, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
-use serde_json::json;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 
 struct WasmState {
     next_id: u32,
-    sessions: BTreeMap<u32, Scene>,
+    sessions: Vec<(u32, Scene)>,
     result_buf: Vec<u8>,
     result_is_err: u32,
 }
@@ -19,10 +17,18 @@ impl WasmState {
     fn new() -> Self {
         Self {
             next_id: 1,
-            sessions: BTreeMap::new(),
+            sessions: Vec::new(),
             result_buf: Vec::new(),
             result_is_err: 0,
         }
+    }
+
+    fn get(&self, id: u32) -> Option<&Scene> {
+        self.sessions.iter().find(|(k, _)| *k == id).map(|(_, s)| s)
+    }
+
+    fn get_mut(&mut self, id: u32) -> Option<&mut Scene> {
+        self.sessions.iter_mut().find(|(k, _)| *k == id).map(|(_, s)| s)
     }
 
     fn set_ok_bytes(&mut self, bytes: Vec<u8>) -> u32 {
@@ -107,7 +113,7 @@ pub extern "C" fn forma_session_new() -> u32 {
         let mut s = st.borrow_mut();
         let id = s.next_id;
         s.next_id = s.next_id.wrapping_add(1).max(1);
-        s.sessions.insert(id, Scene::new());
+        s.sessions.push((id, Scene::new()));
         id
     })
 }
@@ -115,8 +121,31 @@ pub extern "C" fn forma_session_new() -> u32 {
 #[no_mangle]
 pub extern "C" fn forma_session_free(id: u32) {
     STATE.with(|st| {
-        st.borrow_mut().sessions.remove(&id);
+        st.borrow_mut().sessions.retain(|(k, _)| *k != id);
     });
+}
+
+fn splice_json_fields(base: &str, fields: &[(&str, &str)]) -> String {
+    if !base.starts_with('{') {
+        return base.to_string();
+    }
+    let mut out = String::with_capacity(base.len() + 64);
+    out.push('{');
+    for &(k, v) in fields {
+        let vs = serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string());
+        out.push('"');
+        out.push_str(k);
+        out.push_str("\":");
+        out.push_str(&vs);
+        out.push(',');
+    }
+    out.push_str(&base[1..]);
+    out
+}
+
+fn err_json(msg: &str) -> String {
+    let ms = serde_json::to_string(msg).unwrap_or_else(|_| "\"err\"".to_string());
+    format!("{{\"ok\":false,\"error\":{ms}}}")
 }
 
 /// Evaluate script in session; sets result buffer to JSON Observation (or error string).
@@ -136,14 +165,57 @@ pub extern "C" fn forma_session_eval(
     let d = if dialect == 1 { Dialect::Compact } else { Dialect::Pipe };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
+        let Some(scene) = s.get_mut(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         scene.strict_manifold = strict != 0;
         match eval_script(scene, d, &code) {
             Ok(obs) => {
-                let payload = serde_json::to_string(&obs)
-                    .unwrap_or_else(|e| json!({ "ok": false, "text": format!("ERR: {e}") }).to_string());
+                let payload = serde_json::to_string(&obs).unwrap_or_else(|e| err_json(&e.to_string()));
+                s.set_ok_str(payload)
+            }
+            Err(e) => s.set_err(e),
+        }
+    })
+}
+
+/// Evaluate script in session with an inline `--variant 'k=v;...'` binding override.
+#[no_mangle]
+pub extern "C" fn forma_session_eval_variant(
+    id: u32,
+    code_ptr: *const u8,
+    code_len: usize,
+    var_ptr: *const u8,
+    var_len: usize,
+    strict: u32,
+) -> u32 {
+    let code = match unsafe { read_utf8(code_ptr, code_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let var_spec = match unsafe { read_utf8(var_ptr, var_len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let variant = match forma_lang::parse_variant_spec(&var_spec) {
+        Ok(v) => v,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.get_mut(id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.strict_manifold = strict != 0;
+        match forma_lang::eval_script_with_variant(scene, Dialect::Pipe, &code, &variant) {
+            Ok(obs) => {
+                let payload = match serde_json::to_string(&obs) {
+                    Ok(base) => splice_json_fields(
+                        &base,
+                        &[("variant", &variant.raw), ("slug", &variant.slug)],
+                    ),
+                    Err(e) => err_json(&e.to_string()),
+                };
                 s.set_ok_str(payload)
             }
             Err(e) => s.set_err(e),
@@ -156,12 +228,11 @@ pub extern "C" fn forma_session_eval(
 pub extern "C" fn forma_session_inspect(id: u32) -> u32 {
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.get(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let obs = scene.observe(0.0, None);
-        let payload = serde_json::to_string(&obs)
-            .unwrap_or_else(|e| json!({ "ok": false, "text": format!("ERR: {e}") }).to_string());
+        let payload = serde_json::to_string(&obs).unwrap_or_else(|e| err_json(&e.to_string()));
         s.set_ok_str(payload)
     })
 }
@@ -186,7 +257,7 @@ pub extern "C" fn forma_session_tx(
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
+        let Some(scene) = s.get_mut(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let res: Result<String, String> = match action.as_str() {
@@ -263,7 +334,7 @@ pub extern "C" fn forma_session_export_opts(
     let quantize_flag = (is_scene & 2) != 0;
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.get(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let bytes_res = if scene_flag {
@@ -324,7 +395,7 @@ pub extern "C" fn forma_session_set_unit(id: u32, unit_ptr: *const u8, unit_len:
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get_mut(&id) else {
+        let Some(scene) = s.get_mut(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         scene.unit = unit;
@@ -365,7 +436,7 @@ pub extern "C" fn forma_session_print_check(
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.get(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let cfg = PrintCheckConfig {
@@ -376,11 +447,12 @@ pub extern "C" fn forma_session_print_check(
         };
         match scene.check_printability(part_opt.as_deref(), &cfg) {
             Ok(report) => {
-                let mut val = serde_json::to_value(&report).unwrap_or_else(|e| json!({ "pass": false, "error": e.to_string() }));
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("summary".into(), serde_json::Value::String(report.summary_text()));
-                }
-                s.set_ok_str(val.to_string())
+                let summary = report.summary_text();
+                let payload = match serde_json::to_string(&report) {
+                    Ok(base) => splice_json_fields(&base, &[("summary", &summary)]),
+                    Err(e) => err_json(&e.to_string()),
+                };
+                s.set_ok_str(payload)
             }
             Err(e) => s.set_err(e.to_string()),
         }
@@ -397,7 +469,7 @@ pub extern "C" fn forma_session_invariants(id: u32, part_ptr: *const u8, part_le
     };
     STATE.with(|st| {
         let mut s = st.borrow_mut();
-        let Some(scene) = s.sessions.get(&id) else {
+        let Some(scene) = s.get(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
         let mesh = match scene.merged_mesh(part_opt.as_deref()) {
@@ -405,8 +477,7 @@ pub extern "C" fn forma_session_invariants(id: u32, part_ptr: *const u8, part_le
             Err(e) => return s.set_err(e.to_string()),
         };
         let inv = MeshInvariants::compute(&mesh);
-        let payload = serde_json::to_string(&inv)
-            .unwrap_or_else(|e| json!({ "error": e.to_string() }).to_string());
+        let payload = serde_json::to_string(&inv).unwrap_or_else(|e| err_json(&e.to_string()));
         s.set_ok_str(payload)
     })
 }

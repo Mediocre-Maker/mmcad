@@ -75,6 +75,7 @@ fn is_axis_tok(tok: &str) -> bool {
 }
 
 /// Parse a primitive expression starting at `tokens[idx]`, returning `(mesh, next_idx, multi_at)`.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn parse_prim(
     scene: &mut Scene,
     tokens: &[&str],
@@ -327,11 +328,37 @@ fn is_prim_kw(tok: &str) -> bool {
     matches!(tok, "box" | "cyl" | "cone" | "sph" | "sphere" | "tor" | "torus" | "rev" | "arc" | "tube" | "ext2")
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
+    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut cur_start = 1usize;
+    let mut cur_buf = String::new();
+    let mut continuing = false;
+    for (li, raw_line) in src.split('\n').enumerate() {
+        let line_no = li + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let code_part = line.split('#').next().unwrap_or("");
+        let trimmed_end = code_part.trim_end_matches([' ', '\t']);
+        if !continuing {
+            cur_start = line_no;
+            cur_buf.clear();
+        }
+        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
+            cur_buf.push_str(prefix);
+            cur_buf.push(' ');
+            continuing = true;
+        } else {
+            cur_buf.push_str(code_part);
+            logical_lines.push((cur_start, std::mem::take(&mut cur_buf)));
+            continuing = false;
+        }
+    }
+    if continuing && !cur_buf.trim().is_empty() {
+        logical_lines.push((cur_start, cur_buf));
+    }
     let mut stmts = 0usize;
-    for (li, raw_line) in src.lines().enumerate() {
-        let line = li + 1;
-        let stripped = raw_line.split('#').next().unwrap_or("").trim();
+    for (line, raw_line) in logical_lines {
+        let stripped = raw_line.trim();
         if stripped.is_empty() {
             continue;
         }
@@ -495,6 +522,16 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                     return Err(format!("line {line}: {cmd} requires unit (mm|cm|m|in)"));
                 }
                 scene.unit = forma_core::LengthUnit::parse(tokens[1])
+                    .map_err(|e| format!("line {line}: {e}"))?;
+            }
+            "join" => {
+                if tokens.len() < 3 {
+                    return Err(format!("line {line}: join requires TARGET PART [PART...]"));
+                }
+                let target = tokens[1];
+                let others: Vec<&str> = tokens[2..].to_vec();
+                scene
+                    .join_parts(target, &others, false)
                     .map_err(|e| format!("line {line}: {e}"))?;
             }
             "intent" => {

@@ -35,7 +35,7 @@ impl AabbBvh {
             };
         }
         let mut indices: Vec<u32> = (0..n as u32).collect();
-        let mut nodes = Vec::with_capacity(n * 2);
+        let mut nodes = Vec::with_capacity(n + 4);
         Self::build_rec(aabbs, &mut indices, &mut nodes, 0, n);
         let root_aabb = nodes[0].aabb;
         Self {

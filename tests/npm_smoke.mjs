@@ -178,6 +178,173 @@ section(flange, 0.0)
   assert.deepEqual([...scenePngHeader], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   assert.equal(readFileSync(mcpSceneGlb).subarray(0, 4).toString("utf8"), "glTF");
   console.log("PASS 4/4: MCP stdio server bin/forma-mcp.mjs (4 tools + DFM + .glb/.step/.png + scene)");
+
+  // 5. Issue #29 WASM / CLI / MCP regression checks
+  const eng2 = await loadForma();
+  const sv = eng2.createSession();
+  const vRes = sv.evalVariant("w = 1\nd = 1\nb = box(w, 2, d, z0=0)", "w=3;d=2", { strict: true });
+  assert.equal(vRes.ok, true);
+  assert.equal(vRes.variant, "w=3;d=2");
+  assert.equal(vRes.parts.b.volume, 12);
+  sv.free();
+
+  // Pipe def macro + CRLF line continuation + join + coplanar inset + anisotropic inst
+  const i29Code = "def punch(p, r=0.5) = p | cut(cyl(r, 4.0))\r\n" +
+    "plate = box(4, \\\r\n  4, \\\r\n  1, z0=0) \\\r\n  | punch(r=0.8) \\\r\n  | inset(\"top\", 0.2, -0.15)\r\n" +
+    "cl = join(plate, sphere(0.5, at=(3, 0, 0.5)))\r\n";
+  const i29Obs = await evalPipe(i29Code, { strict: true });
+  assert.equal(i29Obs.ok, true);
+  assert.equal(i29Obs.parts.plate.genus, 1);
+  assert.equal(i29Obs.parts.cl.components, 2);
+  assert.equal(i29Obs.parts.cl.genus, 1);
+
+  const vOutDir = join(tmp, "v_out");
+  const vScript = join(tmp, "var.fp");
+  const fsMod = await import("node:fs");
+  fsMod.writeFileSync(vScript, "flip = 1\nb = box(2,2,2,z0=0) | deform(\"lattice\", corners=[(flip,-1,0),(-flip,-1,0),(flip,1,0),(-flip,1,0),(flip,-1,2),(-flip,-1,2),(flip,1,2),(-flip,1,2)])\n");
+  let pfCode = 0;
+  let pfOut = "";
+  try {
+    execFileSync(process.execPath, [cli, "eval", vScript, "--strict", "--variant", "flip=-1", "--variant", "flip=1", "--out-dir", vOutDir, "--json"], { encoding: "utf-8" });
+  } catch (e) {
+    pfCode = e.status;
+    pfOut = e.stdout;
+  }
+  assert.equal(pfCode, 2, `expected exit 2, got ${pfCode}: ${pfOut}`);
+  const pfJson = JSON.parse(pfOut);
+  assert.equal(pfJson.passed, 1);
+  assert.equal(pfJson.failed, 1);
+  assert.ok(statSync(join(vOutDir, "var__flip--1.glb")).size > 200);
+
+  // WASM MCP variants call
+  const mcpVarOut = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`WASM MCP exited ${code}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "eval", arguments: { code: "s = 1\nb = box(s, 2, 1, z0=0)", variants: ["s=2", "s=5"], strict: true } },
+    }) + "\n");
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "inspect", arguments: {} },
+    }) + "\n");
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "eval", arguments: { code: "w = 1\nh = 1\nb = box(w, h, 1, z0=0)", variants: ["typo_w=2;h=1"], strict: true } },
+    }) + "\n");
+    child.stdin.end();
+  });
+  assert.equal(mcpVarOut[0].result.isError, false);
+  const mcpVarTxt = mcpVarOut[0].result.content[0].text;
+  assert.ok(mcpVarTxt.includes("passed=2 failed=0"), mcpVarTxt);
+  assert.ok(mcpVarTxt.includes("size=["), `expected size=[...] in JS MCP variant output: ${mcpVarTxt}`);
+  assert.ok(mcpVarOut[1].result.content[0].text.includes("parts=1"), `expected follow-up inspect parts=1: ${mcpVarOut[1].result.content[0].text}`);
+  assert.equal(mcpVarOut[2].result.isError, true);
+  assert.ok(mcpVarOut[2].result.content[0].text.includes("unknown --variant parameter 'typo_w'"), mcpVarOut[2].result.content[0].text);
+
+  // P1-1: WASM CLI unknown --variant key exits 1 without exporting files
+  const unkDir = join(tmp, "unk_out");
+  let unkCode = 0;
+  let unkOut = "";
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--variant", "typo_d=10;teeth=16", "--out-dir", unkDir, "--json"], {
+      input: "d = 20\nteeth = 12\nb = box(d, teeth, 2, z0=0)\n",
+      encoding: "utf-8",
+    });
+  } catch (e) {
+    unkCode = e.status;
+    unkOut = e.stdout;
+  }
+  assert.equal(unkCode, 1, `expected exit 1 on unknown variant key, got ${unkCode}: ${unkOut}`);
+  assert.ok(JSON.parse(unkOut).variants[0].error.includes("unknown --variant parameter 'typo_d'"));
+
+  // P1-2: inverted_shell & allow_overlap preservation across deform/subsurf/decimate
+  for (const op of ["subsurf(1)", "decimate(0.8)"]) {
+    let threw = false;
+    try {
+      await evalPipe(`b = box(2,2,2,z0=0) | deform("lattice", corners=[(1,-1,0),(-1,-1,0),(1,1,0),(-1,1,0),(1,-1,2),(-1,-1,2),(1,1,2),(-1,1,2)]) | ${op}\n`, { strict: true });
+    } catch (e) {
+      threw = true;
+      assert.ok(String(e).includes("inverted shell orientation"), `unexpected error for ${op}: ${e}`);
+    }
+    assert.ok(threw, `expected inverted shell failure for ${op}`);
+  }
+  for (const op of ['deform("twist", axis=z, angle=20)', "subsurf(1)", "decimate(0.8)"]) {
+    const jObs = await evalPipe(`_a = sphere(1.2, at=(0,0,0))\n_b = sphere(1.2, at=(0.8,0,0))\nc = join(_a, _b) | ${op}\n`, { strict: true });
+    assert.equal(jObs.ok, true);
+  }
+
+  // P2-1 & P2-2: single --variant + --out + --unit cm override, multi --variant + --out rejection, 0-part exit 2, dropped_mesh_list exit 2
+  const singleGlb = join(tmp, "single_var.glb");
+  const singleOut = execFileSync(process.execPath, [cli, "eval", "--strict", "--unit", "cm", "--variant", "x=2", "--out", singleGlb, "--json"], {
+    input: 'units("mm")\nx = 2\nb = box(x, 2, 2)\n',
+    encoding: "utf-8",
+  });
+  const singleJson = JSON.parse(singleOut);
+  assert.equal(singleJson.unit, "cm");
+  const sBuf = readFileSync(singleGlb);
+  const sJson = JSON.parse(sBuf.subarray(20, 20 + sBuf.readUInt32LE(12)).toString("utf8"));
+  const sSpan = sJson.accessors[0].max[0] - sJson.accessors[0].min[0];
+  assert.ok(Math.abs(sSpan - 0.02) < 1e-4, `expected 0.02 m span for 2 cm, got ${sSpan}`);
+
+  let multiOutCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--variant", "x=1", "--variant", "x=2", "--out", singleGlb], {
+      input: "x = 1\nb = box(x, 2, 2)\n",
+      encoding: "utf-8",
+    });
+  } catch (e) {
+    multiOutCode = e.status;
+  }
+  assert.equal(multiOutCode, 1, "expected exit 1 for multiple --variant with --out");
+
+  let zeroCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--variant", "x=2", "--json"], {
+      input: "x = 1\n_tmp = box(x, 2, 2)\n",
+      encoding: "utf-8",
+    });
+  } catch (e) {
+    zeroCode = e.status;
+  }
+  assert.equal(zeroCode, 2, "expected exit 2 for 0 exported parts");
+
+  let trapCode = 0;
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--variant", "x=2", "--json"], {
+      input: "x = 1\nxs = [box(x, 1, 1) for i in range(2)]\n",
+      encoding: "utf-8",
+    });
+  } catch (e) {
+    trapCode = e.status;
+  }
+  assert.equal(trapCode, 2, "expected exit 2 for dropped_mesh_list authoring trap");
+
+  // Anisotropic inst --scene GLB baking via WASM CLI
+  const instGlb = join(tmp, "inst_scene.glb");
+  execFileSync(process.execPath, [cli, "eval", "--strict", "--scene", "--out", instGlb], {
+    input: "_proto = box(2, 2, 2) | smooth(45)\na = _proto | inst(at=(0,0,0), scale=1)\nb = _proto | inst(at=(10,0,0), scale=2, rot=(0,0,30))\nc = _proto | inst(at=(20,0,0), scale=(3,0.4,1))\n",
+    encoding: "utf-8",
+  });
+  const iBuf = readFileSync(instGlb);
+  const iJson = JSON.parse(iBuf.subarray(20, 20 + iBuf.readUInt32LE(12)).toString("utf8"));
+  assert.equal(iJson.nodes.length, 3);
+  assert.equal(iJson.meshes.length, 2);
+  console.log("PASS 5/5: Issue #29 WASM/CLI/MCP (variants, join, coplanar inset, anisotropic inst, def pipe, CRLF)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

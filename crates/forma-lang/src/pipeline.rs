@@ -36,6 +36,7 @@ enum Tok {
     Eof,
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
     let mut out = Vec::new();
     let chars: Vec<char> = src.chars().collect();
@@ -49,10 +50,21 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             i += 1;
             continue;
         }
-        if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-            i += 2;
-            line += 1;
-            continue;
+        if c == '\\' {
+            let mut k = i + 1;
+            while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+                k += 1;
+            }
+            if k < chars.len() && chars[k] == '\r' && k + 1 < chars.len() && chars[k + 1] == '\n' {
+                i = k + 2;
+                line += 1;
+                continue;
+            }
+            if k < chars.len() && chars[k] == '\n' {
+                i = k + 1;
+                line += 1;
+                continue;
+            }
         }
         if c == '#' {
             while i < chars.len() && chars[i] != '\n' {
@@ -64,6 +76,9 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             line += 1;
             i += 1;
             if depth == 0 {
+                if matches!(out.last(), Some((Tok::Pipe | Tok::Eq, _))) {
+                    continue;
+                }
                 // Peek ahead: if next non-space/comment char is '|', skip newline (multi-line pipeline!)
                 let mut k = i;
                 while k < chars.len() {
@@ -148,15 +163,33 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
 }
 
 #[derive(Debug, Clone)]
+struct InstVal {
+    proto: Arc<PolyMesh>,
+    translation: Vec3,
+    rotation_deg: Vec3,
+    scale: Vec3,
+    baked: Arc<PolyMesh>,
+}
+
+#[derive(Debug, Clone)]
 enum Val {
     Num(f64),
     Bool(bool),
     Str(String),
     List(Vec<Val>),
     Mesh(Arc<PolyMesh>),
+    Inst(Box<InstVal>),
     Frame(Box<forma_core::nature::Frame>),
     Frames(Vec<forma_core::nature::Frame>),
     Field(Box<forma_core::nature::NoiseField>),
+}
+
+/// Pre-parsed inline parametric `--variant 'k=v;...'` binding overrides.
+#[derive(Debug, Clone)]
+pub struct ParsedVariant {
+    pub raw: String,
+    pub slug: String,
+    bindings: Vec<(String, Val)>,
 }
 
 impl Val {
@@ -268,6 +301,7 @@ impl Val {
     fn as_mesh(&self, ctx: &str) -> Result<PolyMesh, String> {
         match self {
             Val::Mesh(m) => Ok((**m).clone()),
+            Val::Inst(iv) => Ok((*iv.baked).clone()),
             _ => Err(format!("{ctx}: expected mesh")),
         }
     }
@@ -359,7 +393,13 @@ fn check_allowed_kwargs(kw: &HashMap<String, Val>, allowed: &[&str], ctx: &str) 
     if unknown.is_empty() {
         return Ok(());
     }
-    unknown.sort_unstable();
+    for i in 1..unknown.len() {
+        let mut j = i;
+        while j > 0 && unknown[j] < unknown[j - 1] {
+            unknown.swap(j, j - 1);
+            j -= 1;
+        }
+    }
     let first = unknown[0];
     let suggestion = allowed
         .iter()
@@ -456,6 +496,8 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "snap" => &["prop", "target", "at", "pts", "points", "offset", "upright", "z_min"],
         "place" => &["prop", "frames", "at", "offset", "upright", "scale_var", "scale_by_frame", "yaw_jitter", "z_min", "union", "seed"],
         "merge" => &["parts", "other", "union"],
+        "join" => &["parts", "other", "at"],
+        "inst" => &["proto", "mesh", "at", "center", "frames", "rot", "rotate", "scale", "z0"],
         "tufts" => &[
             "shape", "kind", "mode", "blades", "lobes", "n", "count", "height", "h",
             "width", "w", "r", "radius", "spread", "lean", "lean_deg", "curl", "amp", "tip_ratio",
@@ -510,6 +552,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "snap" => &["target", "at", "offset", "upright", "z_min"],
         "place" => &["frames", "at", "prop", "offset", "upright", "scale_var", "scale_by_frame", "yaw_jitter", "z_min", "union", "seed"],
         "merge" => &["other", "parts", "union"],
+        "join" => &["other", "parts", "at"],
+        "inst" => &["at", "center", "frames", "rot", "rotate", "scale", "z0"],
         "jitter" => &["spread", "pos", "angle", "yaw", "scale", "index", "i", "seed", "pin_bottom"],
         "shade" | "paint" => &[
             "mode", "name", "color", "accent", "freq", "scale", "warp", "moss",
@@ -537,6 +581,7 @@ struct Parser<'a> {
     local_frames: Vec<HashMap<String, Val>>,
     macros: HashMap<String, MacroDef>,
     consumed_ptrs: Vec<usize>,
+    pending_overrides: Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -585,11 +630,18 @@ impl<'a> Parser<'a> {
                 self.consumed_ptrs.push(Arc::as_ptr(arc) as usize);
                 self.scene.mark_part_consumed_arc(arc);
             }
+            Val::Inst(iv) => {
+                self.consumed_ptrs.push(Arc::as_ptr(&iv.baked) as usize);
+                self.scene.mark_part_consumed_arc(&iv.baked);
+            }
             Val::List(items) => {
                 for it in items {
                     if let Val::Mesh(arc) = it {
                         self.consumed_ptrs.push(Arc::as_ptr(arc) as usize);
                         self.scene.mark_part_consumed_arc(arc);
+                    } else if let Val::Inst(iv) = it {
+                        self.consumed_ptrs.push(Arc::as_ptr(&iv.baked) as usize);
+                        self.scene.mark_part_consumed_arc(&iv.baked);
                     }
                 }
             }
@@ -597,6 +649,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn eval_intent_call(
         &mut self,
@@ -724,6 +777,19 @@ impl<'a> Parser<'a> {
             while matches!(self.peek(), Tok::Newline) {
                 self.bump();
             }
+        }
+        if !self.pending_overrides.is_empty() {
+            for i in 1..self.pending_overrides.len() {
+                let mut j = i;
+                while j > 0 && self.pending_overrides[j] < self.pending_overrides[j - 1] {
+                    self.pending_overrides.swap(j, j - 1);
+                    j -= 1;
+                }
+            }
+            return Err(format!(
+                "unknown --variant parameter '{}' (not a top-level binding in script)",
+                self.pending_overrides[0]
+            ));
         }
         if self.globals.values().any(|v| matches!(v, Val::List(_))) {
             self.check_dropped_mesh_lists()?;
@@ -912,6 +978,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_stmt(&mut self) -> Result<(), String> {
         if let Tok::Ident(name) = self.peek().clone() {
             if name == "def" {
@@ -924,6 +991,48 @@ impl<'a> Parser<'a> {
                 }
                 self.bump(); // ident
                 self.bump(); // '='
+                if self.local_frames.is_empty() {
+                    if let Some(ov_idx) = self.pending_overrides.iter().position(|k| k == &name) {
+                        self.pending_overrides.remove(ov_idx);
+                        // Skip the script's default RHS tokens so the --variant binding stays authoritative.
+                        let mut d = 0usize;
+                        while !matches!(self.peek(), Tok::Eof) {
+                            match self.peek() {
+                                Tok::LParen | Tok::LBracket => {
+                                    d += 1;
+                                    self.bump();
+                                }
+                                Tok::RParen | Tok::RBracket => {
+                                    if d == 0 {
+                                        return Err(format!(
+                                            "line {}: unmatched closing delimiter overriding '{name}'",
+                                            self.line()
+                                        ));
+                                    }
+                                    d -= 1;
+                                    self.bump();
+                                }
+                                Tok::Newline if d == 0 => break,
+                                _ => {
+                                    self.bump();
+                                }
+                            }
+                        }
+                        if d != 0 {
+                            return Err(format!(
+                                "line {stmt_line}: unclosed delimiter overriding '{name}'"
+                            ));
+                        }
+                        if let Some(Val::Mesh(m_arc)) = self.globals.get(&name).cloned() {
+                            if !name.starts_with('_') {
+                                self.scene
+                                    .set_part(name.clone(), (*m_arc).clone())
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
                 while matches!(self.peek(), Tok::Newline) {
                     self.bump();
                 }
@@ -941,7 +1050,7 @@ impl<'a> Parser<'a> {
                                     self.scene.max_faces_per_part
                                 ));
                             }
-                            let mut m = (*m_arc).clone();
+                            let mut m = Arc::unwrap_or_clone(m_arc);
                             m.ensure_outward_winding();
                             Val::Mesh(Arc::new(m))
                         }
@@ -950,13 +1059,48 @@ impl<'a> Parser<'a> {
                     self.globals.insert(name, val);
                     return Ok(());
                 }
-                let val = if let Val::Mesh(ref m) = val {
-                    self.scene
-                        .set_part(name.clone(), (**m).clone())
-                        .map_err(|e| e.to_string())?;
-                    Val::Mesh(Arc::clone(self.scene.get_part(&name).map_err(|e| e.to_string())?))
-                } else {
-                    val
+                let val = match val {
+                    Val::Mesh(m_arc) => {
+                        let mesh_owned = Arc::unwrap_or_clone(m_arc);
+                        self.scene
+                            .set_part(name.clone(), mesh_owned)
+                            .map_err(|e| e.to_string())?;
+                        Val::Mesh(Arc::clone(self.scene.get_part(&name).map_err(|e| e.to_string())?))
+                    }
+                    Val::Inst(iv) => {
+                        let spec = forma_core::scene::InstanceSpec {
+                            proto: iv.proto,
+                            translation: iv.translation,
+                            rotation_deg: iv.rotation_deg,
+                            scale: iv.scale,
+                        };
+                        self.scene
+                            .set_instance(&name, spec)
+                            .map_err(|e| e.to_string())?;
+                        Val::Mesh(Arc::clone(self.scene.get_part(&name).map_err(|e| e.to_string())?))
+                    }
+                    Val::List(items) if !items.is_empty() && items.iter().all(|x| matches!(x, Val::Inst(_))) => {
+                        let mut baked_list = Vec::with_capacity(items.len());
+                        for (idx, it) in items.into_iter().enumerate() {
+                            if let Val::Inst(iv) = it {
+                                let child_name = format!("{name}_{idx}");
+                                let spec = forma_core::scene::InstanceSpec {
+                                    proto: iv.proto,
+                                    translation: iv.translation,
+                                    rotation_deg: iv.rotation_deg,
+                                    scale: iv.scale,
+                                };
+                                self.scene
+                                    .set_instance(&child_name, spec)
+                                    .map_err(|e| e.to_string())?;
+                                baked_list.push(Val::Mesh(Arc::clone(
+                                    self.scene.get_part(&child_name).map_err(|e| e.to_string())?,
+                                )));
+                            }
+                        }
+                        Val::List(baked_list)
+                    }
+                    other => other,
                 };
                 self.globals.insert(name, val);
                 return Ok(());
@@ -964,22 +1108,44 @@ impl<'a> Parser<'a> {
         }
         let val = self.parse_pipe()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
-        if let Val::Mesh(m) = val {
-            if self.scene.part_names().is_empty() {
-                self.scene.set_part("result", (*m).clone()).map_err(|e| e.to_string())?;
+        match val {
+            Val::Mesh(m) => {
+                if self.scene.part_names().is_empty() {
+                    self.scene
+                        .set_part("result", Arc::unwrap_or_clone(m))
+                        .map_err(|e| e.to_string())?;
+                }
             }
-        } else if let Val::List(items) = &val {
-            let n = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
-            if n > 0 {
-                self.scene.record_authoring_trap(
-                    "dropped_mesh_list",
-                    format!("un-unioned list of {n} meshes dropped from export (use union/merge)"),
-                )?;
+            Val::Inst(iv) => {
+                if self.scene.part_names().is_empty() {
+                    self.scene
+                        .set_instance(
+                            "result",
+                            forma_core::scene::InstanceSpec {
+                                proto: iv.proto,
+                                translation: iv.translation,
+                                rotation_deg: iv.rotation_deg,
+                                scale: iv.scale,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                }
             }
+            Val::List(items) => {
+                let n = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
+                if n > 0 {
+                    self.scene.record_authoring_trap(
+                        "dropped_mesh_list",
+                        format!("un-unioned list of {n} meshes dropped from export (use union/merge)"),
+                    )?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_pipe(&mut self) -> Result<Val, String> {
         self.eval_steps += 1;
         if self.eval_steps > MAX_EVAL_STEPS {
@@ -1002,9 +1168,23 @@ impl<'a> Parser<'a> {
                     Tok::Ident(s) => s,
                     other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
                 };
-                let (pos_args, kw_args) = self.parse_call_args()?;
+                let (pos_args, kw_args) = if matches!(self.peek(), Tok::LParen) {
+                    self.parse_call_args()?
+                } else if allowed_pipe_kwargs(&op_name).is_none() && self.macros.contains_key(&op_name) {
+                    (Vec::new(), HashMap::new())
+                } else {
+                    self.parse_call_args()?
+                };
                 if allowed_pipe_kwargs(&op_name).is_none() {
                     if let Some(mdef) = self.macros.get(&op_name).cloned() {
+                        if mdef.params.is_empty() {
+                            return Err(format!(
+                                "line {line}: macro '{op_name}' takes 0 parameters and cannot be invoked in pipe position"
+                            ));
+                        }
+                        if matches!(cur, Val::List(_)) {
+                            self.mark_consumed_val(&cur);
+                        }
                         let mut all_pos = Vec::with_capacity(pos_args.len() + 1);
                         all_pos.push(cur);
                         all_pos.extend(pos_args);
@@ -1013,7 +1193,7 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                 }
-                if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "merge") {
+                if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "merge" | "join") {
                     if let Some(ref orig) = pipe_origin {
                         self.scene.mark_part_consumed(orig);
                     }
@@ -1166,6 +1346,7 @@ impl<'a> Parser<'a> {
         res
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_atom(&mut self) -> Result<Val, String> {
         let line = self.line();
         match self.bump() {
@@ -1355,6 +1536,21 @@ impl<'a> Parser<'a> {
                                 | "x"
                                 | "y"
                                 | "z"
+                                | "X"
+                                | "Y"
+                                | "Z"
+                                | "max_z"
+                                | "min_z"
+                                | "max_x"
+                                | "min_x"
+                                | "max_y"
+                                | "min_y"
+                                | "MAX_Z"
+                                | "MIN_Z"
+                                | "MAX_X"
+                                | "MIN_X"
+                                | "MAX_Y"
+                                | "MIN_Y"
                                 | "min"
                                 | "center"
                                 | "mid"
@@ -1383,6 +1579,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_call_args(&mut self) -> Result<(Vec<Val>, HashMap<String, Val>), String> {
         self.expect(&Tok::LParen)?;
         let mut pos_args = Vec::new();
@@ -1424,6 +1621,7 @@ impl<'a> Parser<'a> {
         Ok((pos_args, kw_args))
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn eval_macro_call(
         &mut self,
         name: &str,
@@ -1498,6 +1696,7 @@ impl<'a> Parser<'a> {
         self.eval_builtin_call(name, pos, kw, line)
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn eval_builtin_call(
         &mut self,
@@ -1715,7 +1914,7 @@ impl<'a> Parser<'a> {
             // Procedural Nature: Noise Fields, Variation, Frames & Placement
             "noise" | "fbm" | "ridged" | "strata" | "waves"
             | "vary" | "phyllotaxis" | "frame" | "frames" | "tips"
-            | "scatter" | "filter" | "offset" | "jitter" | "snap" | "place" | "merge" => {
+            | "scatter" | "filter" | "offset" | "jitter" | "snap" | "place" | "merge" | "join" | "inst" => {
                 return self.eval_nature_val_call(name, pos, kw, line, &ctx);
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), union([m1, m2, ...])
@@ -2182,6 +2381,7 @@ impl<'a> Parser<'a> {
         Ok(Val::Mesh(Arc::new(mesh)))
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn apply_pipe_val(
         &mut self,
@@ -2346,6 +2546,14 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            "inst" => {
+                let proto_arc = match cur {
+                    Val::Mesh(a) => a,
+                    Val::Inst(iv) => iv.baked,
+                    _ => return Err(format!("{ctx}: expected mesh prototype")),
+                };
+                self.eval_inst_val(proto_arc, &pos, &kw, &ctx)
+            }
             "place" => {
                 let (prop, frames) = match cur {
                     Val::Mesh(m) => {
@@ -2391,6 +2599,149 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    fn eval_inst_val(
+        &self,
+        proto: Arc<PolyMesh>,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let scale = if let Some(sv) = kw.get("scale") {
+            match sv {
+                Val::Num(n) => Vec3::new(*n, *n, *n),
+                _ => sv.as_vec3(ctx)?,
+            }
+        } else {
+            Vec3::new(1.0, 1.0, 1.0)
+        };
+        if !scale.is_finite() || scale.x.abs() <= 1e-9 || scale.y.abs() <= 1e-9 || scale.z.abs() <= 1e-9 {
+            return Err(format!(
+                "{ctx}: scale requires finite non-zero axes (sx={}, sy={}, sz={})",
+                scale.x, scale.y, scale.z
+            ));
+        }
+        let rot = if let Some(rv) = kw.get("rot").or_else(|| kw.get("rotate")) {
+            rv.as_vec3(ctx)?
+        } else {
+            Vec3::ZERO
+        };
+        let z0_opt = kw.get("z0").map(|v| v.as_num(ctx)).transpose()?;
+
+        let mut base_scaled_rot = (*proto).clone();
+        if (scale.x - 1.0).abs() > 1e-12 || (scale.y - 1.0).abs() > 1e-12 || (scale.z - 1.0).abs() > 1e-12 {
+            base_scaled_rot.scale(scale);
+        }
+        if rot.len_sq() > 1e-12 {
+            base_scaled_rot.rotate_deg(rot.x, rot.y, rot.z);
+        }
+        let base_bb = base_scaled_rot.aabb();
+        let z0_shift = match z0_opt {
+            Some(z0) if base_bb.is_valid() => Some(z0 - base_bb.min.z),
+            _ => None,
+        };
+
+        let at_val = kw.get("at").or_else(|| kw.get("center")).or_else(|| kw.get("frames")).or_else(|| pos.first());
+        let translations = match at_val {
+            Some(v) => v.as_vec3_list(ctx)?,
+            None => vec![Vec3::ZERO],
+        };
+        if translations.is_empty() {
+            return Err(format!("{ctx}: empty placement list"));
+        }
+        if translations.len() > MAX_BATCH_POINTS {
+            return Err(format!(
+                "{ctx}: placement count {} exceeds limit ({MAX_BATCH_POINTS})",
+                translations.len()
+            ));
+        }
+
+        let make_one = |mut tr: Vec3| -> InstVal {
+            if let Some(dz) = z0_shift {
+                tr.z = dz;
+            }
+            let mut baked = base_scaled_rot.clone();
+            if tr.len_sq() > 1e-12 {
+                baked.translate(tr);
+            }
+            InstVal {
+                proto: Arc::clone(&proto),
+                translation: tr,
+                rotation_deg: rot,
+                scale,
+                baked: Arc::new(baked),
+            }
+        };
+
+        if translations.len() == 1 {
+            Ok(Val::Inst(Box::new(make_one(translations[0]))))
+        } else {
+            Ok(Val::List(
+                translations
+                    .into_iter()
+                    .map(|tr| Val::Inst(Box::new(make_one(tr))))
+                    .collect(),
+            ))
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn eval_join_meshes(
+        &mut self,
+        first: Option<PolyMesh>,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<PolyMesh, String> {
+        let mut others: Vec<PolyMesh> = Vec::new();
+        if let Some(pv) = kw.get("parts") {
+            self.mark_consumed_val(pv);
+            others.extend(pv.as_mesh_list(ctx)?);
+        } else if pos.len() == 1 && matches!(pos[0], Val::List(_)) {
+            self.mark_consumed_val(&pos[0]);
+            others.extend(pos[0].as_mesh_list(ctx)?);
+        } else {
+            for p in pos {
+                self.mark_consumed_val(p);
+                others.push(p.as_mesh(ctx)?);
+            }
+            if let Some(ov) = kw.get("other") {
+                self.mark_consumed_val(ov);
+                if matches!(ov, Val::List(_)) {
+                    others.extend(ov.as_mesh_list(ctx)?);
+                } else {
+                    others.push(ov.as_mesh(ctx)?);
+                }
+            }
+        }
+        if first.is_some() && others.is_empty() {
+            return Err(format!("{ctx}: missing mesh or list to join"));
+        }
+        let mut all = Vec::with_capacity(usize::from(first.is_some()) + others.len());
+        if let Some(base) = first {
+            all.push(base);
+        }
+        if let Some(at_v) = kw.get("at") {
+            let pts = at_v.as_vec3_list(ctx)?;
+            if pts.len() > MAX_BATCH_POINTS {
+                return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
+            }
+            for p in pts {
+                for bm in &others {
+                    let mut inst = bm.clone();
+                    if p.len_sq() > 1e-12 {
+                        inst.translate(p);
+                    }
+                    all.push(inst);
+                }
+            }
+        } else {
+            all.extend(others);
+        }
+        PolyMesh::join_meshes(&all).map_err(|e| format!("{ctx}: {e}"))
+    }
+
     #[inline(never)]
     fn apply_pipe_op(
         &mut self,
@@ -2401,13 +2752,20 @@ impl<'a> Parser<'a> {
         line: usize,
     ) -> Result<PolyMesh, String> {
         let intents = mesh.intents.clone();
+        let allow_overlap = mesh.allow_overlap;
+        let inverted_shell = mesh.inverted_shell;
         let mut out = self.apply_pipe_op_inner(mesh, op_name, pos, kw, line)?;
+        if op_name != "remesh" {
+            out.allow_overlap |= allow_overlap;
+            out.inverted_shell |= inverted_shell;
+        }
         for s in &intents {
             out.add_intent(s);
         }
         Ok(out)
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn apply_pipe_op_inner(
         &mut self,
@@ -2790,13 +3148,14 @@ impl<'a> Parser<'a> {
                 mesh.add_intent(&tag);
                 Ok(mesh)
             }
-            "hull" | "subdivide" | "displace" | "merge" | "shade" | "paint" | "moss" | "bake" | "bake_texture" => {
+            "hull" | "subdivide" | "displace" | "merge" | "join" | "shade" | "paint" | "moss" | "bake" | "bake_texture" => {
                 self.apply_nature_pipe_op(mesh, op_name, &pos, &kw, op_id, &ctx)
             }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'")),
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn eval_nature_val_call(
         &mut self,
@@ -3000,6 +3359,25 @@ impl<'a> Parser<'a> {
                 let rest = if kw.contains_key("prop") { pos } else { pos.into_iter().skip(1).collect() };
                 self.apply_pipe_val(Val::Mesh(Arc::new(prop)), "place", rest, kw, line)
             }
+            "inst" => {
+                let proto_val = kw.get("proto").or_else(|| kw.get("mesh")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing prototype mesh"))?;
+                let proto_arc = match proto_val {
+                    Val::Mesh(a) => Arc::clone(a),
+                    Val::Inst(iv) => Arc::clone(&iv.baked),
+                    _ => return Err(format!("{ctx}: expected mesh prototype")),
+                };
+                let rest = if kw.contains_key("proto") || kw.contains_key("mesh") {
+                    pos
+                } else {
+                    pos.into_iter().skip(1).collect()
+                };
+                self.eval_inst_val(proto_arc, &rest, &kw, ctx)
+            }
+            "join" => {
+                let out = self.eval_join_meshes(None, &pos, &kw, ctx)?;
+                Ok(Val::Mesh(Arc::new(out)))
+            }
             "merge" => {
                 let union_all = kw.get("union").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false);
                 let mut meshes: Vec<PolyMesh> = Vec::new();
@@ -3051,6 +3429,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn eval_nature_mesh_call(
         &self,
@@ -3227,6 +3606,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     #[inline(never)]
     fn apply_nature_pipe_op(
         &mut self,
@@ -3316,6 +3696,7 @@ impl<'a> Parser<'a> {
                 forma_core::nature::displace_mesh(&mesh, &field, amp, step_opt, dir_opt, fade_opt, pin_bottom, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
+            "join" => self.eval_join_meshes(Some(mesh), pos, kw, ctx),
             "merge" => {
                 let union_all = kw.get("union").map(|v| v.as_bool(ctx)).transpose()?.unwrap_or(false);
                 let operand = pos.first().or_else(|| kw.get("other")).or_else(|| kw.get("parts"))
@@ -3566,9 +3947,192 @@ fn report_rgb_out_of_range(scene: &mut Scene, c: Vec3, op_name: &str) -> Result<
     )
 }
 
-pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+fn split_variant_entries(spec: &str) -> Result<Vec<(&str, &str)>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("variant spec must not be empty (expected 'k=v;...')".into());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i <= bytes.len() {
+        let is_end = i == bytes.len();
+        if !is_end {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(format!("invalid --variant '{spec}': unmatched closing delimiter"));
+                    }
+                }
+                b';' if depth == 0 => {}
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+            if b != b';' {
+                i += 1;
+                continue;
+            }
+        }
+        if quote.is_some() {
+            return Err(format!("invalid --variant '{spec}': unterminated string literal"));
+        }
+        if depth != 0 {
+            return Err(format!("invalid --variant '{spec}': unclosed delimiter"));
+        }
+        let seg = trimmed[start..i].trim();
+        if seg.is_empty() {
+            if !is_end {
+                return Err(format!("invalid --variant '{spec}': empty assignment before ';'"));
+            }
+        } else {
+            let Some((k, v)) = seg.split_once('=') else {
+                return Err(format!(
+                    "invalid --variant '{spec}': entry '{seg}' missing '=' (expected 'key=value')"
+                ));
+            };
+            let key = k.trim();
+            let val = v.trim();
+            if key.is_empty() || val.is_empty() {
+                return Err(format!(
+                    "invalid --variant '{spec}': malformed entry '{seg}' (expected 'key=value')"
+                ));
+            }
+            let valid_id = key.bytes().enumerate().all(|(idx, ch)| {
+                if idx == 0 {
+                    ch.is_ascii_alphabetic() || ch == b'_'
+                } else {
+                    ch.is_ascii_alphanumeric() || ch == b'_'
+                }
+            });
+            if !valid_id || is_reserved_ident(key) {
+                return Err(format!(
+                    "invalid --variant '{spec}': invalid parameter name '{key}'"
+                ));
+            }
+            entries.push((key, val));
+        }
+        start = i + 1;
+        i += 1;
+    }
+    if entries.is_empty() {
+        return Err(format!("invalid --variant '{spec}': no assignments found"));
+    }
+    Ok(entries)
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+fn make_variant_slug(entries: &[(&str, &str)]) -> String {
+    let mut parts = Vec::with_capacity(entries.len());
+    for &(k, v) in entries {
+        let mut s = String::with_capacity(k.len() + 1 + v.len());
+        s.push_str(k);
+        s.push('-');
+        let mut last_us = false;
+        for ch in v.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_' {
+                s.push(ch);
+                last_us = ch == '_';
+            } else if !last_us {
+                s.push('_');
+                last_us = true;
+            }
+        }
+        while s.ends_with('_') {
+            s.pop();
+        }
+        parts.push(s);
+    }
+    parts.join("_")
+}
+
+/// Parse an inline parametric `--variant 'k=v;...'` override specification into deterministic bindings.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+pub fn parse_variant_spec(spec: &str) -> Result<ParsedVariant, String> {
+    let entries = split_variant_entries(spec)?;
+    let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut tmp_scene = Scene::new();
+    let mut globals = HashMap::new();
+    let mut bindings = Vec::with_capacity(entries.len());
+    for &(k, v_src) in &entries {
+        if seen.contains(&k) {
+            return Err(format!("invalid --variant '{spec}': duplicate parameter '{k}'"));
+        }
+        seen.push(k);
+        let toks = tokenize(v_src).map_err(|e| format!("invalid --variant '{spec}': {e}"))?;
+        let end = toks.len().saturating_sub(1);
+        if end == 0 {
+            return Err(format!("invalid --variant '{spec}': empty value for '{k}'"));
+        }
+        let mut p = Parser {
+            toks,
+            pos: 0,
+            end,
+            depth: 0,
+            stmts: 0,
+            eval_steps: 0,
+            macro_depth: 0,
+            macro_calls: 0,
+            scene: &mut tmp_scene,
+            globals: globals.clone(),
+            local_frames: Vec::new(),
+            macros: HashMap::new(),
+            consumed_ptrs: Vec::new(),
+            pending_overrides: Vec::new(),
+        };
+        let val = p
+            .parse_pipe()
+            .map_err(|e| format!("invalid --variant '{spec}' ({k}={v_src}): {e}"))?;
+        if p.pos != end {
+            return Err(format!(
+                "invalid --variant '{spec}' ({k}={v_src}): unexpected trailing token {:?}",
+                p.toks[p.pos].0
+            ));
+        }
+        globals.insert(k.to_string(), val.clone());
+        bindings.push((k.to_string(), val));
+    }
+    Ok(ParsedVariant {
+        raw: spec.trim().to_string(),
+        slug: make_variant_slug(&entries),
+        bindings,
+    })
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+fn eval_pipe_inner(
+    scene: &mut Scene,
+    src: &str,
+    variant: Option<&ParsedVariant>,
+) -> Result<(), String> {
     let toks = tokenize(src)?;
     let end = toks.len().saturating_sub(1);
+    let mut globals = HashMap::new();
+    let mut pending_overrides = Vec::new();
+    if let Some(v) = variant {
+        globals.reserve(v.bindings.len());
+        pending_overrides.reserve(v.bindings.len());
+        for (k, val) in &v.bindings {
+            globals.insert(k.clone(), val.clone());
+            pending_overrides.push(k.clone());
+        }
+    }
     let mut p = Parser {
         toks,
         pos: 0,
@@ -3579,10 +4143,23 @@ pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
         macro_depth: 0,
         macro_calls: 0,
         scene,
-        globals: HashMap::new(),
+        globals,
         local_frames: Vec::new(),
         macros: HashMap::new(),
         consumed_ptrs: Vec::new(),
+        pending_overrides,
     };
     p.run()
+}
+
+pub fn eval_pipe(scene: &mut Scene, src: &str) -> Result<(), String> {
+    eval_pipe_inner(scene, src, None)
+}
+
+pub fn eval_pipe_with_variant(
+    scene: &mut Scene,
+    src: &str,
+    variant: &ParsedVariant,
+) -> Result<(), String> {
+    eval_pipe_inner(scene, src, Some(variant))
 }

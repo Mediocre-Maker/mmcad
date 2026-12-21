@@ -8,8 +8,9 @@
 pub mod compact;
 pub mod pipeline;
 
+pub use pipeline::{parse_variant_spec, ParsedVariant};
+
 use forma_core::{Observation, Scene};
-use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -53,27 +54,26 @@ impl Dialect {
     }
 }
 
-/// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
-/// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
-pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
+fn eval_script_inner(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    variant: Option<&ParsedVariant>,
+) -> Result<Observation, String> {
+    if variant.is_some() && dialect != Dialect::Pipe {
+        return Err("--variant overrides are only supported for the 'pipe' dialect".into());
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
-    let prev = {
-        let mut map = BTreeMap::new();
-        for name in scene.part_names() {
-            if let Ok(m) = scene.get_part(&name) {
-                map.insert(name, forma_core::MeshInvariants::compute(m));
-            }
-        }
-        map
-    };
+    let prev = scene.current_invariants();
     scene.take_notes();
     scene.take_warnings();
     scene.take_authoring_traps();
     scene.push_undo();
-    let res = match dialect {
-        Dialect::Pipe => pipeline::eval_pipe(scene, src),
-        Dialect::Compact => compact::eval_compact(scene, src),
+    let res = match (dialect, variant) {
+        (Dialect::Pipe, Some(v)) => pipeline::eval_pipe_with_variant(scene, src, v),
+        (Dialect::Pipe, None) => pipeline::eval_pipe(scene, src),
+        (Dialect::Compact, _) => compact::eval_compact(scene, src),
     };
     match res {
         Ok(()) => {
@@ -90,18 +90,34 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
     }
 }
 
+/// Evaluate a script in the chosen dialect against a Scene, returning a compact Observation.
+/// On any error, the Scene is automatically rolled back to its pre-eval state (transactional!).
+pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Observation, String> {
+    eval_script_inner(scene, dialect, src, None)
+}
+
+/// Evaluate a script in the chosen dialect with inline top-level binding overrides (`--variant`).
+pub fn eval_script_with_variant(
+    scene: &mut Scene,
+    dialect: Dialect,
+    src: &str,
+    variant: &ParsedVariant,
+) -> Result<Observation, String> {
+    eval_script_inner(scene, dialect, src, Some(variant))
+}
+
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf");
 
 /// Concise system prompt spec for Candidate A (Forma-Pipe).
 /// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local, last exports):
-name = expr | op ; def f(a,b=1) = expr ; [expr for i in range(n|a,b|a,b,s)]
+pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
+name=expr|op; def f(a,b=1)=expr; [expr for i in range(n|a,b|a,b,s)]
 Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=32,axis=z)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=1,h=1,pressure_angle=20,bore=0,backlash=0)|extrude2d(pts2,z0,z1,holes=)|bevel_extrude(pts2,z0,z1,mode=,angle=,dir=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
-Ops(add/cut/union:[...]): add(b,at=)|cut(b,at=)|intersect(b)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=z)|shell(t,open_top=true)|subsurf(1,crease=false)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=1)|crease(a)|extrude(faces,d)|inset(faces,amt,depth=0)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,val)|on(base)|align_z0(z)|mat(name,color=(r,g,b),metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=,h=,pressure_angle=,bore=,backlash=)|extrude2d(pts2,z0,z1,holes=)|bevel_extrude(pts2,z0,z1,mode=,angle=,dir=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
+Ops: add(b,at=)|cut(b,at=)|intersect(b)|join(b)|inst(p,at=,rot=,scale=)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=)|shell(t,open_top=)|subsurf(1,crease=)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=)|crease(a)|extrude(f,d)|inset(f,amt,depth=)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,v)|on(base)|align_z0(z)|mat(name,color=,metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
 Nature: hull|branches|tips|tufts|subdivide|displace(noise|ridged|strata|waves)|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake
-More: inspect(topic='hardsurface|nature|deform|curves|uv|remesh|scene|print')"#;
+Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {

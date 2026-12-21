@@ -11,7 +11,6 @@ use crate::math::{Aabb, Vec3};
 use crate::mesh::{edge_key, PolyMesh};
 use serde::{Deserialize, Serialize};
 use smallvec::{smallvec, SmallVec};
-use std::collections::BTreeMap;
 
 /// Golden angle in degrees (`360 * (1 - 1 / phi)`).
 pub const GOLDEN_ANGLE_DEG: f64 = 137.507_764_050_037_85;
@@ -564,6 +563,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
     cur.materials = mesh.materials.clone();
     cur.smooth_angle_deg = mesh.smooth_angle_deg;
     cur.weighted_normals = mesh.weighted_normals;
+    cur.copy_flags_from(mesh);
     cur.intents = mesh.intents.clone();
     cur.tip_frames = mesh.tip_frames.clone();
 
@@ -578,7 +578,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
 
     const MAX_SUBDIV_FACES: usize = 80_000;
     for _pass in 0..6 {
-        let mut mid_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut mid_map = crate::det_math::EdgeUsizeMap::new();
         for f in &cur.faces {
             if f.verts.len() != 3 {
                 continue;
@@ -589,7 +589,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                 (f.verts[2], f.verts[0]),
             ] {
                 let k = edge_key(u, v);
-                if !mid_map.contains_key(&k) && (cur.verts[u] - cur.verts[v]).len() > step {
+                if !mid_map.contains_key(k) && (cur.verts[u] - cur.verts[v]).len() > step {
                     let mid_idx = cur.verts.len() + mid_map.len();
                     mid_map.insert(k, mid_idx);
                 }
@@ -602,12 +602,13 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
         let mut next = PolyMesh::new();
         next.verts = cur.verts.clone();
         next.verts.resize(cur.verts.len() + mid_map.len(), Vec3::ZERO);
-        for (&(u, v), &mid_idx) in &mid_map {
+        for ((u, v), mid_idx) in mid_map.sorted_entries() {
             next.verts[mid_idx] = canon_vec3((cur.verts[u] + cur.verts[v]) * 0.5);
         }
         next.materials = cur.materials.clone();
         next.smooth_angle_deg = cur.smooth_angle_deg;
         next.weighted_normals = cur.weighted_normals;
+        next.copy_flags_from(&cur);
         next.intents = cur.intents.clone();
         next.tip_frames = cur.tip_frames.clone();
 
@@ -617,9 +618,9 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
             }
             let v = [f.verts[0], f.verts[1], f.verts[2]];
             let m = [
-                mid_map.get(&edge_key(v[0], v[1])).copied(),
-                mid_map.get(&edge_key(v[1], v[2])).copied(),
-                mid_map.get(&edge_key(v[2], v[0])).copied(),
+                mid_map.get(edge_key(v[0], v[1])),
+                mid_map.get(edge_key(v[1], v[2])),
+                mid_map.get(edge_key(v[2], v[0])),
             ];
             let split_cnt = m.iter().filter(|x| x.is_some()).count();
             let push_tri = |dst: &mut PolyMesh, tri: [usize; 3]| {
@@ -812,7 +813,7 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
         }
     }
 
-    let mut pts: Vec<Vec3> = points.iter().map(|&p| canon_vec3(p)).collect();
+    let pts: Vec<Vec3> = points.iter().map(|&p| canon_vec3(p)).collect();
     let mut bb = Aabb::empty();
     for &p in &pts {
         bb.include(p);
@@ -820,11 +821,9 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
     let diag = bb.size().len().max(1e-9);
     let dedup_tol_sq = (1e-7 * diag) * (1e-7 * diag);
 
-    pts.sort_unstable_by(|a, b| {
-        a.x.total_cmp(&b.x)
-            .then_with(|| a.y.total_cmp(&b.y))
-            .then_with(|| a.z.total_cmp(&b.z))
-    });
+    let mut ord: Vec<usize> = (0..pts.len()).collect();
+    crate::det_math::sort_vec3_indices(&pts, &mut ord);
+    let pts: Vec<Vec3> = ord.into_iter().map(|i| pts[i]).collect();
     let mut uniq: Vec<Vec3> = Vec::with_capacity(pts.len());
     for p in pts {
         if !uniq.iter().rev().take(64).any(|&q| (p - q).len_sq() <= dedup_tol_sq)
@@ -936,24 +935,19 @@ pub fn convex_hull_points(points: &[Vec3], op_id: u32) -> Result<PolyMesh, Strin
         if horizon.len() < 3 {
             continue;
         }
-        let mut out_deg: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut in_deg: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut out_deg = vec![0u32; uniq.len()];
+        let mut in_deg = vec![0u32; uniq.len()];
         let mut deg_ok = true;
         for &(eu, ev) in &horizon {
-            *out_deg.entry(eu).or_insert(0) += 1;
-            *in_deg.entry(ev).or_insert(0) += 1;
+            out_deg[eu] += 1;
+            in_deg[ev] += 1;
             let cross2 = (uniq[ev] - uniq[eu]).cross(p - uniq[eu]).len();
-            if cross2 <= min_area2 {
+            if out_deg[eu] > 1 || in_deg[ev] > 1 || cross2 <= min_area2 {
                 deg_ok = false;
                 break;
             }
         }
-        if !deg_ok
-            || out_deg.len() != horizon.len()
-            || in_deg.len() != horizon.len()
-            || out_deg.values().any(|&c| c != 1)
-            || in_deg.values().any(|&c| c != 1)
-        {
+        if !deg_ok || !horizon.iter().all(|&(eu, _)| in_deg[eu] == 1) {
             continue;
         }
 
@@ -1968,15 +1962,17 @@ fn make_subdivided_octa_lobe(
 
     let passes = detail.clamp(1, 3);
     for _ in 0..passes {
-        let mut mid_cache: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut mid_cache = crate::det_math::EdgeUsizeMap::new();
         let mut get_mid = |u: usize, v: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(u, v);
-            *mid_cache.entry(k).or_insert_with(|| {
-                let p = ((verts[u] + verts[v]) * 0.5).normalized();
-                let id = verts.len();
-                verts.push(p);
-                id
-            })
+            if let Some(id) = mid_cache.get(k) {
+                return id;
+            }
+            let p = ((verts[u] + verts[v]) * 0.5).normalized();
+            let id = verts.len();
+            verts.push(p);
+            mid_cache.insert(k, id);
+            id
         };
         let mut next_tris = Vec::with_capacity(tris.len() * 4);
         for [a, b, c] in tris {

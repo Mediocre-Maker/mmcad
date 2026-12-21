@@ -115,8 +115,6 @@ pub fn edge_key(a: usize, b: usize) -> (usize, usize) {
 pub struct EdgeAdjacency {
     /// Undirected edge -> list of incident face indices.
     pub edge_faces: BTreeMap<(usize, usize), SmallVec<[usize; 2]>>,
-    /// Directed half-edge (u, v) -> count of faces using it in that direction.
-    pub directed_counts: BTreeMap<(usize, usize), usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +133,10 @@ pub struct PolyMesh {
     pub tip_frames: Vec<crate::nature::Frame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baked_texture: Option<crate::bake::BakedTexture>,
+    #[serde(default, skip_serializing)]
+    pub inverted_shell: bool,
+    #[serde(default, skip_serializing)]
+    pub allow_overlap: bool,
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(default, skip_serializing)]
     pub imported_split_edges: u32,
@@ -158,6 +160,8 @@ impl PolyMesh {
             intents: Vec::new(),
             tip_frames: Vec::new(),
             baked_texture: None,
+            inverted_shell: false,
+            allow_overlap: false,
             #[cfg(not(target_arch = "wasm32"))]
             imported_split_edges: 0,
             next_lineage: 1,
@@ -481,7 +485,6 @@ impl PolyMesh {
 
     pub fn build_adjacency(&self) -> EdgeAdjacency {
         let mut edge_faces: BTreeMap<(usize, usize), SmallVec<[usize; 2]>> = BTreeMap::new();
-        let mut directed_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
         for (fi, f) in self.faces.iter().enumerate() {
             let n = f.verts.len();
             for i in 0..n {
@@ -491,13 +494,9 @@ impl PolyMesh {
                     continue;
                 }
                 edge_faces.entry(edge_key(u, v)).or_default().push(fi);
-                *directed_counts.entry((u, v)).or_insert(0) += 1;
             }
         }
-        EdgeAdjacency {
-            edge_faces,
-            directed_counts,
-        }
+        EdgeAdjacency { edge_faces }
     }
 
     /// Dihedral angle (in radians, 0 = coplanar, pi/2 = 90deg corner) between two incident faces.
@@ -610,17 +609,25 @@ impl PolyMesh {
         out.weighted_normals = self.weighted_normals;
         out.intents = self.intents.clone();
         out.tip_frames = self.tip_frames.clone();
+        out.inverted_shell = self.inverted_shell;
+        out.allow_overlap = self.allow_overlap;
         #[cfg(not(target_arch = "wasm32"))]
         {
             out.imported_split_edges = self.imported_split_edges;
         }
         out.next_lineage = self.next_lineage;
         for (fi, f) in self.faces.iter().enumerate() {
-            for tri in self.triangulate_face(fi) {
-                let mut nf = Face::new(SmallVec::from_slice(&tri), f.lineage, f.op_id);
+            let has_uvs = f.uvs.len() == f.verts.len();
+            for tri in self.triangulate_face_corners(fi) {
+                let tv: SmallVec<[usize; 4]> =
+                    SmallVec::from_slice(&[f.verts[tri[0]], f.verts[tri[1]], f.verts[tri[2]]]);
+                let mut nf = Face::new(tv, f.lineage, f.op_id);
                 nf.tags = f.tags.clone();
                 nf.mat_id = f.mat_id;
                 nf.crease_encode = f.crease_encode;
+                if has_uvs {
+                    nf.uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
+                }
                 out.faces.push(nf);
             }
         }
@@ -682,8 +689,14 @@ impl PolyMesh {
         vol6 / 6.0
     }
 
+    #[inline]
+    pub(crate) fn copy_flags_from(&mut self, src: &PolyMesh) {
+        self.inverted_shell |= src.inverted_shell;
+        self.allow_overlap |= src.allow_overlap;
+    }
+
     pub fn ensure_outward_winding(&mut self) -> bool {
-        if self.signed_volume() < 0.0 {
+        if !self.inverted_shell && self.signed_volume() < 0.0 {
             self.flip_winding();
             true
         } else {
@@ -810,10 +823,27 @@ impl PolyMesh {
             self.faces.push(nf);
         }
         self.baked_texture = None;
+        self.inverted_shell |= other.inverted_shell;
+        self.allow_overlap |= other.allow_overlap;
         for s in &other.intents {
             self.add_intent(s);
         }
         self.tip_frames.extend_from_slice(&other.tip_frames);
+    }
+
+    /// Fast non-boolean mesh join preserving materials, UVs, crease normals, tags, and intent metadata.
+    pub fn join_meshes(meshes: &[PolyMesh]) -> Result<PolyMesh, String> {
+        let Some((first, rest)) = meshes.split_first() else {
+            return Err("join requires at least 1 mesh".into());
+        };
+        let mut combined = first.clone();
+        if !rest.is_empty() {
+            for m in rest {
+                combined.append_mesh(m);
+            }
+            combined.allow_overlap = true;
+        }
+        Ok(combined)
     }
 
     pub fn tag_histogram(&self) -> BTreeMap<String, usize> {
@@ -834,14 +864,7 @@ fn weld_positions_table(verts: &[Vec3], tol: f64) -> (Vec<Vec3>, Vec<usize>) {
     }
     let tol_sq = tol * tol;
     let mut order: Vec<usize> = (0..nv).collect();
-    order.sort_unstable_by(|&a, &b| {
-        verts[a]
-            .x
-            .total_cmp(&verts[b].x)
-            .then_with(|| verts[a].y.total_cmp(&verts[b].y))
-            .then_with(|| verts[a].z.total_cmp(&verts[b].z))
-            .then_with(|| a.cmp(&b))
-    });
+    crate::det_math::sort_vec3_indices(verts, &mut order);
 
     let mut remap: Vec<usize> = vec![0; nv];
     let mut new_verts: Vec<Vec3> = Vec::with_capacity(nv);

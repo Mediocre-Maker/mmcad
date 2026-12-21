@@ -1328,6 +1328,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
 fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
     let mut old_faces: Vec<Option<Face>> = mesh.faces.drain(..).map(Some).collect();
     let mut entries: Vec<([usize; 3], u32, i32)> = Vec::with_capacity(old_faces.len());
+    let mut keyed: Vec<(u64, usize)> = Vec::with_capacity(old_faces.len());
     for (idx, opt_f) in old_faces.iter().enumerate() {
         let f = opt_f.as_ref().unwrap();
         if f.verts.len() != 3 {
@@ -1338,19 +1339,58 @@ fn cancel_opposing_and_dup_tris(mesh: &mut PolyMesh) {
             continue;
         }
         let (key, sign) = canonical_tri(a, b, c);
+        let ei = entries.len();
         entries.push((key, idx as u32, sign));
+        keyed.push((((key[0] as u64) << 32) | (key[1] as u64), ei));
     }
-    entries.sort_unstable_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+    crate::det_math::sort_u64_usize(&mut keyed);
+    let n = keyed.len();
+    let mut s = 0usize;
+    while s < n {
+        let ab = keyed[s].0;
+        let mut e = s + 1;
+        while e < n && keyed[e].0 == ab {
+            e += 1;
+        }
+        if e - s > 24 {
+            for slot in &mut keyed[s..e] {
+                let ent = &entries[slot.1];
+                slot.0 = ((ent.0[2] as u64) << 32) | (ent.1 as u64);
+            }
+            crate::det_math::sort_u64_usize(&mut keyed[s..e]);
+        } else if e - s > 1 {
+            for k in (s + 1)..e {
+                let cur = keyed[k];
+                let ce = &entries[cur.1];
+                let ck = ((ce.0[2] as u64) << 32) | (ce.1 as u64);
+                let mut m = k;
+                while m > s {
+                    let prev = keyed[m - 1];
+                    let pe = &entries[prev.1];
+                    let pk = ((pe.0[2] as u64) << 32) | (pe.1 as u64);
+                    if pk > ck {
+                        keyed[m] = prev;
+                        m -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                keyed[m] = cur;
+            }
+        }
+        s = e;
+    }
 
-    mesh.faces.reserve(entries.len());
+    mesh.faces.reserve(n);
     let mut i = 0;
-    while i < entries.len() {
-        let key = entries[i].0;
-        let rep_idx = entries[i].1 as usize;
-        let mut cnt = entries[i].2;
+    while i < n {
+        let e0 = &entries[keyed[i].1];
+        let key = e0.0;
+        let rep_idx = e0.1 as usize;
+        let mut cnt = e0.2;
         let mut j = i + 1;
-        while j < entries.len() && entries[j].0 == key {
-            cnt += entries[j].2;
+        while j < n && entries[keyed[j].1].0 == key {
+            cnt += entries[keyed[j].1].2;
             j += 1;
         }
         if cnt != 0 {
@@ -1629,7 +1669,7 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
                 }
             }
         }
-        edge_inc.sort_unstable();
+        crate::det_math::sort_u64_usize(&mut edge_inc);
         let mut counts: Vec<(u64, u32, usize, usize)> = Vec::with_capacity(edge_inc.len() / 2 + 1);
         let mut i = 0;
         while i < edge_inc.len() {
@@ -1746,7 +1786,7 @@ fn prune_folded_flaps(mesh: &mut PolyMesh) {
                     comp_edges.push(edge_key_u64(cf.verts[e_idx], cf.verts[(e_idx + 1) % 3]));
                 }
             }
-            comp_edges.sort_unstable();
+            crate::det_math::sort_u64_slice(&mut comp_edges);
             let mut has_b = false;
             let mut has_nm = false;
             let mut touches_host_2 = false;
@@ -1794,7 +1834,7 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
     if mesh.faces.is_empty() {
         return 1;
     }
-    let mut half_edges: Vec<(u64, i8)> = Vec::with_capacity(mesh.faces.len() * 3);
+    let mut half_edges: Vec<(u64, usize)> = Vec::with_capacity(mesh.faces.len() * 3);
     for f in &mesh.faces {
         let n = f.verts.len();
         for i in 0..n {
@@ -1804,21 +1844,21 @@ fn count_bad_or_unoriented_edges(mesh: &PolyMesh) -> usize {
                 continue;
             }
             if u < v {
-                half_edges.push((((u as u64) << 32) | (v as u64), 1));
+                half_edges.push((((u as u64) << 32) | (v as u64), 1usize));
             } else {
-                half_edges.push((((v as u64) << 32) | (u as u64), -1));
+                half_edges.push((((v as u64) << 32) | (u as u64), 0usize));
             }
         }
     }
-    half_edges.sort_unstable_by_key(|&(k, _)| k);
+    crate::det_math::sort_u64_usize(&mut half_edges);
     let mut bad = 0usize;
     let mut i = 0;
     while i < half_edges.len() {
         let k = half_edges[i].0;
         let mut j = i + 1;
-        let mut dir_sum = half_edges[i].1 as i32;
+        let mut dir_sum = if half_edges[i].1 != 0 { 1i32 } else { -1i32 };
         while j < half_edges.len() && half_edges[j].0 == k {
-            dir_sum += half_edges[j].1 as i32;
+            dir_sum += if half_edges[j].1 != 0 { 1i32 } else { -1i32 };
             j += 1;
         }
         if (j - i) != 2 || dir_sum != 0 {
@@ -2340,13 +2380,13 @@ fn check_overlap_and_self_impl(
 
         // 4. Inter-component triangle overlap + lazy containment for active shell pairs
         if !overlap_pairs.is_empty() {
-            let mut active_faces: Vec<(u32, usize)> = Vec::new();
+            let mut active_faces: Vec<(u64, usize)> = Vec::new();
             for (fi, &cid32) in face_comp.iter().enumerate() {
                 if active[cid32 as usize] {
-                    active_faces.push((cid32, fi));
+                    active_faces.push((cid32 as u64, fi));
                 }
             }
-            active_faces.sort_unstable();
+            crate::det_math::sort_u64_usize(&mut active_faces);
 
             let mut tris: Vec<Tri> = Vec::with_capacity(active_faces.len() * 2);
             let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(active_faces.len() * 2);
@@ -2355,10 +2395,10 @@ fn check_overlap_and_self_impl(
             let mut comp_sample: Vec<Option<Vec3>> = vec![None; nc];
             let mut idx = 0usize;
             while idx < active_faces.len() {
-                let cid32 = active_faces[idx].0;
+                let cid32 = active_faces[idx].0 as u32;
                 let cid = cid32 as usize;
                 let tri_start = tris.len();
-                while idx < active_faces.len() && active_faces[idx].0 == cid32 {
+                while idx < active_faces.len() && active_faces[idx].0 as u32 == cid32 {
                     let fi = active_faces[idx].1;
                     for [a, b, c] in mesh.triangulate_face(fi) {
                         if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
@@ -2451,9 +2491,7 @@ fn check_overlap_and_self_impl(
             write_pos[cid] += 1;
         }
 
-        let mut self_tris: Vec<Tri> = Vec::new();
-        let mut self_aabbs: Vec<Aabb> = Vec::new();
-        let mut self_tv: Vec<[usize; 3]> = Vec::new();
+        let mut self_tri_v: Vec<[u32; 3]> = Vec::new();
         let mut self_budget: usize = 500_000;
 
         for ci in 0..nc {
@@ -2474,24 +2512,16 @@ fn check_overlap_and_self_impl(
             let c_min_cross = (1e-13 * c_scale * c_scale).max(1e-30);
             let c_plane_eps = 1e-6 * c_scale;
             let c_area_eps = 1e-10 * c_scale * c_scale;
-            collect_tri_slice(
+            if mesh_slice_has_self_intersection(
                 mesh,
                 Some(&comp_faces[s..e]),
                 c_min_cross,
-                &mut self_tris,
-                &mut self_aabbs,
-                &mut self_tv,
-            );
-            if tris_slice_has_self_intersection(
-                &self_tris,
-                &self_aabbs,
-                &self_tv,
                 c_scale,
                 c_aabb_eps,
                 c_plane_eps,
                 c_area_eps,
                 &mut self_budget,
-                &mut cand,
+                &mut self_tri_v,
             ) {
                 return (false, true);
             }
@@ -2501,26 +2531,31 @@ fn check_overlap_and_self_impl(
     (false, false)
 }
 
-fn collect_tri_slice(
+#[allow(clippy::too_many_arguments)]
+fn mesh_slice_has_self_intersection(
     mesh: &PolyMesh,
     faces: Option<&[usize]>,
     min_cross: f64,
-    tris: &mut Vec<Tri>,
-    tri_aabbs: &mut Vec<Aabb>,
-    tri_v: &mut Vec<[usize; 3]>,
-) {
-    tris.clear();
-    tri_aabbs.clear();
+    mesh_scale: f64,
+    aabb_eps: f64,
+    plane_eps: f64,
+    area_eps: f64,
+    budget: &mut usize,
+    tri_v: &mut Vec<[u32; 3]>,
+) -> bool {
+    let min_cross_sq = min_cross * min_cross;
     tri_v.clear();
     let mut push_face = |fi: usize| {
         for [a, b, c] in mesh.triangulate_face(fi) {
             if a == b || b == c || c == a {
                 continue;
             }
-            if let Some(t) = Tri::from_verts_tol(mesh.verts[a], mesh.verts[b], mesh.verts[c], 0, 0, 0, min_cross) {
-                tri_aabbs.push(t.aabb);
-                tris.push(t);
-                tri_v.push([a, b, c]);
+            let v0 = mesh.verts[a];
+            let v1 = mesh.verts[b];
+            let v2 = mesh.verts[c];
+            let n2 = (v1 - v0).cross(v2 - v0).len_sq();
+            if n2.is_finite() && n2 >= min_cross_sq {
+                tri_v.push([a as u32, b as u32, c as u32]);
             }
         }
     };
@@ -2533,24 +2568,22 @@ fn collect_tri_slice(
             push_face(fi);
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn tris_slice_has_self_intersection(
-    tris: &[Tri],
-    tri_aabbs: &[Aabb],
-    tri_v: &[[usize; 3]],
-    mesh_scale: f64,
-    aabb_eps: f64,
-    plane_eps: f64,
-    area_eps: f64,
-    budget: &mut usize,
-    cand: &mut Vec<u32>,
-) -> bool {
-    let nt = tris.len();
+    let nt = tri_v.len();
     if nt < 2 {
         return false;
     }
+
+    let verts = &mesh.verts;
+    let tri_aabb = |vi: [u32; 3]| -> Aabb {
+        let v0 = verts[vi[0] as usize];
+        let v1 = verts[vi[1] as usize];
+        let v2 = verts[vi[2] as usize];
+        Aabb {
+            min: v0.min(v1).min(v2),
+            max: v0.max(v1).max(v2),
+        }
+    };
 
     let check_pair = |i: usize, j: usize, budget: &mut usize| -> bool {
         let vi = tri_v[i];
@@ -2561,11 +2594,26 @@ fn tris_slice_has_self_intersection(
                 shared += 1;
             }
         }
-        let ti = &tris[i];
-        let tj = &tris[j];
         match shared {
             1 => false,
             2 => {
+                let vi0 = verts[vi[0] as usize];
+                let vi1 = verts[vi[1] as usize];
+                let vi2 = verts[vi[2] as usize];
+                let vj0 = verts[vj[0] as usize];
+                let vj1 = verts[vj[1] as usize];
+                let vj2 = verts[vj[2] as usize];
+                let ni = (vi1 - vi0).cross(vi2 - vi0);
+                let nj = (vj1 - vj0).cross(vj2 - vj0);
+                if ni.dot(nj) >= -1e-12 {
+                    return false;
+                }
+                let (Some(ti), Some(tj)) = (
+                    Tri::from_verts_tol(vi0, vi1, vi2, 0, 0, 0, min_cross),
+                    Tri::from_verts_tol(vj0, vj1, vj2, 0, 0, 0, min_cross),
+                ) else {
+                    return false;
+                };
                 if ti.normal.dot(tj.normal) < -0.999999 {
                     if *budget == 0 {
                         return false;
@@ -2576,18 +2624,46 @@ fn tris_slice_has_self_intersection(
                         .iter()
                         .map(|&v| (ti.normal.dot(v) - ti.w).abs())
                         .fold(0.0f64, f64::max);
-                    max_off < plane_eps && coplanar_tris_overlap_area(&ti.v, &tj.v, ti.normal) > area_eps
+                    max_off < plane_eps
+                        && coplanar_tris_overlap_area(&ti.v, &tj.v, ti.normal) > area_eps
                 } else {
                     false
                 }
             }
             3 => true,
             _ => {
+                let bbi = tri_aabb(vi);
+                let bbj = tri_aabb(vj);
+                if !bbi.overlaps(&bbj, aabb_eps) {
+                    return false;
+                }
+                let (Some(ti), Some(tj)) = (
+                    Tri::from_verts_tol(
+                        verts[vi[0] as usize],
+                        verts[vi[1] as usize],
+                        verts[vi[2] as usize],
+                        0,
+                        0,
+                        0,
+                        min_cross,
+                    ),
+                    Tri::from_verts_tol(
+                        verts[vj[0] as usize],
+                        verts[vj[1] as usize],
+                        verts[vj[2] as usize],
+                        0,
+                        0,
+                        0,
+                        min_cross,
+                    ),
+                ) else {
+                    return false;
+                };
                 if *budget == 0 {
                     return false;
                 }
                 *budget -= 1;
-                tris_overlap_3d(ti, tj, mesh_scale, false)
+                tris_overlap_3d(&ti, &tj, mesh_scale, false)
             }
         }
     };
@@ -2598,7 +2674,7 @@ fn tris_slice_has_self_intersection(
                 if *budget == 0 {
                     return false;
                 }
-                if tri_aabbs[i].overlaps(&tri_aabbs[j], aabb_eps) && check_pair(i, j, budget) {
+                if check_pair(i, j, budget) {
                     return true;
                 }
             }
@@ -2606,18 +2682,92 @@ fn tris_slice_has_self_intersection(
         return false;
     }
 
-    let bvh = AabbBvh::build(tri_aabbs);
-    let mut visit_budget: usize = 1_000_000;
-    for i in 0..nt {
-        if *budget == 0 || visit_budget == 0 {
+    let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(nt);
+    for &vi in tri_v.iter() {
+        tri_aabbs.push(tri_aabb(vi));
+    }
+    let bvh = AabbBvh::build(&tri_aabbs);
+    drop(tri_aabbs);
+
+    let nodes = &bvh.nodes;
+    let idxs = &bvh.indices;
+    if nodes.is_empty() {
+        return false;
+    }
+    let mut pair_budget: usize = 1_000_000;
+    let mut stack: SmallVec<[(u32, u32); 128]> = SmallVec::new();
+    stack.push((0, 0));
+    while let Some((a, b)) = stack.pop() {
+        if *budget == 0 || pair_budget == 0 {
             break;
         }
-        bvh.query_aabb(&tris[i].aabb, aabb_eps, visit_budget.min(4096), cand);
-        visit_budget = visit_budget.saturating_sub(cand.len());
-        for &j_u32 in cand.iter() {
-            let j = j_u32 as usize;
-            if j > i && check_pair(i, j, budget) {
-                return true;
+        if a == b {
+            let na = &nodes[a as usize];
+            if na.count > 0 {
+                let s = na.left as usize;
+                let e = s + na.count as usize;
+                for p in s..e {
+                    let i = idxs[p] as usize;
+                    for q in (p + 1)..e {
+                        if *budget == 0 || pair_budget == 0 {
+                            return false;
+                        }
+                        pair_budget -= 1;
+                        if check_pair(i, idxs[q] as usize, budget) {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                let l = na.left;
+                let r = na.right;
+                stack.push((l, r));
+                stack.push((r, r));
+                stack.push((l, l));
+            }
+        } else {
+            let na = &nodes[a as usize];
+            let nb = &nodes[b as usize];
+            if !na.aabb.overlaps(&nb.aabb, aabb_eps) {
+                continue;
+            }
+            if na.count > 0 && nb.count > 0 {
+                let sa = na.left as usize;
+                let ea = sa + na.count as usize;
+                let sb = nb.left as usize;
+                let eb = sb + nb.count as usize;
+                for p in sa..ea {
+                    let i = idxs[p] as usize;
+                    for q in sb..eb {
+                        if *budget == 0 || pair_budget == 0 {
+                            return false;
+                        }
+                        pair_budget -= 1;
+                        if check_pair(i, idxs[q] as usize, budget) {
+                            return true;
+                        }
+                    }
+                }
+            } else if na.count > 0 {
+                stack.push((a, nb.right));
+                stack.push((a, nb.left));
+            } else if nb.count > 0 {
+                stack.push((na.right, b));
+                stack.push((na.left, b));
+            } else {
+                let ea = (na.aabb.max.x - na.aabb.min.x)
+                    + (na.aabb.max.y - na.aabb.min.y)
+                    + (na.aabb.max.z - na.aabb.min.z);
+                let eb = (nb.aabb.max.x - nb.aabb.min.x)
+                    + (nb.aabb.max.y - nb.aabb.min.y)
+                    + (nb.aabb.max.z - nb.aabb.min.z);
+                if ea >= eb {
+                    stack.push((na.right, b));
+                    stack.push((na.left, b));
+                } else {
+                    stack.push((a, nb.right));
+                    stack.push((a, nb.left));
+                }
             }
         }
     }
@@ -2640,22 +2790,17 @@ pub fn has_self_intersections(mesh: &PolyMesh) -> bool {
     let plane_eps = 1e-6 * mesh_scale;
     let area_eps = 1e-10 * mesh_scale * mesh_scale;
 
-    let mut tris: Vec<Tri> = Vec::with_capacity(mesh.faces.len() * 2);
-    let mut tri_aabbs: Vec<Aabb> = Vec::with_capacity(mesh.faces.len() * 2);
-    let mut tri_v: Vec<[usize; 3]> = Vec::with_capacity(mesh.faces.len() * 2);
-    collect_tri_slice(mesh, None, min_cross, &mut tris, &mut tri_aabbs, &mut tri_v);
-
+    let mut tri_v: Vec<[u32; 3]> = Vec::new();
     let mut budget: usize = 500_000;
-    let mut cand: Vec<u32> = Vec::new();
-    tris_slice_has_self_intersection(
-        &tris,
-        &tri_aabbs,
-        &tri_v,
+    mesh_slice_has_self_intersection(
+        mesh,
+        None,
+        min_cross,
         mesh_scale,
         aabb_eps,
         plane_eps,
         area_eps,
         &mut budget,
-        &mut cand,
+        &mut tri_v,
     )
 }

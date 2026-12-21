@@ -832,3 +832,220 @@ pub(crate) fn sort_pts_2d(pts: &mut [[f64; 2]]) {
         *dst = orig[idx];
     }
 }
+
+#[inline(never)]
+pub(crate) fn sort_u64_usize(s: &mut [(u64, usize)]) {
+    s.sort_unstable();
+}
+
+#[inline(never)]
+pub(crate) fn sort_u64_slice(s: &mut [u64]) {
+    s.sort_unstable();
+}
+
+/// Deterministic sort of vertex indices by `(x, y, z, idx)` total order.
+#[inline(never)]
+pub(crate) fn sort_vec3_indices(verts: &[crate::math::Vec3], order: &mut [usize]) {
+    let n = order.len();
+    if n <= 1 {
+        return;
+    }
+    let ukey = |x: f64| (f64_total_key(x) as u64) ^ (1u64 << 63);
+    let mut keyed: Vec<(u64, usize)> = Vec::with_capacity(n);
+    for &i in order.iter() {
+        keyed.push((ukey(verts[i].x), i));
+    }
+    sort_u64_usize(&mut keyed);
+    let mut s = 0usize;
+    while s < n {
+        let xk = keyed[s].0;
+        let mut e = s + 1;
+        while e < n && keyed[e].0 == xk {
+            e += 1;
+        }
+        if e - s > 24 {
+            for slot in &mut keyed[s..e] {
+                slot.0 = ukey(verts[slot.1].y);
+            }
+            sort_u64_usize(&mut keyed[s..e]);
+            let mut ys = s;
+            while ys < e {
+                let yk = keyed[ys].0;
+                let mut ye = ys + 1;
+                while ye < e && keyed[ye].0 == yk {
+                    ye += 1;
+                }
+                if ye - ys > 1 {
+                    for slot in &mut keyed[ys..ye] {
+                        slot.0 = ukey(verts[slot.1].z);
+                    }
+                    sort_u64_usize(&mut keyed[ys..ye]);
+                }
+                ys = ye;
+            }
+        } else if e - s > 1 {
+            for i in (s + 1)..e {
+                let cur = keyed[i];
+                let vc = verts[cur.1];
+                let ck = (ukey(vc.y), ukey(vc.z), cur.1);
+                let mut j = i;
+                while j > s {
+                    let prev = keyed[j - 1];
+                    let vp = verts[prev.1];
+                    let pk = (ukey(vp.y), ukey(vp.z), prev.1);
+                    if pk > ck {
+                        keyed[j] = prev;
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                keyed[j] = cur;
+            }
+        }
+        s = e;
+    }
+    for (dst, &(_, idx)) in order.iter_mut().zip(keyed.iter()) {
+        *dst = idx;
+    }
+}
+
+/// Non-generic deterministic open-addressing map from `(usize, usize)` edge keys to `usize`.
+/// Uses `u64::MAX` as the empty sentinel and doubles at 50% load factor (zero `BTreeMap` bloat).
+pub(crate) struct EdgeUsizeMap {
+    table: Vec<(u64, usize)>,
+    len: usize,
+}
+
+impl EdgeUsizeMap {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { table: Vec::new(), len: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn pack(k: (usize, usize)) -> u64 {
+        ((k.0 as u64) << 32) | (k.1 as u64)
+    }
+
+    #[inline]
+    fn hash(ek: u64) -> u64 {
+        let mut h = ek.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^ (h >> 31)
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.table.len() * 2).max(64);
+        let mask = new_cap - 1;
+        let mut next = vec![(u64::MAX, 0usize); new_cap];
+        for &(ek, val) in &self.table {
+            if ek != u64::MAX {
+                let mut s = (Self::hash(ek) as usize) & mask;
+                while next[s].0 != u64::MAX {
+                    s = (s + 1) & mask;
+                }
+                next[s] = (ek, val);
+            }
+        }
+        self.table = next;
+    }
+
+    #[inline(never)]
+    pub(crate) fn get(&self, k: (usize, usize)) -> Option<usize> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let ek = Self::pack(k);
+        let mask = self.table.len() - 1;
+        let mut s = (Self::hash(ek) as usize) & mask;
+        loop {
+            let (tk, tv) = self.table[s];
+            if tk == ek {
+                return Some(tv);
+            }
+            if tk == u64::MAX {
+                return None;
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, k: (usize, usize)) -> bool {
+        self.get(k).is_some()
+    }
+
+    #[inline(never)]
+    pub(crate) fn insert(&mut self, k: (usize, usize), val: usize) {
+        if self.len * 2 >= self.table.len() {
+            self.grow();
+        }
+        let ek = Self::pack(k);
+        let mask = self.table.len() - 1;
+        let mut s = (Self::hash(ek) as usize) & mask;
+        loop {
+            let tk = self.table[s].0;
+            if tk == ek {
+                self.table[s].1 = val;
+                return;
+            }
+            if tk == u64::MAX {
+                self.table[s] = (ek, val);
+                self.len += 1;
+                return;
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn inc(&mut self, k: (usize, usize)) {
+        if self.len * 2 >= self.table.len() {
+            self.grow();
+        }
+        let ek = Self::pack(k);
+        let mask = self.table.len() - 1;
+        let mut s = (Self::hash(ek) as usize) & mask;
+        loop {
+            let tk = self.table[s].0;
+            if tk == ek {
+                self.table[s].1 += 1;
+                return;
+            }
+            if tk == u64::MAX {
+                self.table[s] = (ek, 1);
+                self.len += 1;
+                return;
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn sorted_entries(&self) -> Vec<((usize, usize), usize)> {
+        let mut raw: Vec<(u64, usize)> = Vec::with_capacity(self.len);
+        for &(ek, val) in &self.table {
+            if ek != u64::MAX {
+                raw.push((ek, val));
+            }
+        }
+        sort_u64_usize(&mut raw);
+        raw.into_iter()
+            .map(|(ek, val)| (((ek >> 32) as usize, (ek & 0xffff_ffff) as usize), val))
+            .collect()
+    }
+}

@@ -4,7 +4,6 @@
 use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -57,18 +56,18 @@ pub fn linear_rgba_to_srgb(rgba: [f32; 4]) -> [f32; 4] {
 }
 
 struct GltfMatEntry {
+    orig_name: String,
     name: String,
     col: [f32; 4],
     metallic: f32,
     roughness: f32,
     tex_idx: Option<usize>,
+    bits: [u32; 6],
 }
 
 #[derive(Default)]
 struct GltfMaterialRegistry {
     entries: Vec<GltfMatEntry>,
-    dedup: BTreeMap<(String, Option<usize>, [u32; 6]), usize>,
-    used_names: BTreeSet<String>,
     warnings: Vec<String>,
     images: Vec<(usize, &'static str)>,
     textures: Vec<(usize, usize)>,
@@ -76,14 +75,13 @@ struct GltfMaterialRegistry {
 
 impl GltfMaterialRegistry {
     fn unique_name(&mut self, base: &str) -> String {
-        if !self.used_names.contains(base) {
-            self.used_names.insert(base.to_string());
+        if !self.entries.iter().any(|e| e.name == base) {
             base.to_string()
         } else {
             let mut k = 2usize;
             let disambiguated = loop {
                 let cand = format!("{base}_{k}");
-                if !self.used_names.contains(&cand) {
+                if !self.entries.iter().any(|e| e.name == cand) {
                     break cand;
                 }
                 k += 1;
@@ -91,7 +89,6 @@ impl GltfMaterialRegistry {
             self.warnings.push(format!(
                 "material '{base}' reused with different parameters; disambiguated as '{disambiguated}'"
             ));
-            self.used_names.insert(disambiguated.clone());
             disambiguated
         }
     }
@@ -115,31 +112,32 @@ impl GltfMaterialRegistry {
         let metallic = metallic.clamp(0.0, 1.0);
         let roughness = roughness.clamp(0.0, 1.0);
         let fbits = |v: f32| if v == 0.0 { 0u32 } else { crate::det_math::canon_f32(v).to_bits() };
-        let key = (
-            name.to_string(),
-            tex_idx,
-            [
-                fbits(lin[0]),
-                fbits(lin[1]),
-                fbits(lin[2]),
-                fbits(lin[3]),
-                fbits(metallic),
-                fbits(roughness),
-            ],
-        );
-        if let Some(&slot) = self.dedup.get(&key) {
+        let bits = [
+            fbits(lin[0]),
+            fbits(lin[1]),
+            fbits(lin[2]),
+            fbits(lin[3]),
+            fbits(metallic),
+            fbits(roughness),
+        ];
+        if let Some(slot) = self
+            .entries
+            .iter()
+            .position(|e| e.orig_name == name && e.tex_idx == tex_idx && e.bits == bits)
+        {
             return slot;
         }
         let emit_name = self.unique_name(name);
         let slot = self.entries.len();
         self.entries.push(GltfMatEntry {
+            orig_name: name.to_string(),
             name: emit_name,
             col: lin,
             metallic,
             roughness,
             tex_idx,
+            bits,
         });
-        self.dedup.insert(key, slot);
         slot
     }
 
@@ -426,7 +424,17 @@ fn encode_glb_mesh_data(
 
     let use_weld =
         force_weld || mesh.has_custom_normals() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut vert_cache: BTreeMap<([u32; 3], [u32; 3], [u32; 2]), u32> = BTreeMap::new();
+    let (mut vert_table, table_mask): (Vec<([u32; 8], u32)>, usize) = if use_weld {
+        let total_corners: usize = mesh
+            .faces
+            .iter()
+            .map(|f| f.verts.len().saturating_sub(2).saturating_mul(3))
+            .sum();
+        let cap = total_corners.saturating_mul(2).next_power_of_two().max(64);
+        (vec![([0u32; 8], u32::MAX); cap], cap - 1)
+    } else {
+        (Vec::new(), 0)
+    };
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
@@ -479,18 +487,37 @@ fn encode_glb_mesh_data(
                         crate::det_math::canon_f32(n[1] as f32),
                         crate::det_math::canon_f32(n[2] as f32),
                     ];
-                    let key = (
-                        [pf[0].to_bits(), pf[1].to_bits(), pf[2].to_bits()],
-                        [nf[0].to_bits(), nf[1].to_bits(), nf[2].to_bits()],
-                        [uv_f32[0].to_bits(), uv_f32[1].to_bits()],
-                    );
-                    let idx = *vert_cache.entry(key).or_insert_with(|| {
-                        let id = positions.len() as u32;
-                        positions.push(p);
-                        normals.push(n);
-                        uvs.push(uv);
-                        id
-                    });
+                    let k8 = [
+                        pf[0].to_bits(),
+                        pf[1].to_bits(),
+                        pf[2].to_bits(),
+                        nf[0].to_bits(),
+                        nf[1].to_bits(),
+                        nf[2].to_bits(),
+                        uv_f32[0].to_bits(),
+                        uv_f32[1].to_bits(),
+                    ];
+                    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+                    for &w in &k8 {
+                        h = (h ^ (w as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    }
+                    h ^= h >> 31;
+                    let mut slot = (h as usize) & table_mask;
+                    let idx = loop {
+                        let cur = vert_table[slot].1;
+                        if cur == u32::MAX {
+                            let id = positions.len() as u32;
+                            positions.push(p);
+                            normals.push(n);
+                            uvs.push(uv);
+                            vert_table[slot] = (k8, id);
+                            break id;
+                        }
+                        if vert_table[slot].0 == k8 {
+                            break cur;
+                        }
+                        slot = (slot + 1) & table_mask;
+                    };
                     idxs.push(idx);
                 } else {
                     let id = positions.len() as u32;
@@ -796,7 +823,8 @@ fn push_node_json(
     name: &str,
     mesh_idx: usize,
     trans: Option<[f64; 3]>,
-    q_scale: Option<f64>,
+    rot_quat: Option<[f64; 4]>,
+    scale: Option<[f64; 3]>,
 ) {
     push_comma(out);
     let _ = write!(out, "{{\"name\":{},\"mesh\":{mesh_idx}", json_str(name));
@@ -809,11 +837,295 @@ fn push_node_json(
             crate::det_math::canon_f64(t[2])
         );
     }
-    if let Some(qs) = q_scale {
-        let s = crate::det_math::canon_f64(qs);
-        let _ = write!(out, ",\"scale\":[{s},{s},{s}]");
+    if let Some(q) = rot_quat {
+        let _ = write!(
+            out,
+            ",\"rotation\":[{},{},{},{}]",
+            crate::det_math::canon_f64(q[0]),
+            crate::det_math::canon_f64(q[1]),
+            crate::det_math::canon_f64(q[2]),
+            crate::det_math::canon_f64(q[3])
+        );
+    }
+    if let Some(sc) = scale {
+        let _ = write!(
+            out,
+            ",\"scale\":[{},{},{}]",
+            crate::det_math::canon_f64(sc[0]),
+            crate::det_math::canon_f64(sc[1]),
+            crate::det_math::canon_f64(sc[2])
+        );
     }
     out.push('}');
+}
+
+/// Scene graph node input for instanced glTF 2.0 `.glb` export.
+pub struct SceneGlbNode<'a> {
+    pub name: &'a str,
+    pub mesh: &'a std::sync::Arc<PolyMesh>,
+    pub translation: [f64; 3],
+    pub rotation_deg: [f64; 3],
+    pub scale: [f64; 3],
+}
+
+fn euler_xyz_matrix(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> [[f64; 3]; 3] {
+    let apply = |v: Vec3| v.rotate_euler_xyz_deg(rx_deg, ry_deg, rz_deg);
+    let cx = apply(Vec3::X);
+    let cy = apply(Vec3::Y);
+    let cz = apply(Vec3::Z);
+    [
+        [cx.x, cy.x, cz.x],
+        [cx.y, cy.y, cz.y],
+        [cx.z, cy.z, cz.z],
+    ]
+}
+
+fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut o = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            o[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    o
+}
+
+fn mat3_vec(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn mat3_to_quat(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        (
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            0.25 * s,
+        )
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        (
+            0.25 * s,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[2][1] - m[1][2]) / s,
+        )
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        (
+            (m[0][1] + m[1][0]) / s,
+            0.25 * s,
+            (m[1][2] + m[2][1]) / s,
+            (m[0][2] - m[2][0]) / s,
+        )
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        (
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            0.25 * s,
+            (m[1][0] - m[0][1]) / s,
+        )
+    };
+    let len = (x * x + y * y + z * z + w * w).sqrt().max(1e-15);
+    [
+        crate::det_math::canon_f64(x / len),
+        crate::det_math::canon_f64(y / len),
+        crate::det_math::canon_f64(z / len),
+        crate::det_math::canon_f64(w / len),
+    ]
+}
+
+#[inline]
+fn uniform_positive_scale(s: [f64; 3]) -> Option<f64> {
+    if !s[0].is_finite() || !s[1].is_finite() || !s[2].is_finite() {
+        return None;
+    }
+    if s[0] <= 1e-9 || s[1] <= 1e-9 || s[2] <= 1e-9 {
+        return None;
+    }
+    let s_max = s[0].max(s[1]).max(s[2]);
+    let s_min = s[0].min(s[1]).min(s[2]);
+    if (s_max - s_min) <= 1e-6 * s_max {
+        Some(s[0])
+    } else {
+        None
+    }
+}
+
+/// Export an instanced multi-object scene graph to binary glTF 2.0 (`.glb`).
+/// Uniform positive-scale instances share a single encoded glTF mesh buffer; anisotropic
+/// or negative/mirrored instances are baked in scaled space so crease split normals and
+/// non-planar quad diagonal triangulation remain accurate.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn write_scene_instanced_glb_bytes_with_opts(
+    nodes: &[SceneGlbNode<'_>],
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    if nodes.is_empty() {
+        return Err("cannot export empty scene to GLB".into());
+    }
+    let unit_scale = unit.to_meters();
+    let conv_trans = |t: [f64; 3]| -> [f64; 3] {
+        if yup {
+            [
+                crate::det_math::canon_f64(t[0] * unit_scale),
+                crate::det_math::canon_f64(t[2] * unit_scale),
+                crate::det_math::canon_f64(-t[1] * unit_scale),
+            ]
+        } else {
+            [
+                crate::det_math::canon_f64(t[0] * unit_scale),
+                crate::det_math::canon_f64(t[1] * unit_scale),
+                crate::det_math::canon_f64(t[2] * unit_scale),
+            ]
+        }
+    };
+    const Z_TO_Y: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+    const Y_TO_Z: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+
+    let mut bin: Vec<u8> = Vec::new();
+    let mut tables = GlbTables::new();
+    let mut mat_reg = GltfMaterialRegistry::default();
+    let mut meshes_json = String::new();
+    let mut mesh_count = 0usize;
+    let mut mesh_cache: Vec<(usize, Option<[u64; 3]>, usize, [f64; 3], f64)> = Vec::new();
+    let mut nodes_json = String::new();
+    let mut node_count = 0usize;
+
+    for node in nodes {
+        let proto = node.mesh.as_ref();
+        if proto.faces.is_empty() || proto.verts.is_empty() {
+            continue;
+        }
+        let ptr = std::sync::Arc::as_ptr(node.mesh) as usize;
+        let uni_scale = uniform_positive_scale(node.scale);
+        let cache_key = match uni_scale {
+            Some(_) => (ptr, None),
+            None => (
+                ptr,
+                Some([
+                    crate::det_math::canon_f64(node.scale[0]).to_bits(),
+                    crate::det_math::canon_f64(node.scale[1]).to_bits(),
+                    crate::det_math::canon_f64(node.scale[2]).to_bits(),
+                ]),
+            ),
+        };
+        let (mesh_idx, bmin, q_scale) = if let Some(&(_, _, mid, bm, qs)) =
+            mesh_cache.iter().find(|&&(p, s, _, _, _)| p == cache_key.0 && s == cache_key.1)
+        {
+            (mid, bm, qs)
+        } else {
+            let baked_owned;
+            let encode_target: &PolyMesh = if uni_scale.is_some() {
+                proto
+            } else {
+                let mut stretched = proto.clone();
+                stretched.scale(Vec3::from_array(node.scale));
+                baked_owned = stretched;
+                &baked_owned
+            };
+            let enc = encode_glb_mesh_data(
+                encode_target,
+                yup,
+                unit,
+                quantize,
+                false,
+                &mut bin,
+                &mut tables,
+                &mut mat_reg,
+            )?;
+            let mid = mesh_count;
+            mesh_count += 1;
+            push_comma(&mut meshes_json);
+            let _ = write!(
+                meshes_json,
+                "{{\"name\":{},\"primitives\":[{}]}}",
+                json_str(node.name),
+                enc.prims_json
+            );
+            let info = (mid, enc.bmin, enc.q_scale);
+            mesh_cache.push((cache_key.0, cache_key.1, mid, enc.bmin, enc.q_scale));
+            info
+        };
+
+        let r = node.rotation_deg;
+        let has_rot = r[0].abs() > 1e-9 || r[1].abs() > 1e-9 || r[2].abs() > 1e-9;
+        let (rot_mat_out, rot_quat) = if has_rot {
+            let rm_z = euler_xyz_matrix(r[0], r[1], r[2]);
+            let rm_out = if yup {
+                mat3_mul(Z_TO_Y, mat3_mul(rm_z, Y_TO_Z))
+            } else {
+                rm_z
+            };
+            (Some(rm_out), Some(mat3_to_quat(rm_out)))
+        } else {
+            (None, None)
+        };
+
+        let inst_k = uni_scale.unwrap_or(1.0);
+        let has_uni_k = uni_scale.is_some() && (inst_k - 1.0).abs() > 1e-9;
+        let t = node.translation;
+        let has_trans = t[0].abs() > 1e-9 || t[1].abs() > 1e-9 || t[2].abs() > 1e-9;
+        let tv = if has_trans { conv_trans(t) } else { [0.0, 0.0, 0.0] };
+
+        let (out_trans, out_scale) = if quantize {
+            let offset = match rot_mat_out {
+                Some(rm) => mat3_vec(rm, [bmin[0] * inst_k, bmin[1] * inst_k, bmin[2] * inst_k]),
+                None => [bmin[0] * inst_k, bmin[1] * inst_k, bmin[2] * inst_k],
+            };
+            let sk = q_scale * inst_k;
+            (
+                Some([tv[0] + offset[0], tv[1] + offset[1], tv[2] + offset[2]]),
+                Some([sk, sk, sk]),
+            )
+        } else {
+            let ot = if has_trans {
+                Some([
+                    crate::det_math::canon_f32(tv[0] as f32) as f64,
+                    crate::det_math::canon_f32(tv[1] as f32) as f64,
+                    crate::det_math::canon_f32(tv[2] as f32) as f64,
+                ])
+            } else {
+                None
+            };
+            let os = if has_uni_k {
+                Some([inst_k, inst_k, inst_k])
+            } else {
+                None
+            };
+            (ot, os)
+        };
+
+        push_node_json(&mut nodes_json, node.name, mesh_idx, out_trans, rot_quat, out_scale);
+        node_count += 1;
+    }
+
+    if node_count == 0 {
+        return Err("scene had no non-empty meshes to export".into());
+    }
+
+    let out = finish_glb_container(
+        yup,
+        unit,
+        &nodes_json,
+        node_count,
+        &meshes_json,
+        tables,
+        bin,
+        &mat_reg,
+        quantize,
+    )?;
+    Ok((out, mat_reg.warnings))
 }
 
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes with optional `KHR_mesh_quantization`,
@@ -841,9 +1153,10 @@ pub fn write_glb_bytes_with_opts(
 
     let mut nodes_json = String::new();
     if quantize {
-        push_node_json(&mut nodes_json, "forma_mesh", 0, Some(enc.bmin), Some(enc.q_scale));
+        let qs = enc.q_scale;
+        push_node_json(&mut nodes_json, "forma_mesh", 0, Some(enc.bmin), None, Some([qs, qs, qs]));
     } else {
-        push_node_json(&mut nodes_json, "forma_mesh", 0, None, None);
+        push_node_json(&mut nodes_json, "forma_mesh", 0, None, None, None);
     }
     let meshes_json = format!("{{\"name\":\"forma_mesh\",\"primitives\":[{}]}}", enc.prims_json);
     finish_glb_container(yup, unit, &nodes_json, 1, &meshes_json, tables, bin, &mat_reg, quantize)
@@ -869,112 +1182,17 @@ pub fn write_scene_glb_bytes_with_opts(
     unit: LengthUnit,
     quantize: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    if nodes.is_empty() {
-        return Err("cannot export empty scene to GLB".into());
-    }
-    let scale = unit.to_meters();
-    let conv_trans = |t: [f64; 3]| -> [f64; 3] {
-        if yup {
-            [
-                crate::det_math::canon_f64(t[0] * scale),
-                crate::det_math::canon_f64(t[2] * scale),
-                crate::det_math::canon_f64(-t[1] * scale),
-            ]
-        } else {
-            [
-                crate::det_math::canon_f64(t[0] * scale),
-                crate::det_math::canon_f64(t[1] * scale),
-                crate::det_math::canon_f64(t[2] * scale),
-            ]
-        }
-    };
-
-    let mut bin: Vec<u8> = Vec::new();
-    let mut tables = GlbTables::new();
-    let mut mat_reg = GltfMaterialRegistry::default();
-    let mut meshes_json = String::new();
-    let mut mesh_count = 0usize;
-    let mut mesh_ptr_map: BTreeMap<usize, (usize, [f64; 3], f64)> = BTreeMap::new();
-    let mut nodes_json = String::new();
-    let mut node_count = 0usize;
-
-    for &(node_name, arc_mesh, trans) in nodes {
-        let ptr = std::sync::Arc::as_ptr(arc_mesh) as usize;
-        let (mesh_idx, bmin, q_scale) = if let Some(&cached) = mesh_ptr_map.get(&ptr) {
-            cached
-        } else {
-            let mesh = arc_mesh.as_ref();
-            if mesh.faces.is_empty() || mesh.verts.is_empty() {
-                continue;
-            }
-            let enc = encode_glb_mesh_data(
-                mesh,
-                yup,
-                unit,
-                quantize,
-                false,
-                &mut bin,
-                &mut tables,
-                &mut mat_reg,
-            )?;
-            let mid = mesh_count;
-            mesh_count += 1;
-            push_comma(&mut meshes_json);
-            let _ = write!(
-                meshes_json,
-                "{{\"name\":{},\"primitives\":[{}]}}",
-                json_str(node_name),
-                enc.prims_json
-            );
-            let info = (mid, enc.bmin, enc.q_scale);
-            mesh_ptr_map.insert(ptr, info);
-            info
-        };
-
-        let has_trans = trans[0].abs() > 1e-9 || trans[1].abs() > 1e-9 || trans[2].abs() > 1e-9;
-        let tv = if has_trans { conv_trans(trans) } else { [0.0, 0.0, 0.0] };
-        if quantize {
-            push_node_json(
-                &mut nodes_json,
-                node_name,
-                mesh_idx,
-                Some([tv[0] + bmin[0], tv[1] + bmin[1], tv[2] + bmin[2]]),
-                Some(q_scale),
-            );
-        } else if has_trans {
-            push_node_json(
-                &mut nodes_json,
-                node_name,
-                mesh_idx,
-                Some([
-                    crate::det_math::canon_f32(tv[0] as f32) as f64,
-                    crate::det_math::canon_f32(tv[1] as f32) as f64,
-                    crate::det_math::canon_f32(tv[2] as f32) as f64,
-                ]),
-                None,
-            );
-        } else {
-            push_node_json(&mut nodes_json, node_name, mesh_idx, None, None);
-        }
-        node_count += 1;
-    }
-
-    if node_count == 0 {
-        return Err("scene had no non-empty meshes to export".into());
-    }
-
-    let out = finish_glb_container(
-        yup,
-        unit,
-        &nodes_json,
-        node_count,
-        &meshes_json,
-        tables,
-        bin,
-        &mat_reg,
-        quantize,
-    )?;
-    Ok((out, mat_reg.warnings))
+    let wrapped: Vec<SceneGlbNode<'_>> = nodes
+        .iter()
+        .map(|&(name, mesh, translation)| SceneGlbNode {
+            name,
+            mesh,
+            translation,
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        })
+        .collect();
+    write_scene_instanced_glb_bytes_with_opts(&wrapped, yup, unit, quantize)
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
@@ -1033,6 +1251,7 @@ pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> 
     write_glb_with_unit(mesh, path, yup, LengthUnit::M)
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn write_obj_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(mesh.verts.len() * 32 + mesh.faces.len() * 20);
     writeln!(out, "# Exported by forma-core 0.4").map_err(|e| e.to_string())?;
@@ -1057,6 +1276,7 @@ pub fn write_obj(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
     w.flush().map_err(|e| e.to_string())
 }
 
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn write_stl_binary_bytes(mesh: &PolyMesh) -> Result<Vec<u8>, String> {
     let mut tris: Vec<([f32; 3], [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
     for fi in 0..mesh.faces.len() {
@@ -1097,6 +1317,7 @@ pub fn write_stl_binary(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
 
 /// Export a PolyMesh to 3MF bytes (3D Manufacturing Format: pure-Rust OPC ZIP + XML, zero crates)
 /// with explicit `<model unit="...">` matching vertex coordinates.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn write_3mf_bytes_with_unit(mesh: &PolyMesh, unit: LengthUnit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to 3MF".into());
@@ -1243,6 +1464,7 @@ fn step_length_unit_section(unit: LengthUnit) -> &'static str {
 
 /// Export a PolyMesh to faceted ISO 10303-21 STEP (AP214) bytes (watertight planar-face solid;
 /// no analytic cylindrical/NURBS surfaces) with an explicit STEP length unit matching coordinates.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: LengthUnit) -> Result<Vec<u8>, String> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return Err("cannot export empty mesh to STEP".into());
@@ -1293,7 +1515,7 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: LengthUnit) -> Result<V
     }
 
     // 2. Deduplicated undirected edges -> LINE + EDGE_CURVE (oriented min_v -> max_v)
-    let mut edge_map: std::collections::BTreeMap<(usize, usize), usize> = std::collections::BTreeMap::new();
+    let mut edge_map = crate::det_math::EdgeUsizeMap::new();
     for f in &mesh.faces {
         let n = f.verts.len();
         for i in 0..n {
@@ -1303,7 +1525,7 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: LengthUnit) -> Result<V
                 continue;
             }
             let key = if u < v { (u, v) } else { (v, u) };
-            if !edge_map.contains_key(&key) {
+            if !edge_map.contains_key(key) {
                 let d = (mesh.verts[key.1] - mesh.verts[key.0]).normalized();
                 let dir_id = alloc();
                 let vec_id = alloc();
@@ -1341,7 +1563,7 @@ pub fn write_step_bytes_with_unit(mesh: &PolyMesh, unit: LengthUnit) -> Result<V
                 continue;
             }
             let (key, same_sense) = if u < v { ((u, v), ".T.") } else { ((v, u), ".F.") };
-            let ec_id = edge_map[&key];
+            let ec_id = edge_map.get(key).unwrap();
             let oe_id = alloc();
             s.push_str(&format!("#{oe_id}=ORIENTED_EDGE('',*,*,#{ec_id},{same_sense});\n"));
             oe_ids.push(oe_id);

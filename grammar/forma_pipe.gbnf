@@ -43,7 +43,7 @@ func-name  ::= "box" | "cyl" | "cylinder" | "prism" | "pipe" | "hollow_cyl" | "g
              | "branches" | "frame" | "frames" | "tufts" | "vary" | "phyllotaxis"
              | pipe-op
 
-pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
+pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "join" | "inst"
              | "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv"
              | "move" | "translate" | "rot" | "rotate" | "scale"
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
@@ -57,7 +57,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect"
 selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_rim"
               | "rim" | "sharp" | "boundary" | "all"
               | "top" | "bottom" | "front" | "back" | "left" | "right" | "sides" | "side"
-              | "min" | "center" | "mid" | "max" | "x" | "y" | "z" | "pi"
+              | "min" | "center" | "mid" | "max" | "x" | "y" | "z" | "X" | "Y" | "Z" | "pi"
               | "mm" | "cm" | "m" | "in"
 
 kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "segments"

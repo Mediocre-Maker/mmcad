@@ -806,9 +806,9 @@ pub fn intent_allows_interference(note: &str, part_a: &str, part_b: &str) -> boo
             }
         }
     }
-    const KEYS: [&str; 13] = [
+    const KEYS: [&str; 14] = [
         "press", "interfer", "snap", "thread", "fit", "knurl", "shrink", "friction", "engage",
-        "overlap", "mate", "socket", "organic",
+        "overlap", "mate", "socket", "organic", "join",
     ];
     KEYS.iter().any(|k| contains_ascii_ci(trimmed, k))
         || (!part_a.is_empty() && contains_ascii_ci(trimmed, part_a))
