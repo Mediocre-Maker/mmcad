@@ -915,6 +915,10 @@ fn test_issue_25_native_eq_wasm_glb_sha256_quantize_meshopt_and_lint() {
             "csg_bevel_shell_mat",
             "enc = box(40, 30, 16, z0=0) | bevel(vertical, 3, segs=3) | shell(2.0, open_top=true) | cut(cyl(4, 10, at=(0, 0, 0))) | mat('steel', color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)",
         ),
+        (
+            "strand_on_hull_horns",
+            "units(m)\ndef _hp(az, el, out=0.0) = on_hull(az, el, out=out, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.04, top_lift=0.06)\ndef _hn(az, el) = on_hull_normal(az, el, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.04, top_lift=0.06)\n_head = sphere(1.0, segs=24) | scale(0.42, 0.44, 0.44) | move(0, 0, 0.5) | mat('skin', color=(0.90,0.75,0.64), metallic=0.0, roughness=0.65)\n_bang = strand([_hp(0,74,-0.04), _hp(8,48,0.05), _hp(14,20,0.08), _hp(16,2,0.04)], width=[0.18,0.24,0.16,0.0], thick=[0.08,0.10,0.06,0.0], normal=[_hn(0,74), _hn(8,48), _hn(14,20), _hn(16,2)], twist=8.0, segs=8, subdiv=2) | mat('hair', color=(0.14,0.12,0.16), metallic=0.05, roughness=0.55)\n_horn = strand([_hp(40,40,-0.05), _hp(56,56,0.16), _hp(64,72,0.34), _hp(50,84,0.48)], width=[0.16,0.12,0.07,0.0], thick=[0.16,0.12,0.07,0.0], segs=8, subdiv=2) | mirror(x) | mat('horn', color=(0.82,0.76,0.62), metallic=0.08, roughness=0.42)\nbust = union([_head, _bang, _horn]) | smooth(38) | align_z0(0)",
+        ),
     ];
 
     for (name, script) in scripts {

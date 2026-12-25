@@ -471,6 +471,9 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r", "r_major", "r_maj", "r_out", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
+        "strand" => &["path", "points", "pts", "width", "w", "thick", "t", "thickness", "normal", "twist", "twist_deg", "segs", "segments", "blunt", "subdiv", "rot", "rotate", "at", "center", "z0"],
+        "on_hull" => &["az", "azimuth", "el", "elevation", "out", "offset", "center", "at", "radius", "r", "crown_volume", "top_lift"],
+        "on_hull_normal" => &["az", "azimuth", "el", "elevation", "center", "at", "radius", "r", "crown_volume", "top_lift"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
         "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
         "intent" => &["part", "note", "kind", "with", "target"],
@@ -1867,6 +1870,95 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
             }
+            "on_hull" => {
+                if pos.len() > 7 {
+                    return Err(format!("{ctx}: expected at most 7 positional arguments, got {}", pos.len()));
+                }
+                let az = get_num_any(0, &["az", "azimuth"], None)?;
+                let el = get_num_any(1, &["el", "elevation"], None)?;
+                let out = get_num_any(2, &["out", "offset"], Some(0.0))?;
+                let center = if let Some(v) = kw.get("center").or_else(|| kw.get("at")) {
+                    if pos.len() > 3 {
+                        return Err(format!("{ctx}: duplicate argument 'center'"));
+                    }
+                    v.as_vec3(&ctx)?
+                } else if let Some(v) = pos.get(3) {
+                    v.as_vec3(&ctx)?
+                } else {
+                    forma_core::primitives::HullParams::default().center
+                };
+                let radius = if let Some(v) = kw.get("radius").or_else(|| kw.get("r")) {
+                    if pos.len() > 4 {
+                        return Err(format!("{ctx}: duplicate argument 'radius'"));
+                    }
+                    match v {
+                        Val::Num(r) => Vec3::splat(*r),
+                        _ => v.as_vec3(&ctx)?,
+                    }
+                } else if let Some(v) = pos.get(4) {
+                    match v {
+                        Val::Num(r) => Vec3::splat(*r),
+                        _ => v.as_vec3(&ctx)?,
+                    }
+                } else {
+                    forma_core::primitives::HullParams::default().radius
+                };
+                let crown_volume = get_num(5, "crown_volume", Some(0.0))?;
+                let top_lift = get_num(6, "top_lift", Some(0.0))?;
+                let hp = forma_core::primitives::HullParams {
+                    center,
+                    radius,
+                    crown_volume,
+                    top_lift,
+                };
+                let p = forma_core::primitives::on_hull_point(az, el, out, &hp)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)]));
+            }
+            "on_hull_normal" => {
+                if pos.len() > 6 {
+                    return Err(format!("{ctx}: expected at most 6 positional arguments, got {}", pos.len()));
+                }
+                let az = get_num_any(0, &["az", "azimuth"], None)?;
+                let el = get_num_any(1, &["el", "elevation"], None)?;
+                let center = if let Some(v) = kw.get("center").or_else(|| kw.get("at")) {
+                    if pos.len() > 2 {
+                        return Err(format!("{ctx}: duplicate argument 'center'"));
+                    }
+                    v.as_vec3(&ctx)?
+                } else if let Some(v) = pos.get(2) {
+                    v.as_vec3(&ctx)?
+                } else {
+                    forma_core::primitives::HullParams::default().center
+                };
+                let radius = if let Some(v) = kw.get("radius").or_else(|| kw.get("r")) {
+                    if pos.len() > 3 {
+                        return Err(format!("{ctx}: duplicate argument 'radius'"));
+                    }
+                    match v {
+                        Val::Num(r) => Vec3::splat(*r),
+                        _ => v.as_vec3(&ctx)?,
+                    }
+                } else if let Some(v) = pos.get(3) {
+                    match v {
+                        Val::Num(r) => Vec3::splat(*r),
+                        _ => v.as_vec3(&ctx)?,
+                    }
+                } else {
+                    forma_core::primitives::HullParams::default().radius
+                };
+                let crown_volume = get_num(4, "crown_volume", Some(0.0))?;
+                let top_lift = get_num(5, "top_lift", Some(0.0))?;
+                let hp = forma_core::primitives::HullParams {
+                    center,
+                    radius,
+                    crown_volume,
+                    top_lift,
+                };
+                let n = forma_core::primitives::on_hull_normal(az, el, &hp)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]));
+            }
             "clearance" => {
                 let ma = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?.as_mesh(&ctx)?;
                 let mb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?.as_mesh(&ctx)?;
@@ -2305,6 +2397,163 @@ impl<'a> Parser<'a> {
                     forma_core::primitives::make_sweep(&prof, &path, closed, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?
                 }
+            }
+            "strand" => {
+                if pos.len() > 8 {
+                    return Err(format!("{ctx}: expected at most 8 positional arguments, got {}", pos.len()));
+                }
+                let path_val = {
+                    let mut found = None;
+                    for k in ["path", "points", "pts"] {
+                        if let Some(v) = kw.get(k) {
+                            if !pos.is_empty() {
+                                return Err(format!("{ctx}: duplicate argument '{k}'"));
+                            }
+                            found = Some(v);
+                            break;
+                        }
+                    }
+                    found.or_else(|| pos.first()).ok_or(format!("{ctx}: missing path"))?
+                };
+                let path = path_val.as_vec3_list(&ctx)?;
+                let n = path.len();
+                if n < 2 {
+                    return Err(format!("{ctx}: strand requires at least 2 path points"));
+                }
+                let pick_opt = |idx: usize, keys: &[&str]| -> Result<Option<&Val>, String> {
+                    for &k in keys {
+                        if let Some(v) = kw.get(k) {
+                            if idx < pos.len() {
+                                return Err(format!("{ctx}: duplicate argument '{k}'"));
+                            }
+                            return Ok(Some(v));
+                        }
+                    }
+                    Ok(pos.get(idx))
+                };
+                let parse_scalar_or_vec = |v: &Val, label: &str| -> Result<(Option<f64>, Vec<f64>), String> {
+                    match v {
+                        Val::Num(x) => {
+                            if !x.is_finite() {
+                                return Err(format!("{ctx}: {label} must be finite"));
+                            }
+                            Ok((Some(*x), vec![*x; n]))
+                        }
+                        Val::List(items) => {
+                            let mut out = Vec::with_capacity(items.len());
+                            for it in items {
+                                out.push(it.as_num(&ctx)?);
+                            }
+                            if out.len() != n {
+                                return Err(format!(
+                                    "{ctx}: strand {label} length ({}) must match path length ({n})",
+                                    out.len()
+                                ));
+                            }
+                            Ok((None, out))
+                        }
+                        _ => Err(format!("{ctx}: {label} must be a number or list of numbers")),
+                    }
+                };
+                let width_opt = pick_opt(1, &["width", "w"])?;
+                let thick_opt = pick_opt(2, &["thick", "t", "thickness"])?;
+                let (w_scalar, mut widths) = match width_opt {
+                    Some(v) => parse_scalar_or_vec(v, "width")?,
+                    None => (Some(0.20), vec![0.20; n]),
+                };
+                let thicks = match thick_opt {
+                    None => widths.iter().map(|&w| 0.4 * w).collect(),
+                    Some(v) => {
+                        let (t_scalar, ts) = parse_scalar_or_vec(v, "thick")?;
+                        if let Some(t0) = t_scalar {
+                            if w_scalar.is_none() && (widths[0] <= 1e-7 || widths[n - 1] <= 1e-7) {
+                                let w_max = widths.iter().copied().fold(0.0f64, f64::max);
+                                if w_max > 1e-7 {
+                                    widths.iter().map(|&w| t0 * (w / w_max)).collect()
+                                } else {
+                                    ts
+                                }
+                            } else {
+                                ts
+                            }
+                        } else {
+                            if w_scalar.is_some() && (ts[0] <= 1e-7 || ts[n - 1] <= 1e-7) {
+                                let w0 = w_scalar.unwrap();
+                                let t_max = ts.iter().copied().fold(0.0f64, f64::max);
+                                if t_max > 1e-7 {
+                                    widths = ts.iter().map(|&t| w0 * (t / t_max)).collect();
+                                }
+                            }
+                            ts
+                        }
+                    }
+                };
+                let normal_opt: Option<Vec<Vec3>> = match pick_opt(3, &["normal"])? {
+                    None => None,
+                    Some(Val::Frame(f)) => Some(vec![f.normal; n]),
+                    Some(Val::Frames(fs)) => {
+                        if fs.len() != n {
+                            return Err(format!(
+                                "{ctx}: strand normal length ({}) must match path length ({n})",
+                                fs.len()
+                            ));
+                        }
+                        Some(fs.iter().map(|f| f.normal).collect())
+                    }
+                    Some(Val::List(items)) if items.len() == 3 && matches!(items[0], Val::Num(_)) => {
+                        let v = Val::List(items.clone()).as_vec3(&ctx)?;
+                        Some(vec![v; n])
+                    }
+                    Some(v) => {
+                        let ns = v.as_vec3_list(&ctx)?;
+                        if ns.len() != n {
+                            return Err(format!(
+                                "{ctx}: strand normal length ({}) must match path length ({n})",
+                                ns.len()
+                            ));
+                        }
+                        Some(ns)
+                    }
+                };
+                let twists = match pick_opt(4, &["twist", "twist_deg"])? {
+                    None => vec![0.0; n],
+                    Some(Val::Num(deg)) => {
+                        if !deg.is_finite() {
+                            return Err(format!("{ctx}: twist must be finite"));
+                        }
+                        let denom = (n - 1) as f64;
+                        (0..n).map(|i| *deg * (i as f64) / denom).collect()
+                    }
+                    Some(v) => parse_scalar_or_vec(v, "twist")?.1,
+                };
+                let segs_v = match pick_opt(5, &["segs", "segments"])? {
+                    Some(v) => v.as_num(&ctx)?,
+                    None => 8.0,
+                };
+                let segs = crate::parse_count(segs_v, "segs", 3, &ctx)?;
+                warn_if_clamped(self.scene, "strand", "segs", segs, 3, 64);
+                let blunt = match pick_opt(6, &["blunt"])? {
+                    Some(v) => v.as_bool(&ctx)?,
+                    None => false,
+                };
+                let subdiv_v = match pick_opt(7, &["subdiv"])? {
+                    Some(v) => v.as_num(&ctx)?,
+                    None => 2.0,
+                };
+                let subdiv = crate::parse_count(subdiv_v, "subdiv", 0, &ctx)?;
+                warn_if_clamped(self.scene, "strand", "subdiv", subdiv, 0, 16);
+                let sp = forma_core::primitives::StrandParams {
+                    path: &path,
+                    width: &widths,
+                    thick: &thicks,
+                    normal: normal_opt.as_deref(),
+                    twist_deg: &twists,
+                    segs,
+                    blunt,
+                    subdiv,
+                };
+                forma_core::primitives::make_strand(&sp, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
             }
             "text3d" | "text" => {
                 let txt = kw

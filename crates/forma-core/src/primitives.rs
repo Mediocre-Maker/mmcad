@@ -1191,4 +1191,7 @@ pub fn make_gear(
     Ok(m)
 }
 
-pub use crate::curves::{make_bevel_extrude_2d, BevelExtrudeMode, BevelExtrudeParams};
+pub use crate::curves::{
+    make_bevel_extrude_2d, make_strand, on_hull_normal, on_hull_point, BevelExtrudeMode,
+    BevelExtrudeParams, HullParams, StrandParams,
+};

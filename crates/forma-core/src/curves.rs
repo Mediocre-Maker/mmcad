@@ -1707,3 +1707,604 @@ pub fn make_bevel_extrude_2d(
     m.ensure_outward_winding();
     Ok(m)
 }
+
+/// Ellipsoid hull surface parameters for `on_hull` and `on_hull_normal`.
+///
+/// Coordinate convention (Forma Z-up):
+/// - `+Z`: up (`el = +90 deg` crown, `el = -90 deg` bottom)
+/// - `-Y`: front (`az = 0 deg, el = 0 deg`)
+/// - `+X`: right (`az = +90 deg, el = 0 deg`; `-X` at `az = -90 deg`)
+/// - `+Y`: back (`az = +/-180 deg, el = 0 deg`)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HullParams {
+    pub center: Vec3,
+    pub radius: Vec3,
+    pub crown_volume: f64,
+    pub top_lift: f64,
+}
+
+impl Default for HullParams {
+    fn default() -> Self {
+        Self {
+            center: Vec3::new(0.0, 0.0, 0.5),
+            radius: Vec3::new(0.42, 0.44, 0.44),
+            crown_volume: 0.0,
+            top_lift: 0.0,
+        }
+    }
+}
+
+fn eval_hull_state(
+    az_deg: f64,
+    el_deg: f64,
+    params: &HullParams,
+) -> Result<(Vec3, Vec3, f64, f64, f64, f64, f64, f64, f64), String> {
+    if !az_deg.is_finite()
+        || !el_deg.is_finite()
+        || !params.center.is_finite()
+        || !params.radius.is_finite()
+        || !params.crown_volume.is_finite()
+        || !params.top_lift.is_finite()
+    {
+        return Err("on_hull parameters must be finite".into());
+    }
+    if !(-90.0..=90.0).contains(&el_deg) {
+        return Err(format!(
+            "on_hull requires elevation el in -90..=90 degrees (got {el_deg})"
+        ));
+    }
+    if params.radius.x <= 1e-9 || params.radius.y <= 1e-9 || params.radius.z <= 1e-9 {
+        return Err("on_hull requires positive ellipsoid radius".into());
+    }
+    let az = crate::det_math::to_radians(az_deg);
+    let el = crate::det_math::to_radians(el_deg);
+    let (s_az, c_az) = crate::det_math::sin_cos(az);
+    let (s_el, c_el) = crate::det_math::sin_cos(el);
+    let d = Vec3::new(s_az * c_el, -c_az * c_el, s_el);
+    let g = Vec3::new(
+        d.x / params.radius.x,
+        d.y / params.radius.y,
+        d.z / params.radius.z,
+    );
+    let g_len = g.len();
+    let n_ell = g / g_len;
+    let (w, dw_del_rad) = if el_deg <= 20.0 {
+        (0.0, 0.0)
+    } else if el_deg >= 70.0 {
+        (1.0, 0.0)
+    } else {
+        let t = (el_deg - 20.0) / 50.0;
+        (
+            t * t * (3.0 - 2.0 * t),
+            (6.0 * t * (1.0 - t) / 50.0) * (180.0 / crate::det_math::PI),
+        )
+    };
+    Ok((d, n_ell, g_len, s_az, c_az, s_el, c_el, w, dw_del_rad))
+}
+
+/// Spherical-to-ellipsoid surface placement with optional radial offset `out`
+/// and smooth upper-crown shaping (`crown_volume`, `top_lift` active via smoothstep over `el = 20..70 deg`).
+pub fn on_hull_point(
+    az_deg: f64,
+    el_deg: f64,
+    out: f64,
+    params: &HullParams,
+) -> Result<Vec3, String> {
+    if !out.is_finite() {
+        return Err("on_hull parameters must be finite".into());
+    }
+    let (d, n_ell, _, _, _, _, _, w, _) = eval_hull_state(az_deg, el_deg, params)?;
+    let base = Vec3::new(
+        params.center.x + params.radius.x * d.x,
+        params.center.y + params.radius.y * d.y,
+        params.center.z + params.radius.z * d.z + params.top_lift * w,
+    );
+    Ok(crate::nature::canon_vec3(
+        base + n_ell * (out + params.crown_volume * w),
+    ))
+}
+
+/// Unit outward surface normal corresponding to `on_hull_point` at `(az_deg, el_deg)` (`out = 0`).
+/// Accounts analytically for `crown_volume` and `top_lift` surface slopes without pole singularities.
+pub fn on_hull_normal(
+    az_deg: f64,
+    el_deg: f64,
+    params: &HullParams,
+) -> Result<Vec3, String> {
+    let (_, n_ell, g_len, s_az, c_az, s_el, c_el, w, dw_del_rad) =
+        eval_hull_state(az_deg, el_deg, params)?;
+    let rx = params.radius.x;
+    let ry = params.radius.y;
+    let rz = params.radius.z;
+    let u_az = Vec3::new(c_az, s_az, 0.0);
+    let u_el = Vec3::new(-s_az * s_el, c_az * s_el, c_el);
+    let dg_az = Vec3::new(u_az.x / rx, u_az.y / ry, 0.0);
+    let dg_el = Vec3::new(u_el.x / rx, u_el.y / ry, u_el.z / rz);
+    let dn_az = (dg_az - n_ell * n_ell.dot(dg_az)) / g_len;
+    let dn_el = (dg_el - n_ell * n_ell.dot(dg_el)) / g_len;
+    let t_az = Vec3::new(rx * u_az.x, ry * u_az.y, 0.0) + dn_az * (params.crown_volume * w);
+    let t_el = Vec3::new(
+        rx * u_el.x,
+        ry * u_el.y,
+        rz * u_el.z + params.top_lift * dw_del_rad,
+    ) + n_ell * (params.crown_volume * dw_del_rad)
+        + dn_el * (params.crown_volume * w);
+    let cr = t_az.cross(t_el);
+    let n = if cr.len_sq() > 1e-18 && cr.dot(n_ell) > 0.0 {
+        cr.normalized()
+    } else {
+        n_ell
+    };
+    Ok(crate::nature::canon_vec3(n))
+}
+
+/// Parameters for generating a watertight variable-profile elliptical `strand` solid.
+#[derive(Debug, Clone)]
+pub struct StrandParams<'a> {
+    pub path: &'a [Vec3],
+    pub width: &'a [f64],
+    pub thick: &'a [f64],
+    pub normal: Option<&'a [Vec3]>,
+    pub twist_deg: &'a [f64],
+    pub segs: usize,
+    pub blunt: bool,
+    pub subdiv: usize,
+}
+
+fn catmull_rom_centripetal_vec3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, u: f64) -> Vec3 {
+    let dt01 = (p1 - p0).len().sqrt().max(1e-6);
+    let dt12 = (p2 - p1).len().sqrt().max(1e-6);
+    let dt23 = (p3 - p2).len().sqrt().max(1e-6);
+    let t0 = 0.0;
+    let t1 = dt01;
+    let t2 = t1 + dt12;
+    let t3 = t2 + dt23;
+    let t = t1 + u * dt12;
+    let lerp_v = |a: Vec3, b: Vec3, ta: f64, tb: f64| -> Vec3 {
+        let d = tb - ta;
+        if d.abs() <= 1e-12 {
+            a
+        } else {
+            a * ((tb - t) / d) + b * ((t - ta) / d)
+        }
+    };
+    let a1 = lerp_v(p0, p1, t0, t1);
+    let a2 = lerp_v(p1, p2, t1, t2);
+    let a3 = lerp_v(p2, p3, t2, t3);
+    let b1 = lerp_v(a1, a2, t0, t2);
+    let b2 = lerp_v(a2, a3, t1, t3);
+    lerp_v(b1, b2, t1, t2)
+}
+
+fn monotone_cubic_slopes(vals: &[f64]) -> Vec<f64> {
+    let n = vals.len();
+    if n <= 1 {
+        return vec![0.0; n];
+    }
+    if n == 2 {
+        let d = vals[1] - vals[0];
+        return vec![d, d];
+    }
+    let mut sec = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        sec.push(vals[i + 1] - vals[i]);
+    }
+    let mut m = vec![0.0; n];
+    m[0] = sec[0];
+    m[n - 1] = sec[n - 2];
+    for i in 1..(n - 1) {
+        if sec[i - 1] * sec[i] <= 0.0 {
+            m[i] = 0.0;
+        } else {
+            m[i] = 0.5 * (sec[i - 1] + sec[i]);
+        }
+    }
+    for i in 0..(n - 1) {
+        let d = sec[i];
+        if d.abs() <= 1e-15 {
+            m[i] = 0.0;
+            m[i + 1] = 0.0;
+        } else {
+            let a = m[i] / d;
+            let b = m[i + 1] / d;
+            let h2 = a * a + b * b;
+            if h2 > 9.0 {
+                let tau = 3.0 / h2.sqrt();
+                m[i] = tau * a * d;
+                m[i + 1] = tau * b * d;
+            }
+        }
+    }
+    m
+}
+
+fn eval_monotone_cubic(vals: &[f64], slopes: &[f64], i: usize, u: f64) -> f64 {
+    let v0 = vals[i];
+    let v1 = vals[i + 1];
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+    let h10 = u3 - 2.0 * u2 + u;
+    let h01 = -2.0 * u3 + 3.0 * u2;
+    let h11 = u3 - u2;
+    let y = h00 * v0 + h10 * slopes[i] + h01 * v1 + h11 * slopes[i + 1];
+    y.clamp(v0.min(v1), v0.max(v1))
+}
+
+fn initial_normal_for_tangent(t0: Vec3) -> Vec3 {
+    let hint = if t0.z.abs() < 0.9 { Vec3::Z } else { -Vec3::Y };
+    (hint - t0 * t0.dot(hint)).normalized()
+}
+
+fn transport_normal(n_prev: Vec3, t_prev: Vec3, t_curr: Vec3) -> Vec3 {
+    let ax = t_prev.cross(t_curr);
+    let sa = ax.len();
+    let transported = if sa > 1e-9 {
+        let k = ax / sa;
+        let ang = crate::det_math::atan2(sa, t_prev.dot(t_curr).clamp(-1.0, 1.0));
+        let (s, c) = crate::det_math::sin_cos(ang);
+        n_prev * c + k.cross(n_prev) * s + k * (k.dot(n_prev) * (1.0 - c))
+    } else {
+        n_prev
+    };
+    let proj = transported - t_curr * transported.dot(t_curr);
+    if proj.len_sq() > 1e-12 {
+        proj.normalized()
+    } else {
+        initial_normal_for_tangent(t_curr)
+    }
+}
+
+/// Build a watertight, manifold variable-width/thickness elliptical strand solid (stylized hair lock,
+/// tapered horn, or curved ribbon) with optional Catmull-Rom path subdivision, monotone cubic profile
+/// interpolation, explicit outward reference normals or parallel-transport frames, twist, and blunt/tapered caps.
+pub fn make_strand(params: &StrandParams<'_>, op_id: u32) -> Result<PolyMesh, String> {
+    let n = params.path.len();
+    if n < 2 {
+        return Err("strand requires at least 2 path points".into());
+    }
+    if n > 256 {
+        return Err("strand path exceeds maximum of 256 points".into());
+    }
+    if params.path.iter().any(|p| !p.is_finite()) {
+        return Err("strand path contains non-finite coordinates".into());
+    }
+    for i in 1..n {
+        if (params.path[i] - params.path[i - 1]).len() <= 1e-9 {
+            return Err("strand contains duplicate adjacent points".into());
+        }
+    }
+    for i in 1..(n - 1) {
+        let d_prev = (params.path[i] - params.path[i - 1]).normalized();
+        let d_next = (params.path[i + 1] - params.path[i]).normalized();
+        if d_prev.dot(d_next) < -0.9999 {
+            return Err("strand path reverses 180 degrees onto itself".into());
+        }
+    }
+    if params.width.len() != n {
+        return Err(format!(
+            "strand width length ({}) must match path length ({n})",
+            params.width.len()
+        ));
+    }
+    if params.thick.len() != n {
+        return Err(format!(
+            "strand thick length ({}) must match path length ({n})",
+            params.thick.len()
+        ));
+    }
+    if params.twist_deg.len() != n {
+        return Err(format!(
+            "strand twist length ({}) must match path length ({n})",
+            params.twist_deg.len()
+        ));
+    }
+    for i in 0..n {
+        let w = params.width[i];
+        let t = params.thick[i];
+        let tw = params.twist_deg[i];
+        if !w.is_finite() || !t.is_finite() || !tw.is_finite() {
+            return Err("strand width, thick, and twist must be finite".into());
+        }
+        if w < 0.0 || t < 0.0 {
+            return Err("strand width and thick must be non-negative".into());
+        }
+        if i > 0 && i + 1 < n && (w <= 1e-7 || t <= 1e-7) {
+            return Err(format!(
+                "strand interior control point {i} must have positive width and thick"
+            ));
+        }
+    }
+    if !(0..n).any(|i| params.width[i] > 1e-7 && params.thick[i] > 1e-7) {
+        return Err("strand requires at least one point with positive width and thick".into());
+    }
+    let ctrl_normals: Option<Vec<Vec3>> = if let Some(ns) = params.normal {
+        if ns.len() != n {
+            return Err(format!(
+                "strand normal length ({}) must match path length ({n})",
+                ns.len()
+            ));
+        }
+        let mut normd = Vec::with_capacity(n);
+        for (i, &nv) in ns.iter().enumerate() {
+            if !nv.is_finite() || nv.len() <= 1e-9 {
+                return Err(format!(
+                    "strand normal[{i}] must be a finite non-zero vector"
+                ));
+            }
+            normd.push(nv.normalized());
+        }
+        Some(normd)
+    } else {
+        None
+    };
+    if params.segs < 3 {
+        return Err(format!("strand requires segs >= 3 (got {})", params.segs));
+    }
+    let segs = params.segs.clamp(3, 64);
+    let subdiv = params.subdiv.min(16);
+
+    let (pts, ws, ts, tws, nrms): (Vec<Vec3>, Vec<f64>, Vec<f64>, Vec<f64>, Option<Vec<Vec3>>) =
+        if subdiv == 0 {
+            (
+                params.path.to_vec(),
+                params.width.to_vec(),
+                params.thick.to_vec(),
+                params.twist_deg.to_vec(),
+                ctrl_normals,
+            )
+        } else {
+            let steps = subdiv + 1;
+            let total = (n - 1) * steps + 1;
+            let mut s_pts = Vec::with_capacity(total);
+            let mut s_ws = Vec::with_capacity(total);
+            let mut s_ts = Vec::with_capacity(total);
+            let mut s_tws = Vec::with_capacity(total);
+            let mut s_nrms = ctrl_normals.as_ref().map(|_| Vec::with_capacity(total));
+            let w_slopes = monotone_cubic_slopes(params.width);
+            let t_slopes = monotone_cubic_slopes(params.thick);
+            let tw_slopes = monotone_cubic_slopes(params.twist_deg);
+            let p_pre = params.path[0] * 2.0 - params.path[1];
+            let p_post = params.path[n - 1] * 2.0 - params.path[n - 2];
+
+            for i in 0..(n - 1) {
+                let p0 = if i == 0 { p_pre } else { params.path[i - 1] };
+                let p1 = params.path[i];
+                let p2 = params.path[i + 1];
+                let p3 = if i + 2 < n { params.path[i + 2] } else { p_post };
+                let last_s = if i + 2 == n { steps } else { steps - 1 };
+                for s in 0..=last_s {
+                    let u = (s as f64) / (steps as f64);
+                    let pt = if s == 0 {
+                        p1
+                    } else if s == steps {
+                        p2
+                    } else {
+                        catmull_rom_centripetal_vec3(p0, p1, p2, p3, u)
+                    };
+                    s_pts.push(pt);
+                    s_ws.push(if s == 0 {
+                        params.width[i]
+                    } else if s == steps {
+                        params.width[i + 1]
+                    } else {
+                        eval_monotone_cubic(params.width, &w_slopes, i, u)
+                    });
+                    s_ts.push(if s == 0 {
+                        params.thick[i]
+                    } else if s == steps {
+                        params.thick[i + 1]
+                    } else {
+                        eval_monotone_cubic(params.thick, &t_slopes, i, u)
+                    });
+                    s_tws.push(if s == 0 {
+                        params.twist_deg[i]
+                    } else if s == steps {
+                        params.twist_deg[i + 1]
+                    } else {
+                        eval_monotone_cubic(params.twist_deg, &tw_slopes, i, u)
+                    });
+                    if let (Some(ref cns), Some(ref mut out_ns)) = (&ctrl_normals, &mut s_nrms) {
+                        let nv = if s == 0 {
+                            cns[i]
+                        } else if s == steps {
+                            cns[i + 1]
+                        } else {
+                            let n0 = if i == 0 {
+                                cns[0] * 2.0 - cns[1]
+                            } else {
+                                cns[i - 1]
+                            };
+                            let n3 = if i + 2 < n {
+                                cns[i + 2]
+                            } else {
+                                cns[n - 1] * 2.0 - cns[n - 2]
+                            };
+                            let interp = catmull_rom_centripetal_vec3(n0, cns[i], cns[i + 1], n3, u);
+                            if interp.len_sq() > 1e-12 {
+                                interp.normalized()
+                            } else {
+                                cns[i].lerp(cns[i + 1], u).normalized()
+                            }
+                        };
+                        out_ns.push(nv);
+                    }
+                }
+            }
+            (s_pts, s_ws, s_ts, s_tws, s_nrms)
+        };
+
+    let m_len = pts.len();
+    let mut seg_dir = Vec::with_capacity(m_len - 1);
+    let mut seg_len = Vec::with_capacity(m_len - 1);
+    for k in 0..(m_len - 1) {
+        let d = pts[k + 1] - pts[k];
+        let l = d.len();
+        if l <= 1e-11 || !l.is_finite() {
+            return Err("strand subdivided path collapsed to duplicate adjacent points".into());
+        }
+        seg_dir.push(d / l);
+        seg_len.push(l);
+    }
+
+    let mut tangents = Vec::with_capacity(m_len);
+    for k in 0..m_len {
+        let t = if k == 0 {
+            seg_dir[0]
+        } else if k + 1 == m_len {
+            seg_dir[m_len - 2]
+        } else {
+            let sum = seg_dir[k - 1] + seg_dir[k];
+            if sum.len_sq() > 1e-12 {
+                sum.normalized()
+            } else {
+                seg_dir[k]
+            }
+        };
+        tangents.push(t);
+    }
+
+    let mut b_axes = Vec::with_capacity(m_len);
+    let mut n_axes = Vec::with_capacity(m_len);
+    let mut prev_n = Vec3::Z;
+    for k in 0..m_len {
+        let tk = tangents[k];
+        let nk = if let Some(ref ns) = nrms {
+            let proj = ns[k] - tk * ns[k].dot(tk);
+            if proj.len_sq() > 1e-12 {
+                proj.normalized()
+            } else if k == 0 {
+                initial_normal_for_tangent(tk)
+            } else {
+                transport_normal(prev_n, tangents[k - 1], tk)
+            }
+        } else if k == 0 {
+            initial_normal_for_tangent(tk)
+        } else {
+            transport_normal(prev_n, tangents[k - 1], tk)
+        };
+        prev_n = nk;
+        let b_base = nk.cross(tk).normalized();
+        let (sp, cp) = crate::det_math::sin_cos(crate::det_math::to_radians(tws[k]));
+        let b_rot = (b_base * cp + nk * sp).normalized();
+        let n_rot = (nk * cp - b_base * sp).normalized();
+        b_axes.push(b_rot);
+        n_axes.push(n_rot);
+    }
+
+    let start_collapsed = ws[0] <= 1e-7 || ts[0] <= 1e-7;
+    let end_collapsed = ws[m_len - 1] <= 1e-7 || ts[m_len - 1] <= 1e-7;
+    let first_ring_idx = usize::from(start_collapsed);
+    let last_ring_idx = if end_collapsed { m_len - 2 } else { m_len - 1 };
+
+    if first_ring_idx > last_ring_idx {
+        return Err("strand requires at least one ring with positive width and thick".into());
+    }
+
+    let mut mesh = PolyMesh::new();
+    let mut cos_tab = Vec::with_capacity(segs);
+    let mut sin_tab = Vec::with_capacity(segs);
+    for j in 0..segs {
+        let a = 2.0 * crate::det_math::PI * (j as f64) / (segs as f64);
+        let (sa, ca) = crate::det_math::sin_cos(a);
+        sin_tab.push(sa);
+        cos_tab.push(ca);
+    }
+
+    let mut rings = Vec::with_capacity(last_ring_idx - first_ring_idx + 1);
+    let mut deltas = Vec::with_capacity(segs);
+    for k in first_ring_idx..=last_ring_idx {
+        let hw = 0.5 * ws[k];
+        let ht = 0.5 * ts[k];
+        let bk = b_axes[k];
+        let nk = n_axes[k];
+        deltas.clear();
+        let mut max_ratio = 1.0f64;
+        for j in 0..segs {
+            let d = bk * (hw * cos_tab[j]) + nk * (ht * sin_tab[j]);
+            if k > 0 {
+                let lim = 0.46 * seg_len[k - 1];
+                let back = -d.dot(seg_dir[k - 1]);
+                if back > lim && lim > 1e-12 {
+                    max_ratio = max_ratio.max(back / lim);
+                }
+            }
+            if k + 1 < m_len {
+                let lim = 0.46 * seg_len[k];
+                let fwd = d.dot(seg_dir[k]);
+                if fwd > lim && lim > 1e-12 {
+                    max_ratio = max_ratio.max(fwd / lim);
+                }
+            }
+            deltas.push(d);
+        }
+        let sc = 1.0 / max_ratio;
+        let mut ring = Vec::with_capacity(segs);
+        for &d in &deltas {
+            ring.push(mesh.add_vert(crate::nature::canon_vec3(pts[k] + d * sc)));
+        }
+        rings.push(ring);
+    }
+
+    for r in 0..(rings.len() - 1) {
+        for j in 0..segs {
+            let nj = (j + 1) % segs;
+            mesh.add_face(
+                smallvec![rings[r][j], rings[r][nj], rings[r + 1][nj], rings[r + 1][j]],
+                op_id,
+                Some("strand"),
+            );
+        }
+    }
+
+    if start_collapsed {
+        let v_start = mesh.add_vert(crate::nature::canon_vec3(pts[0]));
+        for j in 0..segs {
+            let nj = (j + 1) % segs;
+            mesh.add_face(
+                smallvec![v_start, rings[0][nj], rings[0][j]],
+                op_id,
+                Some("cap_start"),
+            );
+        }
+    } else {
+        let start_cap: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
+        mesh.add_face(start_cap, op_id, Some("cap_start"));
+    }
+
+    let r_last = rings.last().unwrap();
+    if end_collapsed {
+        let v_tip = mesh.add_vert(crate::nature::canon_vec3(pts[m_len - 1]));
+        for j in 0..segs {
+            let nj = (j + 1) % segs;
+            mesh.add_face(
+                smallvec![r_last[j], r_last[nj], v_tip],
+                op_id,
+                Some("cap_end"),
+            );
+        }
+    } else if params.blunt {
+        let end_cap: SmallVec<[usize; 4]> = r_last.iter().copied().collect();
+        mesh.add_face(end_cap, op_id, Some("cap_end"));
+    } else {
+        let w_end = ws[m_len - 1];
+        let t_end = ts[m_len - 1];
+        let tip_len = (0.5 * (w_end * t_end).sqrt())
+            .max(0.35 * w_end.min(t_end))
+            .max(1e-6);
+        let v_tip = mesh.add_vert(crate::nature::canon_vec3(
+            pts[m_len - 1] + tangents[m_len - 1] * tip_len,
+        ));
+        for j in 0..segs {
+            let nj = (j + 1) % segs;
+            mesh.add_face(
+                smallvec![r_last[j], r_last[nj], v_tip],
+                op_id,
+                Some("cap_end"),
+            );
+        }
+    }
+
+    mesh.ensure_outward_winding();
+    Ok(mesh)
+}

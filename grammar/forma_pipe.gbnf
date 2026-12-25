@@ -35,7 +35,7 @@ list-lit       ::= "[" ws (expr (ws "," ws expr)* (ws ",")?)? ws "]"
 func-name  ::= "box" | "cyl" | "cylinder" | "prism" | "pipe" | "hollow_cyl" | "gear"
              | "cone" | "frustum" | "sphere" | "torus" | "revolve"
              | "arc_tube" | "tube" | "extrude2d" | "bevel_extrude" | "ridge_extrude" | "loft" | "thread" | "helix"
-             | "sweep" | "text3d" | "text" | "bezier" | "nurbs" | "bspline" | "load" | "import"
+             | "sweep" | "strand" | "on_hull" | "on_hull_normal" | "text3d" | "text" | "bezier" | "nurbs" | "bspline" | "load" | "import"
              | "clearance" | "section" | "units" | "unit" | "checkpoint" | "rollback" | "undo" | "del"
              | "range" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
              | "abs" | "deg" | "rad" | "floor" | "ceil" | "round" | "min" | "max" | "clamp" | "pow"
@@ -81,6 +81,8 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "index" | "i" | "pos" | "dome" | "accent" | "moss" | "moss_nz" | "moss_blend" | "moss_noise"
              | "slope" | "edge" | "edge_thickness" | "bevel" | "weighted" | "edge_accent" | "ridge" | "bevel_accent"
              | "m" | "threshold" | "blend" | "noise" | "tex_size" | "res" | "min_d" | "min_diameter"
+             | "path" | "thick" | "twist" | "twist_deg" | "blunt" | "subdiv"
+             | "az" | "el" | "elevation" | "out" | "crown_volume" | "top_lift"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

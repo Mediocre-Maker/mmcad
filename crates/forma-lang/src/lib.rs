@@ -114,9 +114,9 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
 name=expr|op; def f(a,b=1)=expr; [expr for i in range(n|a,b|a,b,s)]
 Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=,h=,pressure_angle=,bore=,backlash=)|extrude2d(pts2,z0,z1,holes=)|bevel_extrude(pts2,z0,z1,mode=,angle=,dir=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,pitch,turns)|gear(teeth,module=,h=,pressure_angle=,bore=,backlash=)|extrude2d(pts2,z0,z1,holes=)|bevel_extrude(pts2,z0,z1,mode=,angle=,dir=)|revolve(rz,segs=)|loft(z_pts2)|arc_tube(center=,rx=,rz=,start=,end=,r=)|tube(pts3,r=)|strand(pts3,width=,thick=,normal=,twist=,segs=,blunt=,subdiv=)
 Ops: add(b,at=)|cut(b,at=)|intersect(b)|join(b)|inst(p,at=,rot=,scale=)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=)|shell(t,open_top=)|subsurf(1,crease=)|bevel(vertical|top_rim|bottom_rim|outer_rim|sharp|all,w,segs=)|crease(a)|extrude(f,d)|inset(f,amt,depth=)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(x|y|z,min|center|max,v)|on(base)|align_z0(z)|mat(name,color=,metallic=,roughness=)|color(r,g,b)|intent(s)|clearance(a,b)|section(p,z)
-Nature: hull|branches|tips|tufts|subdivide|displace(noise|ridged|strata|waves)|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake
+Nature: hull|branches|tips|tufts|subdivide|displace(noise|ridged|strata|waves)|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el,out=)|on_hull_normal(az,el)
 Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print"#;
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
@@ -141,7 +141,9 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `bezier([(x,y,z),...], segs=24)` -> returns 3D path list for `tube()`, `sweep()`, `deform(\"curve\")`\n\
              - `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path\n\
              - `extrude2d(outer, z0, z1, holes=[[(x,y),...], ...])` -> watertight extrusion with inner holes (no booleans)\n\
-             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep"
+             - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep\n\
+             - `strand(path, width=0.20, thick=0.4*width, normal=None, twist=0.0, segs=8, blunt=false, subdiv=2)` -> watertight elliptical ribbon/lock/horn sweep with centripetal Catmull-Rom path subdivision, monotone cubic width/thick/twist interpolation, explicit outward reference normals or parallel-transport frames (singularity-safe on vertical Z paths), and tapered (`blunt=false`) or flat (`blunt=true`) caps; `width`/`thick`/`twist` accept scalars or per-point lists\n\
+             - `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` / `on_hull_normal(az, el, center=..., radius=..., crown_volume=0.0, top_lift=0.0)` -> ellipsoid placement & analytic unit outward normal (Z-up: `+Z` crown `el=+90`, `-Y` front `az=0`, `+X` right `az=+90`, `+Y` back `az=+-180`; `el` in `-90..90`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70` deg)"
         ),
         "uv" | "normals" => Ok(
             "Forma-Pipe // Split/Smooth Normals, LSCM UVs & Multi-PBR Baking:\n\
@@ -175,6 +177,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - Branching & Tips: `branches(length=, d=, levels=, children=, attach=(t0,t1), angle=, azimuth=, length_ratio=, diameter_ratio=, tip_ratio=, min_d=, wander=, droop=, jitter=, facets=, segs=, seed=)` -> tapered closed tubes (optional `min_d` floor); `tips(tree)` -> terminal branch Frames\n\
              - Placement & Sampling: `scatter(target, count=, min_dist=, seed=)` -> Frames; `filter(min_normal_z=, max_normal_z=, min_z=, max_z=, limit=)` ; `offset(dist)` ; `snap(prop|pts, target, at=, offset=, upright=, z_min=)` ; `place(prop, frames, offset=, upright=, scale_var=, scale_by_frame=, yaw_jitter=, z_min=, seed=)` ; `merge([parts...], union=false)`\n\
              - Vegetation & Variation: `tufts(shape='cone'|'pad', blades=, lobes=, h=, w=, spread=, lean=, curl=, amp=, tip_ratio=, detail=, seed=)` ; `vary(base, spread, index, seed=)` ; `jitter(...)` ; `phyllotaxis(count, r=, h=, z0=, dome=, seed=)`\n\
+             - `strand` & `on_hull`: `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` builds watertight ribbons, hair locks, and tapered horns; `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` and `on_hull_normal(...)` place & orient strands flush on an ellipsoid (Z-up, `-Y` front `az=0`, `+X` right `az=+90`, `+Z` crown `el=+90`; smoothstep over `el=20..70` deg)\n\
              - Spatial Shading & GLB Texture Bake: `shade(mode='steel'|'wood'|'bronze'|'stone'|'strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, edge_accent=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + shared PNG baseColorTexture preserving per-material PBR."
         ),
         other => Err(format!("unknown spec topic '{other}' (valid: hardsurface, nature, deform, curves, uv, remesh, scene, print)")),
@@ -565,6 +568,7 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
         for required in [
             "def ", "for ", "range(", "_tmp", "%", "tan", "atan", "atan2",
             "floor", "ceil", "round", "min", "max", "clamp", "pow", "gear(", "intent(",
+            "strand(", "on_hull(", "on_hull_normal(",
         ] {
             assert!(
                 SPEC_PIPE.contains(required),
@@ -654,6 +658,7 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
             "\"def\"", "\"for\"", "\"in\"", "\"range\"", "\"%\"", "\"gear\"",
             "\"tan\"", "\"atan\"", "\"atan2\"", "\"floor\"", "\"ceil\"",
             "\"round\"", "\"min\"", "\"max\"", "\"clamp\"", "\"pow\"", "\"backlash\"",
+            "\"strand\"", "\"on_hull\"", "\"on_hull_normal\"",
         ] {
             assert!(SPEC_PIPE_GBNF.contains(kw), "GBNF missing terminal {kw}");
         }

@@ -59,6 +59,8 @@ cargo build --release
   - `loft([(z, [(x,y), ...]), ...], segs=24)` (`segs` 8..128)
   - `thread(r_minor, r_major, pitch, turns, segs=28)` (`segs` 12..96)
   - `sweep([(x,y), ...], [(x,y,z), ...], closed=false)`
+  - `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` (watertight variable-profile elliptical hair lock / ribbon / horn sweep with centripetal Catmull-Rom path subdivision, monotone cubic profile interpolation, optional outward reference normals or singularity-safe parallel transport, tapered or flat `blunt` end cap)
+  - `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` / `on_hull_normal(az, el, center=..., radius=..., crown_volume=0.0, top_lift=0.0)` (Z-up ellipsoid anchor point & unit outward normal: `-Y` front `az=0`, `+X` right `az=+90`, `+Y` back `az=+-180`, `+Z` crown `el=+90`, `el` in `-90..90`; `crown_volume`/`top_lift` smoothstep over `el=20..70` deg)
   - `text3d("TEXT", size=0.5, depth=0.1)`
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)`, `union([...])` (batch-accelerated when `at=[...]` or given a solid list `[...]`)

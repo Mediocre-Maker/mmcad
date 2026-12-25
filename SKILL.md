@@ -78,6 +78,9 @@ EOF
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
+| `strand(path, width=0.20, thick=, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` | Watertight elliptical ribbon, hair lock, or tapered horn sweep (centripetal Catmull-Rom path subdivision, monotone cubic profile interpolation, optional outward reference normals or singularity-safe parallel transport, tapered or flat `blunt` end cap) |
+| `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Spherical-to-ellipsoid surface point helper (`Z`-up, `-Y` front at `az=0°`, `+X` right at `az=+90°`, `+Y` back at `az=±180°`, `+Z` crown at `el=+90°`, `el` in `-90..90°`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70°`) |
+| `on_hull_normal(az, el, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Analytic unit outward normal matching `on_hull` (accounts for `crown_volume` and `top_lift` slopes) |
 | `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `forma-server`) |
 
@@ -177,6 +180,17 @@ _shaft = cyl(0.055, 0.90, segs=16, z0=0.0)
   | crease(45)
   | shade("wood", name="hardwood", metallic=0.0, roughness=0.72)
 spear = merge([_shaft, _collar, _blade]) | align_z0(0) | bake(128)
+```
+
+### Stylized Horned Head (`on_hull` + `strand` + `mirror`)
+```forma
+units(m)
+def _hpt(az, el, out=0.0) = on_hull(az, el, out=out, center=(0, 0, 0.5), radius=(0.42, 0.44, 0.44), crown_volume=0.04, top_lift=0.06)
+def _hnr(az, el) = on_hull_normal(az, el, center=(0, 0, 0.5), radius=(0.42, 0.44, 0.44), crown_volume=0.04, top_lift=0.06)
+_head = sphere(1.0, segs=24) | scale(0.42, 0.44, 0.44) | move(0, 0, 0.5)
+_bang = strand([_hpt(0, 72, -0.04), _hpt(4, 48, 0.05), _hpt(8, 22, 0.08), _hpt(10, 4, 0.05)], width=[0.18, 0.24, 0.16, 0.0], thick=[0.08, 0.11, 0.07, 0.0], normal=[_hnr(0, 72), _hnr(4, 48), _hnr(8, 22), _hnr(10, 4)], segs=8, subdiv=2)
+_horn = strand([_hpt(42, 42, -0.05), _hpt(56, 56, 0.16), _hpt(62, 72, 0.34), _hpt(52, 82, 0.46)], width=[0.16, 0.12, 0.07, 0.0], thick=[0.16, 0.12, 0.07, 0.0], segs=8, subdiv=2) | mirror(x)
+bust = union([_head, _bang, _horn]) | smooth(38) | align_z0(0)
 ```
 
 ---

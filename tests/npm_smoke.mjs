@@ -345,6 +345,18 @@ section(flange, 0.0)
   assert.equal(iJson.nodes.length, 3);
   assert.equal(iJson.meshes.length, 2);
   console.log("PASS 5/5: Issue #29 WASM/CLI/MCP (variants, join, coplanar inset, anisotropic inst, def pipe, CRLF)");
+
+  // 6. strand + on_hull + on_hull_normal WASM smoke check
+  const strandObs = await evalPipe(
+    `p = on_hull(0, 60, out=0.02, crown_volume=0.04, top_lift=0.06)
+n = on_hull_normal(0, 60, crown_volume=0.04, top_lift=0.06)
+lock = strand([p, on_hull(10, 30, out=0.05), on_hull(14, 4, out=0.03)], width=[0.18, 0.22, 0.0], normal=[n, on_hull_normal(10, 30), on_hull_normal(14, 4)], segs=8, subdiv=2)`,
+    { strict: true }
+  );
+  assert.equal(strandObs.ok, true);
+  assert.equal(strandObs.parts.lock.watertight, true);
+  assert.equal(strandObs.parts.lock.non_manifold_edges, 0);
+  console.log("PASS 6/6: strand + on_hull + on_hull_normal WASM smoke");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
