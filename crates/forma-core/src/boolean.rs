@@ -797,34 +797,44 @@ fn emit_poly_tris(
 fn intern_tags(
     tags: &SmallVec<[String; 2]>,
     extra_tag: Option<&str>,
-    tag_table: &mut Vec<SmallVec<[String; 2]>>,
+    slot: &Option<String>,
+    tag_table: &mut Vec<(SmallVec<[String; 2]>, Option<String>)>,
 ) -> u32 {
-    // Fast-path lookup against existing unique tag sets (typically only 4-10 per mesh!)
+    // Fast-path lookup against existing unique (tag_set, slot) pairs (typically only 4-10 per mesh!)
     if extra_tag.is_none() {
-        if let Some(pos) = tag_table.iter().position(|existing| existing.as_slice() == tags.as_slice()) {
+        if let Some(pos) = tag_table
+            .iter()
+            .position(|(existing, es)| existing.as_slice() == tags.as_slice() && es == slot)
+        {
             return pos as u32;
         }
         let id = tag_table.len() as u32;
-        tag_table.push(tags.clone());
+        tag_table.push((tags.clone(), slot.clone()));
         return id;
     }
     let et = extra_tag.unwrap();
     let has_et = tags.iter().any(|x| x == et);
     if has_et {
-        if let Some(pos) = tag_table.iter().position(|existing| existing.as_slice() == tags.as_slice()) {
+        if let Some(pos) = tag_table
+            .iter()
+            .position(|(existing, es)| existing.as_slice() == tags.as_slice() && es == slot)
+        {
             return pos as u32;
         }
         let id = tag_table.len() as u32;
-        tag_table.push(tags.clone());
+        tag_table.push((tags.clone(), slot.clone()));
         return id;
     }
     let mut full = tags.clone();
     full.push(et.to_string());
-    if let Some(pos) = tag_table.iter().position(|existing| existing.as_slice() == full.as_slice()) {
+    if let Some(pos) = tag_table
+        .iter()
+        .position(|(existing, es)| existing.as_slice() == full.as_slice() && es == slot)
+    {
         return pos as u32;
     }
     let id = tag_table.len() as u32;
-    tag_table.push(full);
+    tag_table.push((full, slot.clone()));
     id
 }
 
@@ -833,7 +843,7 @@ fn extract_tris(
     extra_tag: Option<&str>,
     mat_remap: &[u16],
     mixed_crease: bool,
-    tag_table: &mut Vec<SmallVec<[String; 2]>>,
+    tag_table: &mut Vec<(SmallVec<[String; 2]>, Option<String>)>,
 ) -> Vec<Tri> {
     let default_code = if mesh.smooth_angle_deg.is_some() {
         crate::mesh::encode_crease_angle(mesh.smooth_angle_deg)
@@ -844,7 +854,7 @@ fn extract_tris(
     };
     let mut out = Vec::with_capacity(mesh.faces.len() * 2);
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let tid = intern_tags(&f.tags, extra_tag, tag_table);
+        let tid = intern_tags(&f.tags, extra_tag, &f.slot, tag_table);
         let mid = if mat_remap.is_empty() {
             f.mat_id
         } else {
@@ -960,7 +970,7 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
     }
 
     let mixed_crease = a.has_custom_normals() || b.has_custom_normals();
-    let mut tag_table: Vec<SmallVec<[String; 2]>> = Vec::with_capacity(16);
+    let mut tag_table: Vec<(SmallVec<[String; 2]>, Option<String>)> = Vec::with_capacity(16);
     let tris_a = extract_tris(a, None, &[], mixed_crease, &mut tag_table);
     let tris_b = extract_tris(b, b_tag, &b_mat_remap, mixed_crease, &mut tag_table);
     if tris_a.is_empty() {
@@ -1024,7 +1034,11 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
     (m, bad, collapsed)
 }
 
-fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>], op_id: u32) -> (PolyMesh, usize, usize) {
+fn assemble_clean_mesh(
+    out_tris: Vec<OutTri>,
+    tag_table: &[(SmallVec<[String; 2]>, Option<String>)],
+    op_id: u32,
+) -> (PolyMesh, usize, usize) {
     let mut m = PolyMesh::new();
     m.verts.reserve(out_tris.len() * 3);
     m.faces.reserve(out_tris.len());
@@ -1035,7 +1049,9 @@ fn assemble_clean_mesh(out_tris: Vec<OutTri>, tag_table: &[SmallVec<[String; 2]>
         m.verts.push(ot.v[2]);
         let marker = if ot.from_b { 1 } else { 0 };
         let mut f = Face::new(SmallVec::from_slice(&[base, base + 1, base + 2]), ot.lineage, marker);
-        f.tags = tag_table[ot.tag_idx as usize].clone();
+        let (ref tags, ref slot) = tag_table[ot.tag_idx as usize];
+        f.tags = tags.clone();
+        f.slot = slot.clone();
         f.mat_id = ot.mat_id;
         f.crease_encode = ot.crease_encode;
         m.faces.push(f);
@@ -1134,6 +1150,7 @@ fn repair_collinear_caps(mesh: &mut PolyMesh) {
         mesh.faces[fi].tags = mesh.faces[nbr].tags.clone();
         mesh.faces[fi].mat_id = mesh.faces[nbr].mat_id;
         mesh.faces[fi].crease_encode = mesh.faces[nbr].crease_encode;
+        mesh.faces[fi].slot = mesh.faces[nbr].slot.clone();
         mesh.faces[nbr].verts[0] = d;
         mesh.faces[nbr].verts[1] = c;
         mesh.faces[nbr].verts[2] = b;
@@ -1965,6 +1982,10 @@ pub fn boolean_op(
 
     let has_src_attrs = a.has_vertex_colors()
         || b.has_vertex_colors()
+        || a.has_uvs2()
+        || b.has_uvs2()
+        || a.has_explicit_normals()
+        || b.has_explicit_normals()
         || !a.custom_attrs.is_empty()
         || !b.custom_attrs.is_empty();
 
@@ -2096,54 +2117,117 @@ fn closest_point_barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, [f64; 
     ((p - q).len_sq(), [u, v, w])
 }
 
-/// Transfer `COLOR_0` and custom vertex attributes from CSG operands onto the result mesh via
-/// nearest source triangle barycentric lookup (preferring matching face normal orientation).
+pub(crate) struct NearestTriHit {
+    pub(crate) fi: usize,
+    pub(crate) cs: [usize; 3],
+    pub(crate) bary: [f64; 3],
+}
+
+pub(crate) struct TriNormalQuery {
+    tris: Vec<([Vec3; 3], Vec3, usize, [usize; 3])>,
+    bvh: AabbBvh,
+    scale: f64,
+}
+
+impl TriNormalQuery {
+    pub(crate) fn build(src: &PolyMesh) -> Option<Self> {
+        let mut tris = Vec::new();
+        let mut aabbs = Vec::new();
+        for (fi, f) in src.faces.iter().enumerate() {
+            let fnrm = src.face_normal(fi);
+            for [ca, cb, cc] in src.triangulate_face_corners(fi) {
+                let va = src.verts[f.verts[ca]];
+                let vb = src.verts[f.verts[cb]];
+                let vc = src.verts[f.verts[cc]];
+                aabbs.push(Aabb {
+                    min: va.min(vb).min(vc),
+                    max: va.max(vb).max(vc),
+                });
+                tris.push(([va, vb, vc], fnrm, fi, [ca, cb, cc]));
+            }
+        }
+        if tris.is_empty() {
+            return None;
+        }
+        let bvh = AabbBvh::build(&aabbs);
+        let scale = src.aabb().size().len().max(1e-6);
+        Some(Self { tris, bvh, scale })
+    }
+
+    pub(crate) fn nearest(&self, p: Vec3, prefer_n: Vec3, cand: &mut Vec<u32>) -> NearestTriHit {
+        let mut pad = 1e-4 * self.scale;
+        let mut best_score = f64::INFINITY;
+        let mut best_tri = 0usize;
+        let mut best_bary = [1.0, 0.0, 0.0];
+        let pen = (1e-5 * self.scale) * (1e-5 * self.scale);
+        for _attempt in 0..5 {
+            let qbb = Aabb {
+                min: p - Vec3::splat(pad),
+                max: p + Vec3::splat(pad),
+            };
+            self.bvh.query_aabb(&qbb, 0.0, 256, cand);
+            if !cand.is_empty() {
+                for &ti_u32 in cand.iter() {
+                    let ti = ti_u32 as usize;
+                    let (ref v, n, _, _) = self.tris[ti];
+                    let (d2, bary) = closest_point_barycentric(p, v[0], v[1], v[2]);
+                    let orient_pen = if prefer_n.dot(n) >= 0.0 { 0.0 } else { pen };
+                    let score = d2 + orient_pen;
+                    if score < best_score || (score == best_score && ti < best_tri) {
+                        best_score = score;
+                        best_tri = ti;
+                        best_bary = bary;
+                    }
+                }
+                if best_score < (0.05 * pad) * (0.05 * pad) {
+                    break;
+                }
+            }
+            pad *= 8.0;
+        }
+        if best_score.is_infinite() {
+            for (ti, (v, n, _, _)) in self.tris.iter().enumerate() {
+                let (d2, bary) = closest_point_barycentric(p, v[0], v[1], v[2]);
+                let orient_pen = if prefer_n.dot(*n) >= 0.0 { 0.0 } else { pen };
+                let score = d2 + orient_pen;
+                if score < best_score {
+                    best_score = score;
+                    best_tri = ti;
+                    best_bary = bary;
+                }
+            }
+        }
+        let (_, _, fi, cs) = self.tris[best_tri];
+        NearestTriHit {
+            fi,
+            cs,
+            bary: best_bary,
+        }
+    }
+}
+
+/// Transfer `COLOR_0`, `TEXCOORD_1`, explicit shading normals, and custom vertex attributes from
+/// CSG operands onto the result mesh via nearest source triangle barycentric lookup.
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &PolyMesh) {
     let mut src = a.clone();
     src.append_mesh(b);
     let has_col = src.has_vertex_colors();
+    let has_uv2 = src.has_uvs2();
+    let has_nrm = src.has_explicit_normals();
     let attr_keys: Vec<(String, crate::mesh::CustomAttrKind)> = src
         .custom_attrs
         .iter()
         .map(|(k, attr)| (k.clone(), attr.kind))
         .collect();
-    if !has_col && attr_keys.is_empty() {
+    if !has_col && !has_uv2 && !has_nrm && attr_keys.is_empty() {
         return;
     }
 
-    struct SrcTri {
-        v: [Vec3; 3],
-        n: Vec3,
-        fi: usize,
-        cs: [usize; 3],
-    }
-    let mut src_tris: Vec<SrcTri> = Vec::new();
-    let mut src_aabbs: Vec<Aabb> = Vec::new();
-    for (fi, f) in src.faces.iter().enumerate() {
-        let fnrm = src.face_normal(fi);
-        for [ca, cb, cc] in src.triangulate_face_corners(fi) {
-            let va = src.verts[f.verts[ca]];
-            let vb = src.verts[f.verts[cb]];
-            let vc = src.verts[f.verts[cc]];
-            src_aabbs.push(Aabb {
-                min: va.min(vb).min(vc),
-                max: va.max(vb).max(vc),
-            });
-            src_tris.push(SrcTri {
-                v: [va, vb, vc],
-                n: fnrm,
-                fi,
-                cs: [ca, cb, cc],
-            });
-        }
-    }
-    if src_tris.is_empty() {
+    let Some(query) = TriNormalQuery::build(&src) else {
         return;
-    }
-    let bvh = AabbBvh::build(&src_aabbs);
-    let scale = src.aabb().size().len().max(1e-6);
+    };
     let mut cand = Vec::new();
     let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
         .iter()
@@ -2161,11 +2245,9 @@ fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &Poly
     for fi in 0..out.faces.len() {
         let out_n = out.face_normal(fi);
         let k = out.faces[fi].verts.len();
-        let mut f_cols = if has_col {
-            Vec::with_capacity(k)
-        } else {
-            Vec::new()
-        };
+        let mut f_cols = if has_col { Vec::with_capacity(k) } else { Vec::new() };
+        let mut f_uv2s = if has_uv2 { Vec::with_capacity(k) } else { Vec::new() };
+        let mut f_nrms = if has_nrm { Vec::with_capacity(k) } else { Vec::new() };
         let mut f_attrs: Vec<Vec<[f32; 4]>> = attr_keys
             .iter()
             .map(|_| Vec::with_capacity(k))
@@ -2173,49 +2255,8 @@ fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &Poly
 
         for ci in 0..k {
             let p = out.verts[out.faces[fi].verts[ci]];
-            let mut pad = 1e-4 * scale;
-            let mut best_score = f64::INFINITY;
-            let mut best_tri = 0usize;
-            let mut best_bary = [1.0, 0.0, 0.0];
-            for _attempt in 0..5 {
-                let qbb = Aabb {
-                    min: p - Vec3::splat(pad),
-                    max: p + Vec3::splat(pad),
-                };
-                bvh.query_aabb(&qbb, 0.0, 256, &mut cand);
-                if !cand.is_empty() {
-                    for &ti_u32 in &cand {
-                        let st = &src_tris[ti_u32 as usize];
-                        let (d2, bary) = closest_point_barycentric(p, st.v[0], st.v[1], st.v[2]);
-                        let orient_pen = if out_n.dot(st.n) >= 0.0 {
-                            0.0
-                        } else {
-                            (1e-5 * scale) * (1e-5 * scale)
-                        };
-                        let score = d2 + orient_pen;
-                        if score < best_score {
-                            best_score = score;
-                            best_tri = ti_u32 as usize;
-                            best_bary = bary;
-                        }
-                    }
-                    if best_score < (0.05 * pad) * (0.05 * pad) {
-                        break;
-                    }
-                }
-                pad *= 8.0;
-            }
-            if best_score.is_infinite() {
-                for (ti, st) in src_tris.iter().enumerate() {
-                    let (d2, bary) = closest_point_barycentric(p, st.v[0], st.v[1], st.v[2]);
-                    if d2 < best_score {
-                        best_score = d2;
-                        best_tri = ti;
-                        best_bary = bary;
-                    }
-                }
-            }
-            let st = &src_tris[best_tri];
+            let hit = query.nearest(p, out_n, &mut cand);
+            let best_bary = hit.bary;
             let interp = |vals: [[f32; 4]; 3], kind: crate::mesh::CustomAttrKind| -> [f32; 4] {
                 let mut o = [0.0f32; 4];
                 for c in 0..4 {
@@ -2225,27 +2266,64 @@ fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &Poly
                 }
                 crate::mesh::canon_attr4(kind, o)
             };
+            let sf = &src.faces[hit.fi];
             if has_col {
-                let sf = &src.faces[st.fi];
                 let cols = if sf.colors.len() == sf.verts.len() {
-                    [sf.colors[st.cs[0]], sf.colors[st.cs[1]], sf.colors[st.cs[2]]]
+                    [sf.colors[hit.cs[0]], sf.colors[hit.cs[1]], sf.colors[hit.cs[2]]]
                 } else {
                     [[1.0, 1.0, 1.0, 1.0]; 3]
                 };
                 f_cols.push(interp(cols, crate::mesh::CustomAttrKind::Vec4));
             }
+            if has_uv2 {
+                let uvs = if sf.uvs2.len() == sf.verts.len() {
+                    [sf.uvs2[hit.cs[0]], sf.uvs2[hit.cs[1]], sf.uvs2[hit.cs[2]]]
+                } else {
+                    [[0.0, 0.0]; 3]
+                };
+                let u = uvs[0][0] as f64 * best_bary[0]
+                    + uvs[1][0] as f64 * best_bary[1]
+                    + uvs[2][0] as f64 * best_bary[2];
+                let v = uvs[0][1] as f64 * best_bary[0]
+                    + uvs[1][1] as f64 * best_bary[1]
+                    + uvs[2][1] as f64 * best_bary[2];
+                f_uv2s.push([
+                    crate::det_math::canon_f32(u as f32),
+                    crate::det_math::canon_f32(v as f32),
+                ]);
+            }
+            if has_nrm {
+                let ns = if sf.normals.len() == sf.verts.len() {
+                    [
+                        [sf.normals[hit.cs[0]][0], sf.normals[hit.cs[0]][1], sf.normals[hit.cs[0]][2], 0.0],
+                        [sf.normals[hit.cs[1]][0], sf.normals[hit.cs[1]][1], sf.normals[hit.cs[1]][2], 0.0],
+                        [sf.normals[hit.cs[2]][0], sf.normals[hit.cs[2]][1], sf.normals[hit.cs[2]][2], 0.0],
+                    ]
+                } else {
+                    let fnr = src.face_normal(hit.fi);
+                    [[fnr.x as f32, fnr.y as f32, fnr.z as f32, 0.0]; 3]
+                };
+                let nu = interp(ns, crate::mesh::CustomAttrKind::Normal3);
+                f_nrms.push([nu[0], nu[1], nu[2]]);
+            }
             for (ai, (name, kind)) in attr_keys.iter().enumerate() {
                 let sa = &src.custom_attrs[name];
                 let vals = [
-                    sa.corners[st.fi][st.cs[0]],
-                    sa.corners[st.fi][st.cs[1]],
-                    sa.corners[st.fi][st.cs[2]],
+                    sa.corners[hit.fi][hit.cs[0]],
+                    sa.corners[hit.fi][hit.cs[1]],
+                    sa.corners[hit.fi][hit.cs[2]],
                 ];
                 f_attrs[ai].push(interp(vals, *kind));
             }
         }
         if has_col {
             out.faces[fi].colors = f_cols;
+        }
+        if has_uv2 {
+            out.faces[fi].uvs2 = f_uv2s;
+        }
+        if has_nrm {
+            out.faces[fi].normals = f_nrms;
         }
         for ((name, _), vals) in attr_keys.iter().zip(f_attrs) {
             out_attrs.get_mut(name).unwrap().corners.push(vals);
@@ -2496,6 +2574,120 @@ fn tris_overlap_3d(a: &Tri, b: &Tri, scale: f64, allow_opposite_coplanar: bool) 
         return false;
     };
     ta0.max(tb0) < ta1.min(tb1) - 1e-7 * scale.max(1e-9)
+}
+
+/// Test whether two triangles intersect in a self-intersection sense during half-edge collapse,
+/// reusing the kernel's exact `Tri`, `tris_overlap_3d`, and `coplanar_tris_overlap_area` predicates.
+pub(crate) fn tri_pair_self_intersects(
+    va: [Vec3; 3],
+    ia: [usize; 3],
+    vb: [Vec3; 3],
+    ib: [usize; 3],
+    mesh_scale: f64,
+) -> bool {
+    let mut shared = 0u32;
+    let mut shared_a = [false; 3];
+    let mut shared_b = [false; 3];
+    for p in 0..3 {
+        for q in 0..3 {
+            if ia[p] == ib[q] {
+                shared += 1;
+                shared_a[p] = true;
+                shared_b[q] = true;
+            }
+        }
+    }
+    if shared >= 3 {
+        return true;
+    }
+    let scale = mesh_scale.max(1e-9);
+    let min_cross = (1e-13 * scale * scale).max(1e-30);
+    let plane_eps = 1e-6 * scale;
+    let area_eps = 1e-10 * scale * scale;
+    if shared == 2 {
+        let ni = (va[1] - va[0]).cross(va[2] - va[0]);
+        let nj = (vb[1] - vb[0]).cross(vb[2] - vb[0]);
+        if ni.dot(nj) >= -1e-12 {
+            return false;
+        }
+        let (Some(ta), Some(tb)) = (
+            Tri::from_verts_tol(va[0], va[1], va[2], 0, 0, 0, min_cross),
+            Tri::from_verts_tol(vb[0], vb[1], vb[2], 0, 0, 0, min_cross),
+        ) else {
+            return false;
+        };
+        if ta.normal.dot(tb.normal) < -0.999999 {
+            let max_off = tb
+                .v
+                .iter()
+                .map(|&v| (ta.normal.dot(v) - ta.w).abs())
+                .fold(0.0f64, f64::max);
+            return max_off < plane_eps && coplanar_tris_overlap_area(&ta.v, &tb.v, ta.normal) > area_eps;
+        }
+        return false;
+    }
+    if shared == 1 {
+        let edge_pierces = |edge_t: &[Vec3; 3], edge_s: &[bool; 3], face_t: &[Vec3; 3]| -> bool {
+            let mut u_idx = [0usize; 2];
+            let mut k = 0usize;
+            for i in 0..3 {
+                if !edge_s[i] && k < 2 {
+                    u_idx[k] = i;
+                    k += 1;
+                }
+            }
+            if k < 2 {
+                return false;
+            }
+            let p0 = edge_t[u_idx[0]];
+            let p1 = edge_t[u_idx[1]];
+            let fnrm = (face_t[1] - face_t[0]).cross(face_t[2] - face_t[0]);
+            let flen = fnrm.len();
+            if flen < min_cross {
+                return false;
+            }
+            let u_n = fnrm / flen;
+            let d0 = (p0 - face_t[0]).dot(u_n);
+            let d1 = (p1 - face_t[0]).dot(u_n);
+            let margin = 1e-7 * scale;
+            if (d0 > margin && d1 > margin) || (d0 < -margin && d1 < -margin) {
+                return false;
+            }
+            let denom = d0 - d1;
+            if denom.abs() <= 1e-18 {
+                return false;
+            }
+            let t = d0 / denom;
+            if t <= 1e-6 || t >= 1.0 - 1e-6 {
+                return false;
+            }
+            let p = p0 + (p1 - p0) * t;
+            let c_eps = 1e-7 * scale * flen;
+            (0..3).all(|m| {
+                let e = face_t[(m + 1) % 3] - face_t[m];
+                e.cross(p - face_t[m]).dot(u_n) > c_eps
+            })
+        };
+        return edge_pierces(&va, &shared_a, &vb) || edge_pierces(&vb, &shared_b, &va);
+    }
+    let aabb_a = Aabb {
+        min: va[0].min(va[1]).min(va[2]),
+        max: va[0].max(va[1]).max(va[2]),
+    };
+    let aabb_b = Aabb {
+        min: vb[0].min(vb[1]).min(vb[2]),
+        max: vb[0].max(vb[1]).max(vb[2]),
+    };
+    if !aabb_a.overlaps(&aabb_b, 1e-6 * scale) {
+        return false;
+    }
+    let (Some(ta), Some(tb)) = (
+        Tri::from_verts_tol(va[0], va[1], va[2], 0, 0, 0, min_cross),
+        Tri::from_verts_tol(vb[0], vb[1], vb[2], 0, 0, 0, min_cross),
+    ) else {
+        return false;
+    };
+    tris_overlap_3d(&ta, &tb, scale, false)
 }
 
 /// Fast BVH-accelerated inter-shell overlap check for multi-component meshes.

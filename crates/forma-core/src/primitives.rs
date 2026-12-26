@@ -1229,7 +1229,7 @@ pub fn make_gear(
 }
 
 pub use crate::curves::{
-    make_bevel_extrude_2d, make_loft3d, make_strand, make_strand_with_band, on_hull_normal,
-    on_hull_point, BevelExtrudeMode, BevelExtrudeParams, HullParams, Loft3dSectionInput,
-    StrandParams,
+    make_bevel_extrude_2d, make_loft3d, make_loft3d_ex, make_strand, make_strand_with_band,
+    on_hull_normal, on_hull_point, BevelExtrudeMode, BevelExtrudeParams, HullParams,
+    Loft3dSectionInput, StrandParams,
 };

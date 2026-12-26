@@ -2684,6 +2684,312 @@ pub fn make_loft3d(
     subdiv: usize,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    make_loft3d_ex(sections, segs, closed, subdiv, false, 35.0, op_id)
+}
+
+fn validate_2d_section(pts_raw: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    let m = pts_raw.len();
+    if m < 3 {
+        return Err("loft3d 2D section requires at least 3 points".into());
+    }
+    if pts_raw.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("loft3d 2D section contains non-finite coordinates".into());
+    }
+    for i in 0..m {
+        let (x0, y0) = pts_raw[i];
+        let (x1, y1) = pts_raw[(i + 1) % m];
+        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-10 {
+            return Err("loft3d 2D section contains duplicate adjacent or closing points".into());
+        }
+    }
+    let area = poly_area_2d(pts_raw);
+    if !area.is_finite() || area.abs() <= 1e-12 {
+        return Err("loft3d 2D section is degenerate (near-zero area)".into());
+    }
+    let mut pts = pts_raw.to_vec();
+    if area < 0.0 {
+        pts.reverse();
+    }
+    let scale = poly_scale_2d(&pts);
+    if poly_has_self_intersection_2d(&pts, (1e-8 * scale).max(1e-12)) {
+        return Err("loft3d 2D section self-intersects".into());
+    }
+    Ok(pts)
+}
+
+fn detect_sharp_corners_3d(pts: &[Vec3], crease_angle_deg: f64) -> Vec<usize> {
+    let m = pts.len();
+    let mut out = Vec::new();
+    for i in 0..m {
+        let e_in = pts[i] - pts[(i + m - 1) % m];
+        let e_out = pts[(i + 1) % m] - pts[i];
+        let li = e_in.len();
+        let lo = e_out.len();
+        if li <= 1e-12 || lo <= 1e-12 {
+            continue;
+        }
+        let dot = (e_in.dot(e_out) / (li * lo)).clamp(-1.0, 1.0);
+        let turn_deg = crate::det_math::acos(dot).to_degrees();
+        if turn_deg >= crease_angle_deg - 1e-6 {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn detect_sharp_corners_2d(pts: &[(f64, f64)], crease_angle_deg: f64) -> Vec<usize> {
+    let m = pts.len();
+    let mut out = Vec::new();
+    for i in 0..m {
+        let p_prev = pts[(i + m - 1) % m];
+        let p = pts[i];
+        let p_next = pts[(i + 1) % m];
+        let ax = p.0 - p_prev.0;
+        let ay = p.1 - p_prev.1;
+        let bx = p_next.0 - p.0;
+        let by = p_next.1 - p.1;
+        let la = crate::det_math::hypot(ax, ay);
+        let lb = crate::det_math::hypot(bx, by);
+        if la <= 1e-12 || lb <= 1e-12 {
+            continue;
+        }
+        let dot = ((ax * bx + ay * by) / (la * lb)).clamp(-1.0, 1.0);
+        let turn_deg = crate::det_math::acos(dot).to_degrees();
+        if turn_deg >= crease_angle_deg - 1e-6 {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn span_arc_lengths_3d(pts: &[Vec3], corners: &[usize]) -> Result<(Vec<f64>, f64), String> {
+    let m = pts.len();
+    for i in 0..m {
+        let seg_l = (pts[(i + 1) % m] - pts[i]).len();
+        if !seg_l.is_finite() || seg_l <= 1e-10 {
+            return Err("loft3d 3D loop contains duplicate adjacent or closing vertices".into());
+        }
+    }
+    let k = corners.len();
+    let mut lens = Vec::with_capacity(k);
+    let mut total = 0.0f64;
+    for c in 0..k {
+        let start = corners[c];
+        let end = corners[(c + 1) % k];
+        let mut idx = start;
+        let mut span_l = 0.0f64;
+        loop {
+            let next = (idx + 1) % m;
+            span_l += (pts[next] - pts[idx]).len();
+            idx = next;
+            if idx == end {
+                break;
+            }
+        }
+        lens.push(span_l);
+        total += span_l;
+    }
+    if total <= 1e-9 {
+        return Err("loft3d 3D loop has zero perimeter".into());
+    }
+    Ok((lens, total))
+}
+
+fn span_arc_lengths_2d(pts: &[(f64, f64)], corners: &[usize]) -> (Vec<f64>, f64) {
+    let m = pts.len();
+    let k = corners.len();
+    let mut lens = Vec::with_capacity(k);
+    let mut total = 0.0f64;
+    for c in 0..k {
+        let start = corners[c];
+        let end = corners[(c + 1) % k];
+        let mut idx = start;
+        let mut span_l = 0.0f64;
+        loop {
+            let next = (idx + 1) % m;
+            span_l += crate::det_math::hypot(pts[next].0 - pts[idx].0, pts[next].1 - pts[idx].1);
+            idx = next;
+            if idx == end {
+                break;
+            }
+        }
+        lens.push(span_l);
+        total += span_l;
+    }
+    (lens, total.max(1e-12))
+}
+
+/// Deterministic Largest-Remainder integer allocation across `mean_fracs` with >= 1 per span.
+fn allocate_span_segs(mean_fracs: &[f64], total: usize) -> Vec<usize> {
+    let k = mean_fracs.len();
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut alloc = vec![1usize; k];
+    if total <= k {
+        return alloc;
+    }
+    let rem = total - k;
+    let sum: f64 = mean_fracs.iter().copied().sum();
+    let mut remainders: Vec<(f64, usize)> = Vec::with_capacity(k);
+    let mut used = 0usize;
+    for c in 0..k {
+        let frac = if sum > 1e-12 {
+            mean_fracs[c].max(0.0) / sum
+        } else {
+            1.0 / (k as f64)
+        };
+        let exact = (rem as f64) * frac;
+        let base = exact.floor() as usize;
+        alloc[c] += base;
+        used += base;
+        remainders.push((exact - (base as f64), c));
+    }
+    let left = rem.saturating_sub(used);
+    remainders.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for i in 0..left {
+        alloc[remainders[i % k].1] += 1;
+    }
+    alloc
+}
+
+fn resample_spans_3d(pts: &[Vec3], corners: &[usize], span_segs: &[usize]) -> (Vec<Vec3>, Vec<usize>) {
+    let m = pts.len();
+    let k = corners.len();
+    let total_out: usize = span_segs.iter().sum();
+    let mut out = Vec::with_capacity(total_out);
+    let mut corner_idx = Vec::with_capacity(k);
+    for c in 0..k {
+        corner_idx.push(out.len());
+        let start = corners[c];
+        let end = corners[(c + 1) % k];
+        let mut chain = Vec::new();
+        let mut cum = Vec::new();
+        let mut idx = start;
+        chain.push(pts[idx]);
+        cum.push(0.0f64);
+        loop {
+            let next = (idx + 1) % m;
+            let last_c = *cum.last().unwrap();
+            let d = (pts[next] - pts[idx]).len();
+            chain.push(pts[next]);
+            cum.push(last_c + d);
+            idx = next;
+            if idx == end {
+                break;
+            }
+        }
+        let span_total = *cum.last().unwrap();
+        let n_sub = span_segs[c];
+        out.push(chain[0]);
+        let mut seg = 0usize;
+        let n_edges = chain.len() - 1;
+        for s in 1..n_sub {
+            let target = span_total * (s as f64) / (n_sub as f64);
+            while seg + 1 < n_edges && cum[seg + 1] < target {
+                seg += 1;
+            }
+            let s0 = cum[seg];
+            let s1 = cum[seg + 1];
+            let t = if s1 - s0 > 1e-12 {
+                (target - s0) / (s1 - s0)
+            } else {
+                0.0
+            };
+            out.push(chain[seg] * (1.0 - t) + chain[seg + 1] * t);
+        }
+    }
+    (out, corner_idx)
+}
+
+fn resample_spans_2d(
+    pts: &[(f64, f64)],
+    corners: &[usize],
+    span_segs: &[usize],
+) -> (Vec<(f64, f64)>, Vec<usize>) {
+    let m = pts.len();
+    let k = corners.len();
+    let total_out: usize = span_segs.iter().sum();
+    let mut out = Vec::with_capacity(total_out);
+    let mut corner_idx = Vec::with_capacity(k);
+    for c in 0..k {
+        corner_idx.push(out.len());
+        let start = corners[c];
+        let end = corners[(c + 1) % k];
+        let mut chain = Vec::new();
+        let mut cum = Vec::new();
+        let mut idx = start;
+        chain.push(pts[idx]);
+        cum.push(0.0f64);
+        loop {
+            let next = (idx + 1) % m;
+            let last_c = *cum.last().unwrap();
+            let d = crate::det_math::hypot(pts[next].0 - pts[idx].0, pts[next].1 - pts[idx].1);
+            chain.push(pts[next]);
+            cum.push(last_c + d);
+            idx = next;
+            if idx == end {
+                break;
+            }
+        }
+        let span_total = *cum.last().unwrap();
+        let n_sub = span_segs[c];
+        out.push(chain[0]);
+        let mut seg = 0usize;
+        let n_edges = chain.len() - 1;
+        for s in 1..n_sub {
+            let target = span_total * (s as f64) / (n_sub as f64);
+            while seg + 1 < n_edges && cum[seg + 1] < target {
+                seg += 1;
+            }
+            let s0 = cum[seg];
+            let s1 = cum[seg + 1];
+            let t = if s1 - s0 > 1e-12 {
+                (target - s0) / (s1 - s0)
+            } else {
+                0.0
+            };
+            let a = chain[seg];
+            let b = chain[seg + 1];
+            out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+        }
+    }
+    (out, corner_idx)
+}
+
+fn best_cyclic_shift_2d(prev: &[(f64, f64)], curr: &[(f64, f64)]) -> usize {
+    let n = prev.len();
+    let mut best_s = 0usize;
+    let mut best_cost = f64::INFINITY;
+    for s in 0..n {
+        let mut cost = 0.0f64;
+        for j in 0..n {
+            let a = prev[j];
+            let b = curr[(j + s) % n];
+            let dx = a.0 - b.0;
+            let dy = a.1 - b.1;
+            cost += dx * dx + dy * dy;
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            best_s = s;
+        }
+    }
+    best_s
+}
+
+/// Loft framed 2D cross-sections or explicit 3D closed loops with optional sharp-corner pinning
+/// (`sharp_corners=true` keeps vertices whose exterior turning angle >= `crease_angle` degrees,
+/// allocates remaining `segs` proportionally across spans, and tags longitudinal sharp edges).
+pub fn make_loft3d_ex(
+    sections: &[Loft3dSectionInput],
+    segs: usize,
+    closed: bool,
+    subdiv: usize,
+    sharp_corners: bool,
+    crease_angle: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     let min_secs = if closed { 3 } else { 2 };
     if sections.len() < min_secs {
         return Err(format!(
@@ -2694,11 +3000,18 @@ pub fn make_loft3d(
     if segs < 3 {
         return Err(format!("loft3d requires segs >= 3 (got {segs})"));
     }
-    let segs = segs.clamp(3, 128);
+    if !crease_angle.is_finite() || !(0.0..=180.0).contains(&crease_angle) {
+        return Err(format!(
+            "loft3d crease_angle must be finite in 0..=180 (got {crease_angle})"
+        ));
+    }
+    let segs_clamped = segs.clamp(3, 128);
     let subdiv = subdiv.min(16);
 
     let is_3d_mode = matches!(sections[0], Loft3dSectionInput::Loop3d(_));
     let mut rings_3d: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
+    let mut sharp_col_per_src: Vec<Vec<usize>> = Vec::new();
+    let mut eff_segs = segs_clamped;
 
     if is_3d_mode {
         let mut raw_loops: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
@@ -2745,17 +3058,87 @@ pub fn make_loft3d(
                 n_loop = -n_loop;
             }
             prev_n = n_loop;
-            let mut resampled = resample_closed_3d(&raw_loops[i], segs)?;
-            if i > 0 {
-                let shift = best_cyclic_shift_3d(&rings_3d[i - 1], &resampled);
-                resampled.rotate_left(shift);
+        }
+
+        if sharp_corners {
+            let mut corners_all: Vec<Vec<usize>> = raw_loops
+                .iter()
+                .map(|pts| detect_sharp_corners_3d(pts, crease_angle))
+                .collect();
+            let max_k = corners_all.iter().map(|c| c.len()).max().unwrap_or(0);
+            eff_segs = segs_clamped.max(max_k);
+            let k0 = corners_all[0].len();
+            let uniform_k = k0 >= 1 && corners_all.iter().all(|c| c.len() == k0);
+            if uniform_k {
+                for i in 1..n_sec {
+                    let prev_c: Vec<Vec3> = corners_all[i - 1]
+                        .iter()
+                        .map(|&idx| raw_loops[i - 1][idx])
+                        .collect();
+                    let curr_c: Vec<Vec3> = corners_all[i]
+                        .iter()
+                        .map(|&idx| raw_loops[i][idx])
+                        .collect();
+                    let sh = best_cyclic_shift_3d(&prev_c, &curr_c);
+                    corners_all[i].rotate_left(sh);
+                }
+                let mut mean_fracs = vec![0.0f64; k0];
+                for i in 0..n_sec {
+                    let (lens, total) = span_arc_lengths_3d(&raw_loops[i], &corners_all[i])?;
+                    for c in 0..k0 {
+                        mean_fracs[c] += lens[c] / total;
+                    }
+                }
+                let span_segs = allocate_span_segs(&mean_fracs, eff_segs);
+                for i in 0..n_sec {
+                    let (resampled, cidx) =
+                        resample_spans_3d(&raw_loops[i], &corners_all[i], &span_segs);
+                    rings_3d.push(resampled);
+                    sharp_col_per_src.push(cidx);
+                }
+            } else {
+                for i in 0..n_sec {
+                    let (mut resampled, mut cidx) = if corners_all[i].is_empty() {
+                        (resample_closed_3d(&raw_loops[i], eff_segs)?, Vec::new())
+                    } else {
+                        let (lens, total) = span_arc_lengths_3d(&raw_loops[i], &corners_all[i])?;
+                        let fracs: Vec<f64> = lens.into_iter().map(|l| l / total).collect();
+                        let span_segs = allocate_span_segs(&fracs, eff_segs);
+                        resample_spans_3d(&raw_loops[i], &corners_all[i], &span_segs)
+                    };
+                    if i > 0 {
+                        let sh = best_cyclic_shift_3d(&rings_3d[i - 1], &resampled);
+                        resampled.rotate_left(sh);
+                        for idx in &mut cidx {
+                            *idx = (*idx + eff_segs - sh) % eff_segs;
+                        }
+                        cidx.sort_unstable();
+                    }
+                    rings_3d.push(resampled);
+                    sharp_col_per_src.push(cidx);
+                }
             }
-            rings_3d.push(resampled);
+        } else {
+            for i in 0..n_sec {
+                let mut resampled = resample_closed_3d(&raw_loops[i], eff_segs)?;
+                if i > 0 {
+                    let shift = best_cyclic_shift_3d(&rings_3d[i - 1], &resampled);
+                    resampled.rotate_left(shift);
+                }
+                rings_3d.push(resampled);
+            }
         }
     } else {
+        struct FramedSec {
+            origin: Vec3,
+            u_axis: Vec3,
+            v_axis: Vec3,
+            scale: f64,
+            pts: Vec<(f64, f64)>,
+        }
+        let mut framed: Vec<FramedSec> = Vec::with_capacity(sections.len());
         let mut prev_u = Vec3::X;
         let mut prev_t = Vec3::Z;
-        let mut prev_local_2d: Option<Vec<(f64, f64)>> = None;
         for (i, sec) in sections.iter().enumerate() {
             let (origin, t_axis, u_axis, v_axis, scale, prof) = match sec {
                 Loft3dSectionInput::Framed2d {
@@ -2814,51 +3197,165 @@ pub fn make_loft3d(
             };
             prev_u = u_axis;
             prev_t = t_axis;
+            let pts = validate_2d_section(prof)?;
+            framed.push(FramedSec {
+                origin,
+                u_axis,
+                v_axis,
+                scale,
+                pts,
+            });
+        }
 
-            let mut local = validate_and_resample_2d_local(prof, segs)?;
-            if i == 0 {
+        if sharp_corners {
+            let n_sec = framed.len();
+            let mut corners_all: Vec<Vec<usize>> = framed
+                .iter()
+                .map(|s| detect_sharp_corners_2d(&s.pts, crease_angle))
+                .collect();
+            let max_k = corners_all.iter().map(|c| c.len()).max().unwrap_or(0);
+            eff_segs = segs_clamped.max(max_k);
+            let k0 = corners_all[0].len();
+            let uniform_k = k0 >= 1 && corners_all.iter().all(|c| c.len() == k0);
+            if uniform_k {
+                // Anchor corner 0 canonically on section 0 using smallest |atan2(y-cy, x-cx)|.
+                let pts0 = &framed[0].pts;
                 let (mut cx, mut cy) = (0.0, 0.0);
-                for &(x, y) in &local {
+                for &(x, y) in pts0 {
                     cx += x;
                     cy += y;
                 }
-                cx /= segs as f64;
-                cy /= segs as f64;
-                let mut best_k = 0usize;
+                cx /= pts0.len() as f64;
+                cy /= pts0.len() as f64;
+                let mut best_c = 0usize;
                 let mut best_ang = f64::INFINITY;
-                for (k, &(x, y)) in local.iter().enumerate() {
+                for (ci, &vi) in corners_all[0].iter().enumerate() {
+                    let (x, y) = pts0[vi];
                     let ang = crate::det_math::atan2(y - cy, x - cx).abs();
                     if ang < best_ang {
                         best_ang = ang;
-                        best_k = k;
+                        best_c = ci;
                     }
                 }
-                local.rotate_left(best_k);
-            } else if let Some(ref prev_l) = prev_local_2d {
-                let mut best_s = 0usize;
-                let mut best_cost = f64::INFINITY;
-                for s in 0..segs {
-                    let mut cost = 0.0f64;
-                    for j in 0..segs {
-                        let a = prev_l[j];
-                        let b = local[(j + s) % segs];
-                        let dx = a.0 - b.0;
-                        let dy = a.1 - b.1;
-                        cost += dx * dx + dy * dy;
-                    }
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_s = s;
+                corners_all[0].rotate_left(best_c);
+                for i in 1..n_sec {
+                    let prev_c: Vec<(f64, f64)> = corners_all[i - 1]
+                        .iter()
+                        .map(|&idx| framed[i - 1].pts[idx])
+                        .collect();
+                    let curr_c: Vec<(f64, f64)> = corners_all[i]
+                        .iter()
+                        .map(|&idx| framed[i].pts[idx])
+                        .collect();
+                    let sh = best_cyclic_shift_2d(&prev_c, &curr_c);
+                    corners_all[i].rotate_left(sh);
+                }
+                let mut mean_fracs = vec![0.0f64; k0];
+                for i in 0..n_sec {
+                    let (lens, total) = span_arc_lengths_2d(&framed[i].pts, &corners_all[i]);
+                    for c in 0..k0 {
+                        mean_fracs[c] += lens[c] / total;
                     }
                 }
-                local.rotate_left(best_s);
+                let span_segs = allocate_span_segs(&mean_fracs, eff_segs);
+                for i in 0..n_sec {
+                    let (local, cidx) =
+                        resample_spans_2d(&framed[i].pts, &corners_all[i], &span_segs);
+                    let s = &framed[i];
+                    let ring: Vec<Vec3> = local
+                        .iter()
+                        .map(|&(u, v)| s.origin + (s.u_axis * u + s.v_axis * v) * s.scale)
+                        .collect();
+                    rings_3d.push(ring);
+                    sharp_col_per_src.push(cidx);
+                }
+            } else {
+                let mut prev_local_2d: Option<Vec<(f64, f64)>> = None;
+                for i in 0..n_sec {
+                    let (mut local, mut cidx) = if corners_all[i].is_empty() {
+                        (
+                            validate_and_resample_2d_local(&framed[i].pts, eff_segs)?,
+                            Vec::new(),
+                        )
+                    } else {
+                        let (lens, total) = span_arc_lengths_2d(&framed[i].pts, &corners_all[i]);
+                        let fracs: Vec<f64> = lens.into_iter().map(|l| l / total).collect();
+                        let span_segs = allocate_span_segs(&fracs, eff_segs);
+                        resample_spans_2d(&framed[i].pts, &corners_all[i], &span_segs)
+                    };
+                    if i == 0 {
+                        let (mut cx, mut cy) = (0.0, 0.0);
+                        for &(x, y) in &local {
+                            cx += x;
+                            cy += y;
+                        }
+                        cx /= eff_segs as f64;
+                        cy /= eff_segs as f64;
+                        let mut best_k = 0usize;
+                        let mut best_ang = f64::INFINITY;
+                        for (k, &(x, y)) in local.iter().enumerate() {
+                            let ang = crate::det_math::atan2(y - cy, x - cx).abs();
+                            if ang < best_ang {
+                                best_ang = ang;
+                                best_k = k;
+                            }
+                        }
+                        local.rotate_left(best_k);
+                        for idx in &mut cidx {
+                            *idx = (*idx + eff_segs - best_k) % eff_segs;
+                        }
+                        cidx.sort_unstable();
+                    } else if let Some(ref prev_l) = prev_local_2d {
+                        let sh = best_cyclic_shift_2d(prev_l, &local);
+                        local.rotate_left(sh);
+                        for idx in &mut cidx {
+                            *idx = (*idx + eff_segs - sh) % eff_segs;
+                        }
+                        cidx.sort_unstable();
+                    }
+                    let s = &framed[i];
+                    let ring: Vec<Vec3> = local
+                        .iter()
+                        .map(|&(u, v)| s.origin + (s.u_axis * u + s.v_axis * v) * s.scale)
+                        .collect();
+                    prev_local_2d = Some(local);
+                    rings_3d.push(ring);
+                    sharp_col_per_src.push(cidx);
+                }
             }
-            let ring: Vec<Vec3> = local
-                .iter()
-                .map(|&(u, v)| origin + (u_axis * u + v_axis * v) * scale)
-                .collect();
-            prev_local_2d = Some(local);
-            rings_3d.push(ring);
+        } else {
+            let mut prev_local_2d: Option<Vec<(f64, f64)>> = None;
+            for (i, s) in framed.iter().enumerate() {
+                let mut local = validate_and_resample_2d_local(&s.pts, eff_segs)?;
+                if i == 0 {
+                    let (mut cx, mut cy) = (0.0, 0.0);
+                    for &(x, y) in &local {
+                        cx += x;
+                        cy += y;
+                    }
+                    cx /= eff_segs as f64;
+                    cy /= eff_segs as f64;
+                    let mut best_k = 0usize;
+                    let mut best_ang = f64::INFINITY;
+                    for (k, &(x, y)) in local.iter().enumerate() {
+                        let ang = crate::det_math::atan2(y - cy, x - cx).abs();
+                        if ang < best_ang {
+                            best_ang = ang;
+                            best_k = k;
+                        }
+                    }
+                    local.rotate_left(best_k);
+                } else if let Some(ref prev_l) = prev_local_2d {
+                    let sh = best_cyclic_shift_2d(prev_l, &local);
+                    local.rotate_left(sh);
+                }
+                let ring: Vec<Vec3> = local
+                    .iter()
+                    .map(|&(u, v)| s.origin + (s.u_axis * u + s.v_axis * v) * s.scale)
+                    .collect();
+                prev_local_2d = Some(local);
+                rings_3d.push(ring);
+            }
         }
     }
 
@@ -2873,7 +3370,7 @@ pub fn make_loft3d(
     let mut m = PolyMesh::new();
     let mut ring_ids: Vec<Vec<usize>> = Vec::with_capacity(n_r);
     for ring in &final_rings {
-        let mut ids = Vec::with_capacity(segs);
+        let mut ids = Vec::with_capacity(eff_segs);
         for &p in ring {
             ids.push(m.add_vert(crate::nature::canon_vec3(p)));
         }
@@ -2885,10 +3382,10 @@ pub fn make_loft3d(
         let is_wrap = closed && r + 1 == n_r;
         let nr = if is_wrap { 0 } else { r + 1 };
         let sh = if is_wrap { close_shift } else { 0 };
-        for j in 0..segs {
-            let nj = (j + 1) % segs;
-            let jn = (j + sh) % segs;
-            let njn = (nj + sh) % segs;
+        for j in 0..eff_segs {
+            let nj = (j + 1) % eff_segs;
+            let jn = (j + sh) % eff_segs;
+            let njn = (nj + sh) % eff_segs;
             m.add_face(
                 smallvec![ring_ids[r][j], ring_ids[r][nj], ring_ids[nr][njn], ring_ids[nr][jn]],
                 op_id,
@@ -2933,5 +3430,39 @@ pub fn make_loft3d(
     }
 
     m.ensure_outward_winding();
+    if sharp_corners && sharp_col_per_src.iter().any(|c| !c.is_empty()) {
+        m.set_crease_angle(Some(crease_angle), true);
+        let step = subdiv + 1;
+        let n_src = sharp_col_per_src.len();
+        for r in 0..n_spans {
+            let is_wrap = closed && r + 1 == n_r;
+            let nr = if is_wrap { 0 } else { r + 1 };
+            let sh = if is_wrap { close_shift } else { 0 };
+            let src_r = (r / step).min(n_src - 1);
+            let src_nr = if is_wrap {
+                0
+            } else {
+                ((r / step) + 1).min(n_src - 1)
+            };
+            let c_r = &sharp_col_per_src[src_r];
+            let c_nr = &sharp_col_per_src[src_nr];
+            for &cj in c_r {
+                if cj < eff_segs {
+                    let cjn = (cj + sh) % eff_segs;
+                    m.sharp_edges
+                        .push(crate::mesh::edge_key(ring_ids[r][cj], ring_ids[nr][cjn]));
+                }
+            }
+            for &cjn in c_nr {
+                if cjn < eff_segs {
+                    let cj = (cjn + eff_segs - sh) % eff_segs;
+                    m.sharp_edges
+                        .push(crate::mesh::edge_key(ring_ids[r][cj], ring_ids[nr][cjn]));
+                }
+            }
+        }
+        m.sharp_edges.sort_unstable();
+        m.sharp_edges.dedup();
+    }
     Ok(m)
 }

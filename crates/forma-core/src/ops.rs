@@ -94,6 +94,7 @@ pub fn extrude_faces(
             let sf = &mesh.faces[dir_edges[ej - 1].1.max(src_fi)];
             out.faces[wfi].mat_id = sf.mat_id;
             out.faces[wfi].crease_encode = sf.crease_encode;
+            out.faces[wfi].slot = sf.slot.clone();
         }
         ei = ej;
     }
@@ -376,10 +377,12 @@ fn inset_coplanar_patch(
             );
             out.faces[rfi].mat_id = rep_f.mat_id;
             out.faces[rfi].crease_encode = rep_f.crease_encode;
+            out.faces[rfi].slot = rep_f.slot.clone();
         }
         let ifi = out.add_face_with_tags(inner_verts, op_id, Some(rep_f.lineage), &inner_tags);
         out.faces[ifi].mat_id = rep_f.mat_id;
         out.faces[ifi].crease_encode = rep_f.crease_encode;
+        out.faces[ifi].slot = rep_f.slot.clone();
         return Ok(());
     }
 
@@ -425,6 +428,7 @@ fn inset_coplanar_patch(
             );
             out.faces[rfi].mat_id = rep_f.mat_id;
             out.faces[rfi].crease_encode = rep_f.crease_encode;
+            out.faces[rfi].slot = rep_f.slot.clone();
         }
         let n = ld.corner_positions.len();
         for r in 0..n {
@@ -504,6 +508,7 @@ fn inset_coplanar_patch(
             );
             out.faces[ifi].mat_id = rep_f.mat_id;
             out.faces[ifi].crease_encode = rep_f.crease_encode;
+            out.faces[ifi].slot = rep_f.slot.clone();
         }
     }
     Ok(())
@@ -1858,7 +1863,11 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         let run = j - i;
         let mid = (mesh.verts[u] + mesh.verts[v]) * 0.5;
         let is_sharp_crease = if run == 2 {
-            if let Some(ct) = crease_cos {
+            let explicit_sharp = !mesh.sharp_edges.is_empty()
+                && mesh.sharp_edges.binary_search(&edge_key(u, v)).is_ok();
+            if explicit_sharp {
+                true
+            } else if let Some(ct) = crease_cos {
                 let f0 = half_edges[i].1 as usize;
                 let f1 = half_edges[i + 1].1 as usize;
                 face_normals[f0].dot(face_normals[f1]) < ct
@@ -1935,10 +1944,37 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     out.verts.extend_from_slice(&edge_pts);
 
     // 6. Emit one quad per face corner using O(log E) binary search in sorted `edge_keys`
+    let avg_nrm = |ns: &[[f32; 3]]| -> [f32; 3] {
+        let mut s = Vec3::ZERO;
+        for nr in ns {
+            s += Vec3::new(nr[0] as f64, nr[1] as f64, nr[2] as f64);
+        }
+        let su = if s.len_sq() > 1e-24 { s.normalized() } else { Vec3::Z };
+        [
+            crate::det_math::canon_f32(su.x as f32),
+            crate::det_math::canon_f32(su.y as f32),
+            crate::det_math::canon_f32(su.z as f32),
+        ]
+    };
+    let mid_nrm = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+        let s = Vec3::new(
+            (a[0] as f64 + b[0] as f64) * 0.5,
+            (a[1] as f64 + b[1] as f64) * 0.5,
+            (a[2] as f64 + b[2] as f64) * 0.5,
+        );
+        let su = if s.len_sq() > 1e-24 { s.normalized() } else { Vec3::Z };
+        [
+            crate::det_math::canon_f32(su.x as f32),
+            crate::det_math::canon_f32(su.y as f32),
+            crate::det_math::canon_f32(su.z as f32),
+        ]
+    };
     for (fi, f) in mesh.faces.iter().enumerate() {
         let fp_idx = face_pt_base + fi;
         let k = f.verts.len();
         let has_uvs = f.uvs.len() == k;
+        let has_uvs2 = f.uvs2.len() == k;
+        let has_nrms = f.normals.len() == k;
         let has_cols = f.colors.len() == k;
         let uv_avg = if has_uvs {
             let inv_k = 1.0 / (k as f64);
@@ -1951,6 +1987,18 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
         } else {
             [0.0, 0.0]
         };
+        let uv2_avg = if has_uvs2 {
+            let inv_k = 1.0 / (k as f64);
+            let su: f64 = f.uvs2.iter().map(|u| u[0] as f64).sum();
+            let sv: f64 = f.uvs2.iter().map(|u| u[1] as f64).sum();
+            [
+                crate::det_math::canon_f32((su * inv_k) as f32),
+                crate::det_math::canon_f32((sv * inv_k) as f32),
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let nrm_avg = if has_nrms { avg_nrm(&f.normals) } else { [0.0, 0.0, 1.0] };
         let col_avg = if has_cols {
             crate::mesh::avg_attr4(crate::mesh::CustomAttrKind::Vec4, &f.colors)
         } else {
@@ -1979,10 +2027,21 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             let Ok(idx_prev) = edge_keys.binary_search(&k_prev) else { continue };
             let e_next = edge_pt_base + idx_next;
             let e_prev = edge_pt_base + idx_prev;
+            if !mesh.sharp_edges.is_empty() {
+                if mesh.sharp_edges.binary_search(&edge_key(v_curr, v_next)).is_ok() {
+                    out.sharp_edges.push(edge_key(v_curr, e_next));
+                    out.sharp_edges.push(edge_key(e_next, v_next));
+                }
+                if mesh.sharp_edges.binary_search(&edge_key(v_prev, v_curr)).is_ok() {
+                    out.sharp_edges.push(edge_key(v_prev, e_prev));
+                    out.sharp_edges.push(edge_key(e_prev, v_curr));
+                }
+            }
             let mut nf = Face::new(smallvec![v_curr, e_next, fp_idx, e_prev], f.lineage, op_id);
             nf.tags = f.tags.clone();
             nf.mat_id = f.mat_id;
             nf.crease_encode = f.crease_encode;
+            nf.slot = f.slot.clone();
             if has_uvs {
                 let u_c = f.uvs[ci];
                 let u_n = f.uvs[ci_next];
@@ -1998,6 +2057,34 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
                         crate::det_math::canon_f32((u_p[0] + u_c[0]) * 0.5),
                         crate::det_math::canon_f32((u_p[1] + u_c[1]) * 0.5),
                     ],
+                ];
+            }
+            if has_uvs2 {
+                let u_c = f.uvs2[ci];
+                let u_n = f.uvs2[ci_next];
+                let u_p = f.uvs2[ci_prev];
+                nf.uvs2 = vec![
+                    u_c,
+                    [
+                        crate::det_math::canon_f32((u_c[0] + u_n[0]) * 0.5),
+                        crate::det_math::canon_f32((u_c[1] + u_n[1]) * 0.5),
+                    ],
+                    uv2_avg,
+                    [
+                        crate::det_math::canon_f32((u_p[0] + u_c[0]) * 0.5),
+                        crate::det_math::canon_f32((u_p[1] + u_c[1]) * 0.5),
+                    ],
+                ];
+            }
+            if has_nrms {
+                let n_c = f.normals[ci];
+                let n_n = f.normals[ci_next];
+                let n_p = f.normals[ci_prev];
+                nf.normals = vec![
+                    n_c,
+                    mid_nrm(n_c, n_n),
+                    nrm_avg,
+                    mid_nrm(n_p, n_c),
                 ];
             }
             if has_cols {
@@ -2036,6 +2123,10 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             }
             out.faces.push(nf);
         }
+    }
+    if !out.sharp_edges.is_empty() {
+        out.sharp_edges.sort_unstable();
+        out.sharp_edges.dedup();
     }
     out.custom_attrs = out_attrs;
     out
@@ -2256,15 +2347,51 @@ pub fn array_radial(
     array_radial_ex(mesh, count, 0.0, 'z', union_all, op_id)
 }
 
+/// Options controlling `--strict`-safe QEM mesh decimation.
+#[derive(Debug, Clone, Copy)]
+pub struct DecimateOptions {
+    /// Reject collapses that introduce local 1-ring self-intersections and step back to the
+    /// lowest-face valid snapshot if full target reduction cannot stay manifold/intersection-free.
+    pub strict: bool,
+    /// Add QEM seam constraint planes/penalties along sharp dihedral creases, explicit `sharp_edges`,
+    /// and material/slot boundaries.
+    pub preserve_creases: bool,
+    /// Add QEM seam constraint planes/penalties along `TEXCOORD_0` / `TEXCOORD_1` seams.
+    pub preserve_uv: bool,
+}
+
+impl Default for DecimateOptions {
+    fn default() -> Self {
+        Self {
+            strict: true,
+            preserve_creases: true,
+            preserve_uv: true,
+        }
+    }
+}
+
 /// Topology-preserving Quadric Error Metric (QEM) mesh decimation with Edelsbrunner Link-Condition.
 /// Reduces face count toward `target_ratio` (in `(0.05..=1.0]`) or `target_faces` while keeping
-/// watertight manifold solids watertight (`NM=0`) and preventing normal flips.
+/// watertight manifold solids watertight (`NM=0`) and preventing normal flips and self-intersections.
 pub fn decimate_mesh(
     mesh: &PolyMesh,
     target_ratio: f64,
     target_faces: Option<usize>,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
+    decimate_mesh_with_opts(mesh, target_ratio, target_faces, DecimateOptions::default(), op_id)
+        .map(|(m, _)| m)
+}
+
+/// Full `--strict`-safe QEM decimation returning `(result_mesh, optional_warning)`.
+pub fn decimate_mesh_with_opts(
+    mesh: &PolyMesh,
+    target_ratio: f64,
+    target_faces: Option<usize>,
+    opts: DecimateOptions,
+    op_id: u32,
+) -> Result<(PolyMesh, Option<String>), String> {
+    use crate::math::Aabb;
     use std::cmp::Ordering;
     use std::collections::BinaryHeap;
 
@@ -2273,6 +2400,8 @@ pub fn decimate_mesh(
     }
     let ratio = target_ratio.clamp(0.05, 1.0);
     let has_any_uvs = mesh.faces.iter().any(|f| f.uvs.len() == f.verts.len() && !f.uvs.is_empty());
+    let has_any_uvs2 = mesh.has_uvs2();
+    let has_any_nrms = mesh.has_explicit_normals();
     let has_any_cols = mesh.has_vertex_colors();
     let attr_keys: Vec<(String, crate::mesh::CustomAttrKind)> = mesh
         .custom_attrs
@@ -2281,13 +2410,29 @@ pub fn decimate_mesh(
         .collect();
     let n_attrs = attr_keys.len();
 
-    // Triangulate into working mesh carrying per-corner UVs, COLOR_0, and custom attributes
+    #[derive(Clone)]
+    struct WorkTri {
+        v: [usize; 3],
+        mat_id: u16,
+        crease_encode: u16,
+        slot: Option<String>,
+        tags: SmallVec<[String; 2]>,
+        uvs: [[f32; 2]; 3],
+        uvs2: [[f32; 2]; 3],
+        nrms: [[f32; 3]; 3],
+        cols: [[f32; 4]; 3],
+        attrs: Vec<[[f32; 4]; 3]>,
+        orig_n: Vec3,
+    }
+
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    #[allow(clippy::type_complexity)]
-    let mut tris: Vec<([usize; 3], u16, u16, SmallVec<[String; 2]>, [[f32; 2]; 3], [[f32; 4]; 3], Vec<[[f32; 4]; 3]>)> = Vec::new();
+    let mut tris: Vec<WorkTri> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let f_has_uv = f.uvs.len() == f.verts.len();
+        let f_has_uv2 = f.uvs2.len() == f.verts.len();
+        let f_has_nrm = f.normals.len() == f.verts.len();
         let f_has_col = f.colors.len() == f.verts.len();
+        let fn_raw = mesh.face_normal(fi);
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
             let tri = [f.verts[ca], f.verts[cb], f.verts[cc]];
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
@@ -2295,6 +2440,18 @@ pub fn decimate_mesh(
                     [f.uvs[ca], f.uvs[cb], f.uvs[cc]]
                 } else {
                     [[0.0, 0.0]; 3]
+                };
+                let tri_uv2 = if has_any_uvs2 && f_has_uv2 {
+                    [f.uvs2[ca], f.uvs2[cb], f.uvs2[cc]]
+                } else {
+                    [[0.0, 0.0]; 3]
+                };
+                let tri_nrm = if has_any_nrms && f_has_nrm {
+                    [f.normals[ca], f.normals[cb], f.normals[cc]]
+                } else if has_any_nrms {
+                    [[fn_raw.x as f32, fn_raw.y as f32, fn_raw.z as f32]; 3]
+                } else {
+                    [[0.0, 0.0, 1.0]; 3]
                 };
                 let tri_col = if has_any_cols && f_has_col {
                     [f.colors[ca], f.colors[cb], f.colors[cc]]
@@ -2315,7 +2472,24 @@ pub fn decimate_mesh(
                         tri_attrs.push([dv; 3]);
                     }
                 }
-                tris.push((tri, f.mat_id, f.crease_encode, f.tags.clone(), tri_uv, tri_col, tri_attrs));
+                let p0 = verts[tri[0]];
+                let p1 = verts[tri[1]];
+                let p2 = verts[tri[2]];
+                let cr = (p1 - p0).cross(p2 - p0);
+                let orig_n = if cr.len_sq() > 1e-24 { cr.normalized() } else { fn_raw };
+                tris.push(WorkTri {
+                    v: tri,
+                    mat_id: f.mat_id,
+                    crease_encode: f.crease_encode,
+                    slot: f.slot.clone(),
+                    tags: f.tags.clone(),
+                    uvs: tri_uv,
+                    uvs2: tri_uv2,
+                    nrms: tri_nrm,
+                    cols: tri_col,
+                    attrs: tri_attrs,
+                    orig_n,
+                });
             }
         }
     }
@@ -2324,8 +2498,92 @@ pub fn decimate_mesh(
         .map(|tf| tf.max(4))
         .unwrap_or_else(|| ((orig_tris as f64) * ratio).round().max(4.0) as usize);
     if orig_tris <= goal {
-        return Ok(mesh.clone());
+        return Ok((mesh.clone(), None));
     }
+
+    let global_bb = mesh.aabb();
+    let mesh_scale = if global_bb.is_valid() {
+        global_bb.size().x.max(global_bb.size().y).max(global_bb.size().z).max(1e-9)
+    } else {
+        1.0
+    };
+    let aabb_eps = 1e-6 * mesh_scale;
+    let min_area2 = (1e-11 * mesh_scale * mesh_scale).max(1e-28);
+
+    // Helper: materialize current live state into a clean PolyMesh.
+    let build_mesh = |verts: &[Vec3], tris: &[WorkTri], alive_tri: &[bool]| -> PolyMesh {
+        let mut out = PolyMesh::new();
+        out.materials = mesh.materials.clone();
+        out.smooth_angle_deg = mesh.smooth_angle_deg;
+        out.weighted_normals = mesh.weighted_normals;
+        out.copy_flags_from(mesh);
+        out.intents = mesh.intents.clone();
+        out.tip_frames = mesh.tip_frames.clone();
+        let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
+            .iter()
+            .map(|(k, kind)| (k.clone(), crate::mesh::CustomAttr { kind: *kind, corners: Vec::new() }))
+            .collect();
+        let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
+        for (ti, wt) in tris.iter().enumerate() {
+            if !alive_tri[ti] { continue; }
+            let mut nv = SmallVec::<[usize; 4]>::new();
+            for &vi in &wt.v {
+                let mapped = match remap[vi] {
+                    Some(id) => id,
+                    None => {
+                        let id = out.add_vert(verts[vi]);
+                        remap[vi] = Some(id);
+                        id
+                    }
+                };
+                nv.push(mapped);
+            }
+            let fi = out.add_face(nv, op_id, None);
+            out.faces[fi].mat_id = wt.mat_id;
+            out.faces[fi].crease_encode = wt.crease_encode;
+            out.faces[fi].slot = wt.slot.clone();
+            out.faces[fi].tags = wt.tags.clone();
+            if has_any_uvs {
+                out.faces[fi].uvs = wt.uvs.to_vec();
+            }
+            if has_any_uvs2 {
+                out.faces[fi].uvs2 = wt.uvs2.to_vec();
+            }
+            if has_any_nrms {
+                out.faces[fi].normals = wt.nrms.to_vec();
+            }
+            if has_any_cols {
+                out.faces[fi].colors = wt.cols.to_vec();
+            }
+            for (ai, (name, _)) in attr_keys.iter().enumerate() {
+                out_attrs.get_mut(name).unwrap().corners.push(wt.attrs[ai].to_vec());
+            }
+        }
+        out.custom_attrs = out_attrs;
+        out.ensure_outward_winding();
+        out
+    };
+
+    let input_inv = if opts.strict {
+        Some(MeshInvariants::compute(mesh))
+    } else {
+        None
+    };
+    let is_strict_valid = |m: &PolyMesh, orig_inv: &MeshInvariants| -> bool {
+        let inv = MeshInvariants::compute(m);
+        if orig_inv.watertight && (!inv.watertight || !inv.consistent_winding || inv.non_manifold_edges > 0 || inv.boundary_edges > 0) {
+            return false;
+        }
+        if inv.nan_verts > 0 || inv.has_negligible_volume() {
+            return false;
+        }
+        if m.allow_overlap {
+            !crate::boolean::has_intra_component_self_intersections(m)
+        } else {
+            let (ov, si) = crate::boolean::check_overlap_and_self(m, inv.components);
+            !ov && !si
+        }
+    };
 
     // Per-vertex 4x4 symmetric Quadric Error Matrix stored as 10 upper-triangular floats
     #[derive(Clone, Copy, Default)]
@@ -2356,24 +2614,257 @@ pub fn decimate_mesh(
     let mut alive_tri = vec![true; tris.len()];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _, _, _, _, _)) in tris.iter().enumerate() {
-        let p0 = verts[t[0]];
-        let p1 = verts[t[1]];
-        let p2 = verts[t[2]];
+    for (ti, wt) in tris.iter().enumerate() {
+        let p0 = verts[wt.v[0]];
+        let p1 = verts[wt.v[1]];
+        let p2 = verts[wt.v[2]];
         let cr = (p1 - p0).cross(p2 - p0);
         let area2 = cr.len();
         if area2 > 1e-12 {
             let n = cr / area2;
             let w_sqrt = (area2 * 0.5).sqrt().max(1e-4);
             let d = -n.dot(p0);
-            for &vi in t {
+            for &vi in &wt.v {
                 quadrics[vi].add_plane(n.x * w_sqrt, n.y * w_sqrt, n.z * w_sqrt, d * w_sqrt);
             }
         }
-        for &vi in t {
+        for &vi in &wt.v {
             v_tris[vi].push(ti);
         }
     }
+
+    // Build edge-to-triangle incidence list deterministically to inject QEM seam/feature planes.
+    let mut edge_inc: Vec<(u64, usize)> = Vec::with_capacity(tris.len() * 3);
+    for (ti, wt) in tris.iter().enumerate() {
+        for &(a, b) in &[(wt.v[0], wt.v[1]), (wt.v[1], wt.v[2]), (wt.v[2], wt.v[0])] {
+            let (u, v) = if a < b { (a, b) } else { (b, a) };
+            edge_inc.push((((u as u64) << 32) | (v as u64), ti));
+        }
+    }
+    crate::det_math::sort_u64_usize(&mut edge_inc);
+
+    let mut sharp_edge_list = mesh.sharp_edges.clone();
+    if !sharp_edge_list.is_empty() {
+        sharp_edge_list.sort_unstable();
+        sharp_edge_list.dedup();
+    }
+    let mut vert_seam_weight = vec![0.0f64; verts.len()];
+    let mut vert_protected_cnt = vec![0u16; verts.len()];
+    let mut edge_keys: Vec<u64> = Vec::with_capacity(edge_inc.len() / 2 + 1);
+    let mut ei = 0usize;
+    let default_crease_cos = crate::det_math::cos(crate::det_math::to_radians(
+        mesh.smooth_angle_deg.unwrap_or(35.0).clamp(10.0, 170.0),
+    ));
+    let mut protected_edges: Vec<(u64, f64)> = Vec::new();
+    while ei < edge_inc.len() {
+        let ek = edge_inc[ei].0;
+        let mut ej = ei + 1;
+        while ej < edge_inc.len() && edge_inc[ej].0 == ek {
+            ej += 1;
+        }
+        let u = (ek >> 32) as usize;
+        let v = (ek & 0xffff_ffff) as usize;
+        edge_keys.push(ek);
+        let run = ej - ei;
+        let mut seam_w = 0.0f64;
+        if run != 2 {
+            seam_w = seam_w.max(100.0);
+        } else {
+            let t0 = &tris[edge_inc[ei].1];
+            let t1 = &tris[edge_inc[ei + 1].1];
+            if opts.preserve_creases {
+                let explicit_s = !sharp_edge_list.is_empty()
+                    && sharp_edge_list.binary_search(&edge_key(u, v)).is_ok();
+                let mat_diff = t0.mat_id != t1.mat_id || t0.slot != t1.slot;
+                let sharp_dih = t0.orig_n.dot(t1.orig_n) < default_crease_cos;
+                if explicit_s || mat_diff || sharp_dih {
+                    seam_w = seam_w.max(if explicit_s || mat_diff { 40.0 } else { 18.0 });
+                }
+            }
+            if opts.preserve_uv && (has_any_uvs || has_any_uvs2) {
+                let u0 = t0.v.iter().position(|&x| x == u).unwrap();
+                let v0 = t0.v.iter().position(|&x| x == v).unwrap();
+                let u1 = t1.v.iter().position(|&x| x == u).unwrap();
+                let v1 = t1.v.iter().position(|&x| x == v).unwrap();
+                let uv_disc = has_any_uvs
+                    && (((t0.uvs[u0][0] - t1.uvs[u1][0]).abs() > 1e-4)
+                        || ((t0.uvs[u0][1] - t1.uvs[u1][1]).abs() > 1e-4)
+                        || ((t0.uvs[v0][0] - t1.uvs[v1][0]).abs() > 1e-4)
+                        || ((t0.uvs[v0][1] - t1.uvs[v1][1]).abs() > 1e-4));
+                let uv2_disc = has_any_uvs2
+                    && (((t0.uvs2[u0][0] - t1.uvs2[u1][0]).abs() > 1e-4)
+                        || ((t0.uvs2[u0][1] - t1.uvs2[u1][1]).abs() > 1e-4)
+                        || ((t0.uvs2[v0][0] - t1.uvs2[v1][0]).abs() > 1e-4)
+                        || ((t0.uvs2[v0][1] - t1.uvs2[v1][1]).abs() > 1e-4));
+                if uv_disc || uv2_disc {
+                    seam_w = seam_w.max(25.0);
+                }
+            }
+            if has_any_cols {
+                let u0 = t0.v.iter().position(|&x| x == u).unwrap();
+                let v0 = t0.v.iter().position(|&x| x == v).unwrap();
+                let u1 = t1.v.iter().position(|&x| x == u).unwrap();
+                let v1 = t1.v.iter().position(|&x| x == v).unwrap();
+                let col_d = |a: [f32; 4], b: [f32; 4]| -> f64 {
+                    let mut s = 0.0f64;
+                    for c in 0..4 {
+                        let d = a[c] as f64 - b[c] as f64;
+                        s += d * d;
+                    }
+                    s
+                };
+                if col_d(t0.cols[u0], t1.cols[u1]) > 1e-4 || col_d(t0.cols[v0], t1.cols[v1]) > 1e-4 {
+                    seam_w = seam_w.max(22.0);
+                }
+            }
+        }
+        if seam_w > 0.0 {
+            protected_edges.push((ek, seam_w));
+            vert_seam_weight[u] = vert_seam_weight[u].max(seam_w);
+            vert_seam_weight[v] = vert_seam_weight[v].max(seam_w);
+            vert_protected_cnt[u] = vert_protected_cnt[u].saturating_add(1);
+            vert_protected_cnt[v] = vert_protected_cnt[v].saturating_add(1);
+            let e_dir = verts[v] - verts[u];
+            let el = e_dir.len();
+            if el > 1e-12 {
+                let w_sqrt = (seam_w * el).sqrt();
+                for &(_, ti) in &edge_inc[ei..ej] {
+                    let p_n = tris[ti].orig_n.cross(e_dir);
+                    let pl = p_n.len();
+                    if pl > 1e-12 {
+                        let nu = p_n / pl;
+                        let d = -nu.dot(verts[u]);
+                        quadrics[u].add_plane(nu.x * w_sqrt, nu.y * w_sqrt, nu.z * w_sqrt, d * w_sqrt);
+                        quadrics[v].add_plane(nu.x * w_sqrt, nu.y * w_sqrt, nu.z * w_sqrt, d * w_sqrt);
+                    }
+                }
+            }
+        }
+        ei = ej;
+    }
+
+    // Flat deterministic 3D spatial grid for fast 1-ring self-intersection broad-phase (zero HashMaps).
+    struct SpatialTriGrid {
+        min: Vec3,
+        inv_cell: Vec3,
+        gx: usize,
+        gy: usize,
+        gz: usize,
+        cells: Vec<SmallVec<[u32; 8]>>,
+        tri_range: Vec<([usize; 3], [usize; 3])>,
+        tri_aabb: Vec<Aabb>,
+        stamp: Vec<u32>,
+        cur_stamp: u32,
+    }
+    impl SpatialTriGrid {
+        fn new(bb: Aabb, verts: &[Vec3], tris: &[WorkTri]) -> Self {
+            let n = tris.len();
+            let g = (n as f64).cbrt().round().clamp(8.0, 28.0) as usize;
+            let sz = bb.size();
+            let pad = Vec3::splat(sz.x.max(sz.y).max(sz.z).max(1e-6) * 0.02);
+            let mn = bb.min - pad;
+            let mx = bb.max + pad;
+            let span = (mx - mn).max(Vec3::splat(1e-6));
+            let inv_cell = Vec3::new(g as f64 / span.x, g as f64 / span.y, g as f64 / span.z);
+            let mut grid = Self {
+                min: mn,
+                inv_cell,
+                gx: g,
+                gy: g,
+                gz: g,
+                cells: vec![SmallVec::new(); g * g * g],
+                tri_range: vec![([0; 3], [0; 3]); n],
+                tri_aabb: vec![Aabb::empty(); n],
+                stamp: vec![0; n],
+                cur_stamp: 1,
+            };
+            for (ti, wt) in tris.iter().enumerate() {
+                let p0 = verts[wt.v[0]];
+                let p1 = verts[wt.v[1]];
+                let p2 = verts[wt.v[2]];
+                let tbb = Aabb {
+                    min: p0.min(p1).min(p2),
+                    max: p0.max(p1).max(p2),
+                };
+                grid.insert(ti, tbb);
+            }
+            grid
+        }
+        fn cell_coords(&self, p: Vec3) -> [usize; 3] {
+            let cx = (((p.x - self.min.x) * self.inv_cell.x).floor() as isize).clamp(0, self.gx as isize - 1) as usize;
+            let cy = (((p.y - self.min.y) * self.inv_cell.y).floor() as isize).clamp(0, self.gy as isize - 1) as usize;
+            let cz = (((p.z - self.min.z) * self.inv_cell.z).floor() as isize).clamp(0, self.gz as isize - 1) as usize;
+            [cx, cy, cz]
+        }
+        fn flat(&self, x: usize, y: usize, z: usize) -> usize {
+            (z * self.gy + y) * self.gx + x
+        }
+        fn insert(&mut self, ti: usize, bb: Aabb) {
+            let lo = self.cell_coords(bb.min);
+            let hi = self.cell_coords(bb.max);
+            self.tri_aabb[ti] = bb;
+            self.tri_range[ti] = (lo, hi);
+            let ti32 = ti as u32;
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        let idx = self.flat(x, y, z);
+                        self.cells[idx].push(ti32);
+                    }
+                }
+            }
+        }
+        fn remove(&mut self, ti: usize) {
+            let (lo, hi) = self.tri_range[ti];
+            let ti32 = ti as u32;
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        let idx = self.flat(x, y, z);
+                        let cell = &mut self.cells[idx];
+                        if let Some(pos) = cell.iter().position(|&id| id == ti32) {
+                            cell.swap_remove(pos);
+                        }
+                    }
+                }
+            }
+        }
+        fn query_aabb(&mut self, bb: &Aabb, eps: f64, out: &mut Vec<usize>) {
+            out.clear();
+            self.cur_stamp = self.cur_stamp.wrapping_add(1);
+            if self.cur_stamp == 0 {
+                self.stamp.fill(0);
+                self.cur_stamp = 1;
+            }
+            let st = self.cur_stamp;
+            let qmin = bb.min - Vec3::splat(eps);
+            let qmax = bb.max + Vec3::splat(eps);
+            let lo = self.cell_coords(qmin);
+            let hi = self.cell_coords(qmax);
+            for z in lo[2]..=hi[2] {
+                for y in lo[1]..=hi[1] {
+                    for x in lo[0]..=hi[0] {
+                        let idx = self.flat(x, y, z);
+                        for &ti32 in &self.cells[idx] {
+                            let ti = ti32 as usize;
+                            if self.stamp[ti] != st {
+                                self.stamp[ti] = st;
+                                if self.tri_aabb[ti].overlaps(bb, eps) {
+                                    out.push(ti);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut grid_opt = if opts.strict && global_bb.is_valid() {
+        Some(SpatialTriGrid::new(global_bb, &verts, &tris))
+    } else {
+        None
+    };
 
     #[derive(Clone, Copy)]
     struct EdgeItem {
@@ -2399,7 +2890,13 @@ pub fn decimate_mesh(
 
     let qem_aabb_pad: f64 = 0.25;
     let qem_det_eps: f64 = 1e-8;
-    let eval_edge = |u: usize, v: usize, verts: &[Vec3], quadrics: &[Quadric]| -> (f64, Vec3) {
+    let eval_edge = |u: usize,
+                     v: usize,
+                     verts: &[Vec3],
+                     quadrics: &[Quadric],
+                     vert_protected_cnt: &[u16],
+                     vert_seam_weight: &[f64]|
+     -> (f64, Vec3) {
         let q = quadrics[u].add(&quadrics[v]);
         let pu = verts[u];
         let pv = verts[v];
@@ -2442,32 +2939,67 @@ pub fn decimate_mesh(
                 }
             }
         }
-        let len_pen = (pu - pv).len_sq() * 1e-10;
-        (best.0 + len_pen, best.1)
+        // Prefer seam endpoints when collapsing across or along a protected crease/UV/color corner.
+        let ek = ((u.min(v) as u64) << 32) | (u.max(v) as u64);
+        let on_prot = protected_edges
+            .binary_search_by_key(&ek, |&(k, _)| k)
+            .ok()
+            .map(|idx| protected_edges[idx].1)
+            .unwrap_or(0.0);
+        let u_prot = vert_protected_cnt[u] > 0;
+        let v_prot = vert_protected_cnt[v] > 0;
+        if u_prot && !v_prot {
+            best = (q.eval(pu), pu);
+        } else if v_prot && !u_prot {
+            best = (q.eval(pv), pv);
+        } else if vert_protected_cnt[u] >= 3 && vert_protected_cnt[v] < 3 {
+            best = (q.eval(pu), pu);
+        } else if vert_protected_cnt[v] >= 3 && vert_protected_cnt[u] < 3 {
+            best = (q.eval(pv), pv);
+        }
+        let elen2 = (pu - pv).len_sq();
+        let seam_cost_pen = if on_prot > 0.0 {
+            on_prot * elen2 * 1e-2
+        } else if u_prot != v_prot {
+            vert_seam_weight[u].max(vert_seam_weight[v]) * elen2 * 5e-3
+        } else {
+            0.0
+        };
+        let len_pen = elen2 * 1e-10;
+        (best.0 + seam_cost_pen + len_pen, best.1)
     };
 
     let mut vert_ver = vec![0u32; verts.len()];
-    let mut edge_keys: Vec<u64> = Vec::with_capacity(tris.len() * 3);
-    let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
-
-    for (t, _, _, _, _, _, _) in &tris {
-        for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            let (u, v) = if a < b { (a, b) } else { (b, a) };
-            edge_keys.push(((u as u64) << 32) | (v as u64));
-        }
-    }
-    crate::det_math::sort_u64_slice(&mut edge_keys);
-    edge_keys.dedup();
+    let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(edge_keys.len());
     for ek in edge_keys {
         let u = (ek >> 32) as usize;
         let v = (ek & 0xffff_ffff) as usize;
-        let (cost, best_pt) = eval_edge(u, v, &verts, &quadrics);
+        let (cost, best_pt) = eval_edge(u, v, &verts, &quadrics, &vert_protected_cnt, &vert_seam_weight);
         heap.push(EdgeItem { cost, u, v, ver_u: 0, ver_v: 0, best_pt });
     }
+
+    // Track up to 6 bounded snapshots along reduction trajectory for strict step-back recovery.
+    let mut snapshots: Vec<(usize, Vec<Vec3>, Vec<WorkTri>, Vec<bool>)> = Vec::new();
+    let total_drop = orig_tris.saturating_sub(goal).max(1);
+    let snap_step = (total_drop / 5).max(1);
+    let mut next_snap_at = orig_tris.saturating_sub(snap_step);
+    if opts.strict {
+        snapshots.push((orig_tris, verts.clone(), tris.clone(), alive_tri.clone()));
+    }
+
+    let tri_compactness = |a: Vec3, b: Vec3, c: Vec3| -> f64 {
+        let area2 = (b - a).cross(c - a).len();
+        let p2 = (b - a).len_sq() + (c - b).len_sq() + (a - c).len_sq();
+        if p2 > 1e-24 { 1.732_050_807_568_877_2 * area2 / p2 } else { 0.0 }
+    };
 
     let mut live_count = orig_tris;
     let mut nbrs_u: Vec<usize> = Vec::with_capacity(16);
     let mut nbrs_v: Vec<usize> = Vec::with_capacity(16);
+    let mut ring_tris: Vec<usize> = Vec::with_capacity(32);
+    let mut grid_cands: Vec<usize> = Vec::with_capacity(64);
+    let mut ring_flags = vec![false; tris.len()];
+    let mut rejected_strict = 0usize;
 
     while live_count > goal {
         let Some(item) = heap.pop() else { break };
@@ -2482,9 +3014,10 @@ pub fn decimate_mesh(
         let mut shared_tris = 0usize;
         for &ti in &v_tris[u] {
             if !alive_tri[ti] { continue; }
-            let t = tris[ti].0;
-            let has_v = t[0] == v || t[1] == v || t[2] == v;
-            if has_v { shared_tris += 1; }
+            let t = tris[ti].v;
+            if t[0] == v || t[1] == v || t[2] == v {
+                shared_tris += 1;
+            }
             for &w in &t {
                 if w != u && !nbrs_u.contains(&w) { nbrs_u.push(w); }
             }
@@ -2495,7 +3028,7 @@ pub fn decimate_mesh(
         }
         for &ti in &v_tris[v] {
             if !alive_tri[ti] { continue; }
-            for &w in &tris[ti].0 {
+            for &w in &tris[ti].v {
                 if w != v && !nbrs_v.contains(&w) { nbrs_v.push(w); }
             }
         }
@@ -2506,33 +3039,141 @@ pub fn decimate_mesh(
             continue;
         }
 
-        // Normal-flip & degeneracy check on all surviving incident triangles
-        let new_p = item.best_pt;
-        let mut bad = false;
+        ring_tris.clear();
         for &ti in v_tris[u].iter().chain(v_tris[v].iter()) {
             if !alive_tri[ti] { continue; }
-            let t = tris[ti].0;
+            let t = tris[ti].v;
             if (t[0] == u || t[1] == u || t[2] == u) && (t[0] == v || t[1] == v || t[2] == v) {
-                continue; // collapsed triangle
+                continue;
             }
-            let old_n = (verts[t[1]] - verts[t[0]]).cross(verts[t[2]] - verts[t[0]]);
-            let old_l = old_n.len();
-            if old_l < 1e-12 { continue; }
-            let p0 = if t[0] == u || t[0] == v { new_p } else { verts[t[0]] };
-            let p1 = if t[1] == u || t[1] == v { new_p } else { verts[t[1]] };
-            let p2 = if t[2] == u || t[2] == v { new_p } else { verts[t[2]] };
-            let new_n = (p1 - p0).cross(p2 - p0);
-            let new_l = new_n.len();
-            if new_l < 1e-12 || (old_n.dot(new_n) / (old_l * new_l)) < 0.25 {
-                bad = true;
-                break;
+            if !ring_flags[ti] {
+                ring_flags[ti] = true;
+                ring_tris.push(ti);
             }
-        }
-        if bad {
-            continue;
         }
 
-        // Interpolate per-corner UVs / COLOR_0 / custom attributes across the collapsed edge (u, v) -> new_p
+        // Test candidate collapse points: QEM optimal point first, then midpoint, u, v.
+        let pu = verts[u];
+        let pv = verts[v];
+        let pm = (pu + pv) * 0.5;
+        let cand_pts = [item.best_pt, pm, pu, pv];
+        let mut chosen_pt: Option<Vec3> = None;
+
+        for (ci, &new_p) in cand_pts.iter().enumerate() {
+            if ci > 0 && (new_p - cand_pts[0]).len_sq() < 1e-18 {
+                continue;
+            }
+            if !new_p.is_finite() {
+                continue;
+            }
+            // 1. Local normal-flip, drift, and degenerate sliver check
+            let mut bad = false;
+            for &ti in &ring_tris {
+                let wt = &tris[ti];
+                let t = wt.v;
+                let op0 = verts[t[0]];
+                let op1 = verts[t[1]];
+                let op2 = verts[t[2]];
+                let old_n = (op1 - op0).cross(op2 - op0);
+                let old_l = old_n.len();
+                let np0 = if t[0] == u || t[0] == v { new_p } else { op0 };
+                let np1 = if t[1] == u || t[1] == v { new_p } else { op1 };
+                let np2 = if t[2] == u || t[2] == v { new_p } else { op2 };
+                let new_n = (np1 - np0).cross(np2 - np0);
+                let new_l = new_n.len();
+                if new_l < min_area2 {
+                    bad = true;
+                    break;
+                }
+                if old_l >= 1e-12 {
+                    let dot_prev = old_n.dot(new_n) / (old_l * new_l);
+                    let dot_orig = wt.orig_n.dot(new_n / new_l);
+                    if dot_prev < 0.35 || dot_orig < 0.20 {
+                        bad = true;
+                        break;
+                    }
+                    let old_c = tri_compactness(op0, op1, op2);
+                    let new_c = tri_compactness(np0, np1, np2);
+                    if new_c < 0.04 && new_c < 0.5 * old_c {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            if bad {
+                continue;
+            }
+
+            // 2. Strict local 1-ring self-intersection check via spatial broad-phase + exact tri-tri test
+            if let Some(ref mut grid) = grid_opt {
+                let mut self_hit = false;
+                'ring_check: for (ri, &ti) in ring_tris.iter().enumerate() {
+                    let t = tris[ti].v;
+                    let ia = [
+                        if t[0] == v { u } else { t[0] },
+                        if t[1] == v { u } else { t[1] },
+                        if t[2] == v { u } else { t[2] },
+                    ];
+                    let va = [
+                        if ia[0] == u { new_p } else { verts[ia[0]] },
+                        if ia[1] == u { new_p } else { verts[ia[1]] },
+                        if ia[2] == u { new_p } else { verts[ia[2]] },
+                    ];
+                    let abb_a = Aabb {
+                        min: va[0].min(va[1]).min(va[2]),
+                        max: va[0].max(va[1]).max(va[2]),
+                    };
+                    for &tj in &ring_tris[(ri + 1)..] {
+                        let tb = tris[tj].v;
+                        let ib = [
+                            if tb[0] == v { u } else { tb[0] },
+                            if tb[1] == v { u } else { tb[1] },
+                            if tb[2] == v { u } else { tb[2] },
+                        ];
+                        let vb = [
+                            if ib[0] == u { new_p } else { verts[ib[0]] },
+                            if ib[1] == u { new_p } else { verts[ib[1]] },
+                            if ib[2] == u { new_p } else { verts[ib[2]] },
+                        ];
+                        if crate::boolean::tri_pair_self_intersects(va, ia, vb, ib, mesh_scale) {
+                            self_hit = true;
+                            break 'ring_check;
+                        }
+                    }
+                    grid.query_aabb(&abb_a, aabb_eps, &mut grid_cands);
+                    for &other_ti in &grid_cands {
+                        if !alive_tri[other_ti] || ring_flags[other_ti] {
+                            continue;
+                        }
+                        let tb = tris[other_ti].v;
+                        if (tb[0] == u || tb[1] == u || tb[2] == u) && (tb[0] == v || tb[1] == v || tb[2] == v) {
+                            continue;
+                        }
+                        let vb = [verts[tb[0]], verts[tb[1]], verts[tb[2]]];
+                        if crate::boolean::tri_pair_self_intersects(va, ia, vb, tb, mesh_scale) {
+                            self_hit = true;
+                            break 'ring_check;
+                        }
+                    }
+                }
+                if self_hit {
+                    rejected_strict += 1;
+                    continue;
+                }
+            }
+
+            chosen_pt = Some(new_p);
+            break;
+        }
+
+        for &ti in &ring_tris {
+            ring_flags[ti] = false;
+        }
+        let Some(new_p) = chosen_pt else {
+            continue;
+        };
+
+        // Per-wedge attribute interpolation across the collapsed edge (u, v) -> new_p
         let edge_vec = verts[v] - verts[u];
         let edge_len2 = edge_vec.len_sq();
         let alpha = if edge_len2 > 1e-24 {
@@ -2540,107 +3181,209 @@ pub fn decimate_mesh(
         } else {
             0.5
         };
-        let mut shared_uv_u = None;
-        let mut shared_uv_v = None;
-        let mut shared_col_u = None;
-        let mut shared_col_v = None;
-        let mut shared_attr_u: Vec<Option<[f32; 4]>> = vec![None; n_attrs];
-        let mut shared_attr_v: Vec<Option<[f32; 4]>> = vec![None; n_attrs];
-        if has_any_uvs || has_any_cols || n_attrs > 0 {
-            for &ti in &v_tris[u] {
-                if !alive_tri[ti] { continue; }
-                let (t, _, _, _, ref tuv, ref tcol, ref tat) = tris[ti];
-                if let (Some(iu), Some(iv)) = (t.iter().position(|&x| x == u), t.iter().position(|&x| x == v)) {
-                    if shared_uv_u.is_none() {
-                        shared_uv_u = Some(tuv[iu]);
-                        shared_uv_v = Some(tuv[iv]);
-                        shared_col_u = Some(tcol[iu]);
-                        shared_col_v = Some(tcol[iv]);
-                        for ai in 0..n_attrs {
-                            shared_attr_u[ai] = Some(tat[ai][iu]);
-                            shared_attr_v[ai] = Some(tat[ai][iv]);
-                        }
-                    }
+
+        let mut shared_samples: SmallVec<[usize; 2]> = SmallVec::new();
+        for &ti in &v_tris[u] {
+            if !alive_tri[ti] { continue; }
+            let t = tris[ti].v;
+            if t[0] == v || t[1] == v || t[2] == v {
+                shared_samples.push(ti);
+            }
+        }
+        let interp_uv2 = |a: [f32; 2], b: [f32; 2]| -> [f32; 2] {
+            [
+                crate::det_math::canon_f32((a[0] as f64 * (1.0 - alpha) + b[0] as f64 * alpha) as f32),
+                crate::det_math::canon_f32((a[1] as f64 * (1.0 - alpha) + b[1] as f64 * alpha) as f32),
+            ]
+        };
+        let interp_nrm3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            let n = Vec3::new(
+                a[0] as f64 * (1.0 - alpha) + b[0] as f64 * alpha,
+                a[1] as f64 * (1.0 - alpha) + b[1] as f64 * alpha,
+                a[2] as f64 * (1.0 - alpha) + b[2] as f64 * alpha,
+            );
+            let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+            [
+                crate::det_math::canon_f32(nu.x as f32),
+                crate::det_math::canon_f32(nu.y as f32),
+                crate::det_math::canon_f32(nu.z as f32),
+            ]
+        };
+        #[derive(Clone)]
+        struct WedgeSample {
+            mat_id: u16,
+            slot: Option<String>,
+            uv_u: [f32; 2],
+            uv_v: [f32; 2],
+            uv2_u: [f32; 2],
+            uv2_v: [f32; 2],
+            nrm_u: [f32; 3],
+            nrm_v: [f32; 3],
+            col_u: [f32; 4],
+            col_v: [f32; 4],
+            attr_u: Vec<[f32; 4]>,
+            attr_v: Vec<[f32; 4]>,
+        }
+        let mut wedges: SmallVec<[WedgeSample; 2]> = SmallVec::new();
+        for &sti in &shared_samples {
+            let wt = &tris[sti];
+            if let (Some(iu), Some(iv)) = (
+                wt.v.iter().position(|&x| x == u),
+                wt.v.iter().position(|&x| x == v),
+            ) {
+                wedges.push(WedgeSample {
+                    mat_id: wt.mat_id,
+                    slot: wt.slot.clone(),
+                    uv_u: wt.uvs[iu],
+                    uv_v: wt.uvs[iv],
+                    uv2_u: wt.uvs2[iu],
+                    uv2_v: wt.uvs2[iv],
+                    nrm_u: wt.nrms[iu],
+                    nrm_v: wt.nrms[iv],
+                    col_u: wt.cols[iu],
+                    col_v: wt.cols[iv],
+                    attr_u: wt.attrs.iter().map(|a| a[iu]).collect(),
+                    attr_v: wt.attrs.iter().map(|a| a[iv]).collect(),
+                });
+            }
+        }
+        let pick_wedge = |wt: &WorkTri, slot_i: usize, is_v: bool| -> Option<&WedgeSample> {
+            if wedges.is_empty() {
+                return None;
+            }
+            if wedges.len() == 1 {
+                return Some(&wedges[0]);
+            }
+            let cur_uv = wt.uvs[slot_i];
+            let cur_uv2 = wt.uvs2[slot_i];
+            let cur_col = wt.cols[slot_i];
+            let mut best_w = 0usize;
+            let mut best_d = f64::INFINITY;
+            for (wi, w) in wedges.iter().enumerate() {
+                let mut d = if w.mat_id == wt.mat_id && w.slot == wt.slot { 0.0 } else { 10.0 };
+                if has_any_uvs {
+                    let ref_uv = if is_v { w.uv_v } else { w.uv_u };
+                    d += ((cur_uv[0] - ref_uv[0]).abs() + (cur_uv[1] - ref_uv[1]).abs()) as f64;
                 }
+                if has_any_uvs2 {
+                    let ref_uv2 = if is_v { w.uv2_v } else { w.uv2_u };
+                    d += ((cur_uv2[0] - ref_uv2[0]).abs() + (cur_uv2[1] - ref_uv2[1]).abs()) as f64;
+                }
+                if has_any_cols {
+                    let ref_c = if is_v { w.col_v } else { w.col_u };
+                    d += ((cur_col[0] - ref_c[0]).abs()
+                        + (cur_col[1] - ref_c[1]).abs()
+                        + (cur_col[2] - ref_c[2]).abs()) as f64;
+                }
+                if d < best_d {
+                    best_d = d;
+                    best_w = wi;
+                }
+            }
+            Some(&wedges[best_w])
+        };
+
+        if let Some(ref mut grid) = grid_opt {
+            for &ti in &ring_tris {
+                grid.remove(ti);
+            }
+            for &sti in &shared_samples {
+                grid.remove(sti);
             }
         }
 
         // Perform collapse: merge v into u at new_p
         verts[u] = new_p;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
+        vert_protected_cnt[u] = vert_protected_cnt[u].max(vert_protected_cnt[v]);
+        vert_seam_weight[u] = vert_seam_weight[u].max(vert_seam_weight[v]);
         alive_vert[v] = false;
         vert_ver[u] = vert_ver[u].wrapping_add(1);
 
         let moved = std::mem::take(&mut v_tris[v]);
-        for ti in &v_tris[u] {
-            if !alive_tri[*ti] { continue; }
-            let (t, _, _, _, ref mut tuv, ref mut tcol, ref mut tat) = tris[*ti];
-            let has_v = t[0] == v || t[1] == v || t[2] == v;
-            if has_v { continue; }
-            if has_any_uvs {
-                if let (Some(su), Some(sv)) = (shared_uv_u, shared_uv_v) {
-                    if let Some(iu) = t.iter().position(|&x| x == u) {
-                        tuv[iu] = [
-                            crate::det_math::canon_f32((su[0] as f64 * (1.0 - alpha) + sv[0] as f64 * alpha) as f32),
-                            crate::det_math::canon_f32((su[1] as f64 * (1.0 - alpha) + sv[1] as f64 * alpha) as f32),
-                        ];
+        for &ti in &v_tris[u] {
+            if !alive_tri[ti] { continue; }
+            let wt = &mut tris[ti];
+            if wt.v[0] == v || wt.v[1] == v || wt.v[2] == v { continue; }
+            if let Some(iu) = wt.v.iter().position(|&x| x == u) {
+                if let Some(w) = pick_wedge(wt, iu, false) {
+                    if has_any_uvs {
+                        wt.uvs[iu] = interp_uv2(w.uv_u, w.uv_v);
                     }
-                }
-            }
-            if has_any_cols {
-                if let (Some(su), Some(sv)) = (shared_col_u, shared_col_v) {
-                    if let Some(iu) = t.iter().position(|&x| x == u) {
-                        tcol[iu] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, su, sv, alpha);
+                    if has_any_uvs2 {
+                        wt.uvs2[iu] = interp_uv2(w.uv2_u, w.uv2_v);
                     }
-                }
-            }
-            for ai in 0..n_attrs {
-                if let (Some(su), Some(sv)) = (shared_attr_u[ai], shared_attr_v[ai]) {
-                    if let Some(iu) = t.iter().position(|&x| x == u) {
-                        tat[ai][iu] = crate::mesh::lerp_attr4(attr_keys[ai].1, su, sv, alpha);
+                    if has_any_nrms {
+                        wt.nrms[iu] = interp_nrm3(w.nrm_u, w.nrm_v);
+                    }
+                    if has_any_cols {
+                        wt.cols[iu] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, w.col_u, w.col_v, alpha);
+                    }
+                    for ai in 0..n_attrs {
+                        wt.attrs[ai][iu] = crate::mesh::lerp_attr4(attr_keys[ai].1, w.attr_u[ai], w.attr_v[ai], alpha);
                     }
                 }
             }
         }
         for ti in moved {
             if !alive_tri[ti] { continue; }
-            let (ref mut t, _, _, _, ref mut tuv, ref mut tcol, ref mut tat) = tris[ti];
-            if t[0] == u || t[1] == u || t[2] == u {
+            let wt = &mut tris[ti];
+            if wt.v[0] == u || wt.v[1] == u || wt.v[2] == u {
                 alive_tri[ti] = false;
                 live_count = live_count.saturating_sub(1);
             } else {
-                for (slot_i, slot) in t.iter_mut().enumerate() {
-                    if *slot == v {
-                        *slot = u;
+                if let Some(iv) = wt.v.iter().position(|&x| x == v) {
+                    if let Some(w) = pick_wedge(wt, iv, true) {
                         if has_any_uvs {
-                            if let (Some(su), Some(sv)) = (shared_uv_u, shared_uv_v) {
-                                tuv[slot_i] = [
-                                    crate::det_math::canon_f32((su[0] as f64 * (1.0 - alpha) + sv[0] as f64 * alpha) as f32),
-                                    crate::det_math::canon_f32((su[1] as f64 * (1.0 - alpha) + sv[1] as f64 * alpha) as f32),
-                                ];
-                            }
+                            wt.uvs[iv] = interp_uv2(w.uv_u, w.uv_v);
+                        }
+                        if has_any_uvs2 {
+                            wt.uvs2[iv] = interp_uv2(w.uv2_u, w.uv2_v);
+                        }
+                        if has_any_nrms {
+                            wt.nrms[iv] = interp_nrm3(w.nrm_u, w.nrm_v);
                         }
                         if has_any_cols {
-                            if let (Some(su), Some(sv)) = (shared_col_u, shared_col_v) {
-                                tcol[slot_i] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, su, sv, alpha);
-                            }
+                            wt.cols[iv] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, w.col_u, w.col_v, alpha);
                         }
                         for ai in 0..n_attrs {
-                            if let (Some(su), Some(sv)) = (shared_attr_u[ai], shared_attr_v[ai]) {
-                                tat[ai][slot_i] = crate::mesh::lerp_attr4(attr_keys[ai].1, su, sv, alpha);
-                            }
+                            wt.attrs[ai][iv] = crate::mesh::lerp_attr4(attr_keys[ai].1, w.attr_u[ai], w.attr_v[ai], alpha);
                         }
                     }
+                    wt.v[iv] = u;
                 }
                 v_tris[u].push(ti);
             }
         }
         v_tris[u].retain(|&ti| alive_tri[ti]);
 
+        if let Some(ref mut grid) = grid_opt {
+            for &ti in &ring_tris {
+                if alive_tri[ti] {
+                    let t = tris[ti].v;
+                    let p0 = verts[t[0]];
+                    let p1 = verts[t[1]];
+                    let p2 = verts[t[2]];
+                    grid.insert(
+                        ti,
+                        Aabb {
+                            min: p0.min(p1).min(p2),
+                            max: p0.max(p1).max(p2),
+                        },
+                    );
+                }
+            }
+        }
+
+        if opts.strict && live_count <= next_snap_at && snapshots.len() < 6 {
+            snapshots.push((live_count, verts.clone(), tris.clone(), alive_tri.clone()));
+            next_snap_at = live_count.saturating_sub(snap_step);
+        }
+
         // Re-score incident edges of u
         let mut uniq_n: Vec<usize> = Vec::with_capacity(16);
         for &ti in &v_tris[u] {
-            for &w in &tris[ti].0 {
+            for &w in &tris[ti].v {
                 if w != u && alive_vert[w] && !uniq_n.contains(&w) {
                     uniq_n.push(w);
                 }
@@ -2648,53 +3391,49 @@ pub fn decimate_mesh(
         }
         for w in uniq_n {
             let (a, b) = if u < w { (u, w) } else { (w, u) };
-            let (cost, best_pt) = eval_edge(a, b, &verts, &quadrics);
+            let (cost, best_pt) = eval_edge(a, b, &verts, &quadrics, &vert_protected_cnt, &vert_seam_weight);
             heap.push(EdgeItem { cost, u: a, v: b, ver_u: vert_ver[a], ver_v: vert_ver[b], best_pt });
         }
     }
 
-    // Compact live vertices and triangles into output PolyMesh
-    let mut out = PolyMesh::new();
-    out.materials = mesh.materials.clone();
-    out.smooth_angle_deg = mesh.smooth_angle_deg;
-    out.weighted_normals = mesh.weighted_normals;
-    out.copy_flags_from(mesh);
-    out.intents = mesh.intents.clone();
-    out.tip_frames = mesh.tip_frames.clone();
-    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
-        .iter()
-        .map(|(k, kind)| (k.clone(), crate::mesh::CustomAttr { kind: *kind, corners: Vec::new() }))
-        .collect();
-    let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, crease_encode, tags, tuv, tcol, tat)) in tris.into_iter().enumerate() {
-        if !alive_tri[ti] { continue; }
-        let mut nv = SmallVec::<[usize; 4]>::new();
-        for vi in t {
-            let mapped = match remap[vi] {
-                Some(id) => id,
-                None => {
-                    let id = out.add_vert(verts[vi]);
-                    remap[vi] = Some(id);
-                    id
+    let mut out = build_mesh(&verts, &tris, &alive_tri);
+    let mut warn: Option<String> = None;
+
+    if let Some(ref orig_inv) = input_inv {
+        if !is_strict_valid(&out, orig_inv) {
+            let mut stepped_back = false;
+            for (scnt, sv, st, sa) in snapshots.into_iter().rev() {
+                let cand = build_mesh(&sv, &st, &sa);
+                if is_strict_valid(&cand, orig_inv) {
+                    warn = Some(format!(
+                        "decimate(strict): stepped back to {scnt} faces (target {goal}) to avoid self-intersection"
+                    ));
+                    out = cand;
+                    stepped_back = true;
+                    break;
                 }
-            };
-            nv.push(mapped);
-        }
-        let fi = out.add_face(nv, op_id, None);
-        out.faces[fi].mat_id = mat_id;
-        out.faces[fi].crease_encode = crease_encode;
-        out.faces[fi].tags = tags;
-        if has_any_uvs {
-            out.faces[fi].uvs = tuv.to_vec();
-        }
-        if has_any_cols {
-            out.faces[fi].colors = tcol.to_vec();
-        }
-        for (ai, (name, _)) in attr_keys.iter().enumerate() {
-            out_attrs.get_mut(name).unwrap().corners.push(tat[ai].to_vec());
+            }
+            if !stepped_back {
+                warn = Some(format!(
+                    "decimate(strict): kept original {} faces (target {goal}) to avoid self-intersection",
+                    mesh.faces.len()
+                ));
+                out = mesh.clone();
+            }
+        } else if live_count > goal + 2 {
+            if rejected_strict > 0 {
+                warn = Some(format!(
+                    "decimate(strict): stopped at {} faces (target {goal}, rejected {rejected_strict} self-intersecting collapses)",
+                    out.faces.len()
+                ));
+            } else {
+                warn = Some(format!(
+                    "decimate(strict): stopped at {} faces (target {goal}; remaining collapses blocked by topology/flip/sliver guards)",
+                    out.faces.len()
+                ));
+            }
         }
     }
-    out.custom_attrs = out_attrs;
-    out.ensure_outward_winding();
-    Ok(out)
+
+    Ok((out, warn))
 }

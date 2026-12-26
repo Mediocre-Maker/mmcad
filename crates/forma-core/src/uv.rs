@@ -885,3 +885,405 @@ pub fn unwrap_lscm(mesh: &mut PolyMesh, angle_deg: f64, margin: f32) -> Result<U
         inverted_tris,
     })
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectUvMode {
+    Planar,
+    Cylindrical,
+    Box,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OctNormalRange {
+    /// Remapped to `[0, 1]^2` (`e * 0.5 + 0.5`) — quantization-safe for `--quantize`.
+    ZeroOne,
+    /// Signed octahedral coordinates `[-1, 1]^2`.
+    Snorm,
+}
+
+#[inline]
+fn norm01(val: f64, lo: f64, hi: f64) -> f64 {
+    let span = hi - lo;
+    if span.abs() <= 1e-12 {
+        0.5
+    } else {
+        (val - lo) / span
+    }
+}
+
+#[inline]
+fn map_planar_uv(p: Vec3, axis: &str, bmin: Vec3, bmax: Vec3) -> (f64, f64) {
+    match axis {
+        "-z" => (1.0 - norm01(p.x, bmin.x, bmax.x), norm01(p.y, bmin.y, bmax.y)),
+        "y" | "-y" => (norm01(p.x, bmin.x, bmax.x), norm01(p.z, bmin.z, bmax.z)),
+        "+y" => (1.0 - norm01(p.x, bmin.x, bmax.x), norm01(p.z, bmin.z, bmax.z)),
+        "x" | "+x" => (norm01(p.y, bmin.y, bmax.y), norm01(p.z, bmin.z, bmax.z)),
+        "-x" => (1.0 - norm01(p.y, bmin.y, bmax.y), norm01(p.z, bmin.z, bmax.z)),
+        _ => (norm01(p.x, bmin.x, bmax.x), norm01(p.y, bmin.y, bmax.y)), // "z" | "+z"
+    }
+}
+
+/// Deterministic analytical UV projection (`planar`, `cylindrical`, or `box`) into `TEXCOORD_0`
+/// (`channel=0`) or `TEXCOORD_1` (`channel=1`) with optional `bounds`, atlas `uv_rect`, and
+/// `selected_faces` mask. Cylindrical projection unwraps seam-crossing faces without streaks.
+pub fn project_uv(
+    mesh: &mut PolyMesh,
+    mode: ProjectUvMode,
+    axis: &str,
+    bounds: Option<([f64; 3], [f64; 3])>,
+    uv_rect: [f32; 4],
+    channel: usize,
+    selected_faces: Option<&[usize]>,
+) -> Result<(), String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("project_uv: empty mesh".into());
+    }
+    if channel > 1 {
+        return Err(format!("project_uv: channel must be 0 or 1 (got {channel})"));
+    }
+    if uv_rect.iter().any(|v| !v.is_finite()) {
+        return Err("project_uv: uv_rect values must be finite".into());
+    }
+    if uv_rect[2] <= uv_rect[0] || uv_rect[3] <= uv_rect[1] {
+        return Err("project_uv: uv_rect must satisfy u1 > u0 and v1 > v0".into());
+    }
+    let ax = axis.trim().to_ascii_lowercase();
+    if !matches!(ax.as_str(), "x" | "+x" | "-x" | "y" | "+y" | "-y" | "z" | "+z" | "-z") {
+        return Err(format!(
+            "project_uv: axis must be x/+x/-x/y/+y/-y/z/+z/-z (got '{axis}')"
+        ));
+    }
+    let nf = mesh.faces.len();
+    let targets: Vec<usize> = match selected_faces {
+        None => (0..nf).collect(),
+        Some(sel) => {
+            for &fi in sel {
+                if fi >= nf {
+                    return Err(format!("project_uv: face index {fi} out of bounds ({nf})"));
+                }
+            }
+            let mut sorted = sel.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            sorted
+        }
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+
+    let (bmin, bmax) = match bounds {
+        Some((lo, hi)) => {
+            if lo.iter().chain(hi.iter()).any(|v| !v.is_finite()) {
+                return Err("project_uv: bounds values must be finite".into());
+            }
+            if hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2] {
+                return Err("project_uv: bounds max must be >= min on all axes".into());
+            }
+            (Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2]))
+        }
+        None => {
+            let mut lo = Vec3::splat(f64::INFINITY);
+            let mut hi = Vec3::splat(f64::NEG_INFINITY);
+            for &fi in &targets {
+                for &vi in &mesh.faces[fi].verts {
+                    let p = mesh.verts[vi];
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                }
+            }
+            if !lo.x.is_finite() {
+                let bb = mesh.aabb();
+                (bb.min, bb.max)
+            } else {
+                (lo, hi)
+            }
+        }
+    };
+
+    let center = (bmin + bmax) * 0.5;
+    let span = bmax - bmin;
+    let max_span_sq = (span.x * span.x + span.y * span.y + span.z * span.z).max(1e-12);
+    let pole_eps_sq = 1e-16 * max_span_sq;
+    let r_u0 = uv_rect[0] as f64;
+    let r_v0 = uv_rect[1] as f64;
+    let r_du = (uv_rect[2] - uv_rect[0]) as f64;
+    let r_dv = (uv_rect[3] - uv_rect[1]) as f64;
+    let two_pi = 2.0 * std::f64::consts::PI;
+
+    for &fi in &targets {
+        let k = mesh.faces[fi].verts.len();
+        let mut out_uv = Vec::with_capacity(k);
+        match mode {
+            ProjectUvMode::Planar => {
+                for &vi in &mesh.faces[fi].verts {
+                    let (u01, v01) = map_planar_uv(mesh.verts[vi], ax.as_str(), bmin, bmax);
+                    out_uv.push([
+                        crate::det_math::canon_f32((r_u0 + u01 * r_du) as f32),
+                        crate::det_math::canon_f32((r_v0 + v01 * r_dv) as f32),
+                    ]);
+                }
+            }
+            ProjectUvMode::Box => {
+                let n = mesh.face_normal(fi);
+                let (nx, ny, nz) = (n.x.abs(), n.y.abs(), n.z.abs());
+                let dom_axis = if nx >= ny && nx >= nz {
+                    if n.x >= 0.0 { "+x" } else { "-x" }
+                } else if ny >= nz {
+                    if n.y >= 0.0 { "+y" } else { "-y" }
+                } else if n.z >= 0.0 {
+                    "+z"
+                } else {
+                    "-z"
+                };
+                for &vi in &mesh.faces[fi].verts {
+                    let (u01, v01) = map_planar_uv(mesh.verts[vi], dom_axis, bmin, bmax);
+                    out_uv.push([
+                        crate::det_math::canon_f32((r_u0 + u01 * r_du) as f32),
+                        crate::det_math::canon_f32((r_v0 + v01 * r_dv) as f32),
+                    ]);
+                }
+            }
+            ProjectUvMode::Cylindrical => {
+                let mut us = Vec::with_capacity(k);
+                let mut vs = Vec::with_capacity(k);
+                let mut is_pole = Vec::with_capacity(k);
+                for &vi in &mesh.faces[fi].verts {
+                    let p = mesh.verts[vi];
+                    let (rx, ry, v01) = match ax.as_str() {
+                        "y" | "+y" => (p.x - center.x, p.z - center.z, norm01(p.y, bmin.y, bmax.y)),
+                        "-y" => (p.x - center.x, p.z - center.z, 1.0 - norm01(p.y, bmin.y, bmax.y)),
+                        "x" | "+x" => (p.y - center.y, p.z - center.z, norm01(p.x, bmin.x, bmax.x)),
+                        "-x" => (p.y - center.y, p.z - center.z, 1.0 - norm01(p.x, bmin.x, bmax.x)),
+                        "-z" => (p.x - center.x, -(p.y - center.y), 1.0 - norm01(p.z, bmin.z, bmax.z)),
+                        _ => (p.x - center.x, -(p.y - center.y), norm01(p.z, bmin.z, bmax.z)),
+                    };
+                    let r2 = rx * rx + ry * ry;
+                    if r2 <= pole_eps_sq {
+                        is_pole.push(true);
+                        us.push(0.5);
+                    } else {
+                        is_pole.push(false);
+                        let theta = crate::det_math::atan2(rx, ry);
+                        let mut u = theta / two_pi + 0.5;
+                        if u < 0.0 {
+                            u += 1.0;
+                        } else if u > 1.0 {
+                            u -= 1.0;
+                        }
+                        us.push(u);
+                    }
+                    vs.push(v01);
+                }
+                let mut u_min = f64::INFINITY;
+                let mut u_max = f64::NEG_INFINITY;
+                let mut non_pole = 0usize;
+                for ci in 0..k {
+                    if !is_pole[ci] {
+                        u_min = u_min.min(us[ci]);
+                        u_max = u_max.max(us[ci]);
+                        non_pole += 1;
+                    }
+                }
+                if non_pole >= 2 && (u_max - u_min) > 0.5 {
+                    let mut mid_sum = 0.0f64;
+                    let mut mid_cnt = 0usize;
+                    for ci in 0..k {
+                        if !is_pole[ci] && us[ci] > 1e-6 && us[ci] < 1.0 - 1e-6 {
+                            mid_sum += us[ci];
+                            mid_cnt += 1;
+                        }
+                    }
+                    let rem_mean = if mid_cnt > 0 {
+                        mid_sum / (mid_cnt as f64)
+                    } else {
+                        0.5
+                    };
+                    let has_only_seam_high = (0..k).all(|ci| {
+                        is_pole[ci] || us[ci] < 0.5 || us[ci] >= 1.0 - 1e-6
+                    });
+                    if has_only_seam_high && rem_mean < 0.5 {
+                        for ci in 0..k {
+                            if !is_pole[ci] && us[ci] >= 1.0 - 1e-6 {
+                                us[ci] = 0.0;
+                            }
+                        }
+                    } else {
+                        for ci in 0..k {
+                            if !is_pole[ci] && us[ci] < 0.5 {
+                                us[ci] += 1.0;
+                            }
+                        }
+                    }
+                }
+                if non_pole > 0 {
+                    let mean_u: f64 = (0..k)
+                        .filter(|&ci| !is_pole[ci])
+                        .map(|ci| us[ci])
+                        .sum::<f64>()
+                        / (non_pole as f64);
+                    for ci in 0..k {
+                        if is_pole[ci] {
+                            us[ci] = mean_u;
+                        }
+                    }
+                }
+                for ci in 0..k {
+                    out_uv.push([
+                        crate::det_math::canon_f32((r_u0 + us[ci] * r_du) as f32),
+                        crate::det_math::canon_f32((r_v0 + vs[ci] * r_dv) as f32),
+                    ]);
+                }
+            }
+        }
+        if channel == 0 {
+            mesh.faces[fi].uvs = out_uv;
+        } else {
+            mesh.faces[fi].uvs2 = out_uv;
+        }
+    }
+
+    if selected_faces.is_some() {
+        for f in &mut mesh.faces {
+            let slot = if channel == 0 { &mut f.uvs } else { &mut f.uvs2 };
+            if slot.len() != f.verts.len() {
+                *slot = vec![[0.0, 0.0]; f.verts.len()];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode glTF Y-up octahedral normals into `TEXCOORD_1` (`Face::uvs2`).
+///
+/// Source resolution (`Z-up` kernel space converted to glTF `Y-up`: `(nx, nz, -ny)`):
+/// - `src = None` or `Some("_OUTLINE_NORMAL")`: uses `custom_attrs["_OUTLINE_NORMAL"]` (`Normal3`)
+///   when present with matching corner lengths, otherwise falls back to welded smooth vertex normals.
+/// - `src = Some("smooth" | "vertex" | "")`: welded smooth vertex normals.
+/// - `src = Some("normal" | "NORMAL" | "shading")`: `mesh.compute_corner_normals()`.
+/// - Any other `Some(name)`: requires an existing `CustomAttrKind::Normal3` attribute.
+pub fn pack_oct_normals(
+    mesh: &mut PolyMesh,
+    src: Option<&str>,
+    range: OctNormalRange,
+) -> Result<(), String> {
+    if mesh.faces.is_empty() {
+        return Err("oct_normals: empty mesh".into());
+    }
+    let nf = mesh.faces.len();
+    let corner_normals: Vec<Vec<Vec3>> = match src {
+        None | Some("_OUTLINE_NORMAL") => {
+            let key = src.unwrap_or("_OUTLINE_NORMAL");
+            if let Some(attr) = mesh.custom_attrs.get(key) {
+                if attr.kind != crate::mesh::CustomAttrKind::Normal3 {
+                    return Err(format!(
+                        "oct_normals: attribute '{key}' must be Normal3 (got {:?})",
+                        attr.kind
+                    ));
+                }
+                if attr.corners.len() == nf
+                    && (0..nf).all(|fi| attr.corners[fi].len() == mesh.faces[fi].verts.len())
+                {
+                    (0..nf)
+                        .map(|fi| {
+                            attr.corners[fi]
+                                .iter()
+                                .map(|c| Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64))
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    let vn = mesh.compute_welded_smooth_vertex_normals();
+                    mesh.faces
+                        .iter()
+                        .map(|f| f.verts.iter().map(|&vi| vn[vi]).collect())
+                        .collect()
+                }
+            } else {
+                let vn = mesh.compute_welded_smooth_vertex_normals();
+                mesh.faces
+                    .iter()
+                    .map(|f| f.verts.iter().map(|&vi| vn[vi]).collect())
+                    .collect()
+            }
+        }
+        Some("smooth") | Some("vertex") | Some("") => {
+            let vn = mesh.compute_welded_smooth_vertex_normals();
+            mesh.faces
+                .iter()
+                .map(|f| f.verts.iter().map(|&vi| vn[vi]).collect())
+                .collect()
+        }
+        Some("normal") | Some("NORMAL") | Some("shading") => mesh.compute_corner_normals(),
+        Some(name) => {
+            crate::mesh::validate_custom_attr_name(name)?;
+            let attr = mesh
+                .custom_attrs
+                .get(name)
+                .ok_or_else(|| format!("oct_normals: unknown custom attribute '{name}'"))?;
+            if attr.kind != crate::mesh::CustomAttrKind::Normal3 {
+                return Err(format!(
+                    "oct_normals: attribute '{name}' must be Normal3 (got {:?})",
+                    attr.kind
+                ));
+            }
+            if attr.corners.len() != nf {
+                return Err(format!(
+                    "oct_normals: attribute '{name}' face count mismatch"
+                ));
+            }
+            let mut out = Vec::with_capacity(nf);
+            for fi in 0..nf {
+                if attr.corners[fi].len() != mesh.faces[fi].verts.len() {
+                    return Err(format!(
+                        "oct_normals: attribute '{name}' corner count mismatch on face {fi}"
+                    ));
+                }
+                out.push(
+                    attr.corners[fi]
+                        .iter()
+                        .map(|c| Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64))
+                        .collect(),
+                );
+            }
+            out
+        }
+    };
+
+    for (fi, f) in mesh.faces.iter_mut().enumerate() {
+        let mut out_uv2 = Vec::with_capacity(f.verts.len());
+        for &n_zup in &corner_normals[fi] {
+            // Convert kernel Z-up (x, y, z) to glTF Y-up (x, z, -y)
+            let g_raw = Vec3::new(n_zup.x, n_zup.z, -n_zup.y);
+            let g = if g_raw.len_sq() > 1e-24 {
+                g_raw.normalized()
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            let l1 = g.x.abs() + g.y.abs() + g.z.abs();
+            let (mut ox, mut oy) = if l1 > 1e-24 {
+                (g.x / l1, g.y / l1)
+            } else {
+                (0.0, 0.0)
+            };
+            if g.z < 0.0 {
+                let sx = if ox >= 0.0 { 1.0 } else { -1.0 };
+                let sy = if oy >= 0.0 { 1.0 } else { -1.0 };
+                let fx = (1.0 - oy.abs()) * sx;
+                let fy = (1.0 - ox.abs()) * sy;
+                ox = fx;
+                oy = fy;
+            }
+            let (u, v) = match range {
+                OctNormalRange::ZeroOne => (ox * 0.5 + 0.5, oy * 0.5 + 0.5),
+                OctNormalRange::Snorm => (ox, oy),
+            };
+            out_uv2.push([
+                crate::det_math::canon_f32(u as f32),
+                crate::det_math::canon_f32(v as f32),
+            ]);
+        }
+        f.uvs2 = out_uv2;
+    }
+    Ok(())
+}

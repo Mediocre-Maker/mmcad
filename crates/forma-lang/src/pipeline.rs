@@ -173,6 +173,7 @@ struct InstVal {
 
 #[derive(Debug, Clone)]
 enum Val {
+    None,
     Num(f64),
     Bool(bool),
     Str(String),
@@ -328,8 +329,8 @@ const MAX_PARSE_DEPTH: usize = 128;
 const MAX_BATCH_POINTS: usize = 1024;
 const MAX_RANGE_ITERS: usize = 4_096;
 const MAX_MACRO_DEPTH: usize = 48;
-const MAX_MACRO_CALLS: usize = 4_096;
-const MAX_EVAL_STEPS: usize = 200_000;
+const MAX_MACRO_CALLS: usize = 32_768;
+const MAX_EVAL_STEPS: usize = 1_600_000;
 
 #[derive(Debug, Clone)]
 struct MacroParam {
@@ -346,7 +347,7 @@ struct MacroDef {
 fn is_reserved_ident(s: &str) -> bool {
     matches!(
         s,
-        "def" | "for" | "in" | "true" | "True" | "false" | "False" | "pi" | "PI"
+        "def" | "for" | "in" | "true" | "True" | "false" | "False" | "none" | "None" | "pi" | "PI"
     )
 }
 
@@ -469,7 +470,10 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "rot", "rotate", "at", "center", "z0",
         ],
         "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
-        "loft3d" => &["sections", "profiles", "loops", "segs", "segments", "closed", "subdiv", "rot", "rotate", "at", "center", "z0"],
+        "loft3d" => &[
+            "sections", "profiles", "loops", "segs", "segments", "closed", "subdiv",
+            "sharp_corners", "crease_angle", "rot", "rotate", "at", "center", "z0",
+        ],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r", "r_major", "r_maj", "r_out", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
         "strand" => &["path", "points", "pts", "width", "w", "thick", "t", "thickness", "normal", "twist", "twist_deg", "segs", "segments", "blunt", "subdiv", "band_attr", "attr", "band_id", "rot", "rotate", "at", "center", "z0"],
@@ -533,7 +537,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
-        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "mat" | "material" => &["name", "color", "alpha", "a", "metallic", "m", "roughness", "r", "faces", "tag"],
         "vcolor" => &["r", "g", "b", "a", "alpha", "color", "rgba", "faces", "tag"],
         "vattr" => &["name", "attr", "val", "value", "kind", "faces", "tag"],
         "smooth_normals" => &["attr", "name"],
@@ -541,15 +545,19 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
-        "decimate" | "lod" => &["ratio", "faces", "target_faces"],
+        "decimate" | "lod" => &["ratio", "faces", "target_faces", "strict", "preserve_creases", "preserve_uv"],
         "smooth" | "crease" => &["angle", "weighted"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
         "deform" => &[
             "mode", "axis", "path", "corners", "nx", "ny", "nz", "points", "pts", "deltas", "offsets",
             "at", "center", "r", "radius", "dir", "strength", "factor", "amount", "angle", "falloff",
-            "mirror_x", "subdivs",
+            "mirror_x", "subdivs", "adaptive",
         ],
         "unwrap" | "uv" => &["angle", "margin"],
+        "project_uv" => &["mode", "axis", "bounds", "uv_rect", "rect", "channel", "uv_channel", "faces", "tag"],
+        "oct_normals" | "pack_oct_normals" => &["src", "source", "from", "attr", "range"],
+        "material_slot" | "slot" => &["name", "slot", "faces", "tag"],
+        "transfer_normals" => &["proxy", "blend", "weight", "attr", "name", "faces", "tag"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
         "intent" => &["note", "kind", "with", "target"],
@@ -1518,6 +1526,7 @@ impl<'a> Parser<'a> {
                 match id.as_str() {
                     "true" | "True" => Ok(Val::Bool(true)),
                     "false" | "False" => Ok(Val::Bool(false)),
+                    "none" | "None" => Ok(Val::None),
                     "pi" | "PI" => Ok(Val::Num(PI)),
                     _ => {
                         if let Some(v) = self.lookup_var(&id) {
@@ -1577,6 +1586,9 @@ impl<'a> Parser<'a> {
                                 | "waves"
                                 | "smooth"
                                 | "linear"
+                                | "planar"
+                                | "cylindrical"
+                                | "snorm"
                                 | "bark"
                                 | "canopy"
                                 | "foliage"
@@ -2025,8 +2037,10 @@ impl<'a> Parser<'a> {
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
-            | "smooth" | "crease" | "flat"
-            | "mat" | "material" | "color" | "vcolor" | "vattr" | "smooth_normals" | "volume_normals"
+            | "smooth" | "crease" | "flat" | "decimate" | "lod"
+            | "mat" | "material" | "material_slot" | "slot"
+            | "color" | "vcolor" | "vattr" | "smooth_normals" | "volume_normals"
+            | "project_uv" | "oct_normals" | "pack_oct_normals" | "transfer_normals"
             | "deform" | "solidify"
             | "subdivide" | "displace" | "shade" | "paint"
             | "moss" | "bake" | "bake_texture" => {
@@ -2445,8 +2459,28 @@ impl<'a> Parser<'a> {
                     .unwrap_or(0.0);
                 let subdiv = crate::parse_count(subdiv_v, "subdiv", 0, &ctx)?;
                 warn_if_clamped(self.scene, "loft3d", "subdiv", subdiv, 0, 16);
-                forma_core::primitives::make_loft3d(&sections, segs, closed, subdiv, op_id)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let sharp_corners = kw
+                    .get("sharp_corners")
+                    .or_else(|| pos.get(4))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                let crease_angle = kw
+                    .get("crease_angle")
+                    .or_else(|| pos.get(5))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(35.0);
+                forma_core::primitives::make_loft3d_ex(
+                    &sections,
+                    segs,
+                    closed,
+                    subdiv,
+                    sharp_corners,
+                    crease_angle,
+                    op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?
             }
             "thread" | "helix" => {
                 let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r"], None)?;
@@ -3334,29 +3368,62 @@ impl<'a> Parser<'a> {
             }
             "mat" | "material" => {
                 let mname = kw.get("name").or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("mat").to_string();
-                let col_v = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
-                    let c = cv.as_vec3(&ctx)?;
-                    check_rgb_unit_range(self.scene, c, &ctx)?;
-                    c
+                let (col_v, col_a) = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
+                    match cv {
+                        Val::List(v) if v.len() == 4 => {
+                            let c = Vec3::new(v[0].as_num(&ctx)?, v[1].as_num(&ctx)?, v[2].as_num(&ctx)?);
+                            check_rgb_unit_range(self.scene, c, &ctx)?;
+                            (c, v[3].as_num(&ctx)?)
+                        }
+                        _ => {
+                            let c = cv.as_vec3(&ctx)?;
+                            check_rgb_unit_range(self.scene, c, &ctx)?;
+                            (c, 1.0)
+                        }
+                    }
                 } else {
-                    Vec3::new(0.78, 0.80, 0.84)
+                    (Vec3::new(0.78, 0.80, 0.84), 1.0)
                 };
+                let alpha = kw
+                    .get("alpha")
+                    .or_else(|| kw.get("a"))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(col_a) as f32;
                 let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
-                let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let sel_faces: Option<Vec<usize>> = match kw.get("faces").or_else(|| kw.get("tag")) {
+                    None | Some(Val::None) => None,
+                    Some(fv) => {
+                        let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                        Some(sel.select(&mesh))
+                    }
+                };
                 let mat = forma_core::Material {
                     name: mname,
                     color: [
                         (col_v.x as f32).clamp(0.0, 1.0),
                         (col_v.y as f32).clamp(0.0, 1.0),
                         (col_v.z as f32).clamp(0.0, 1.0),
-                        1.0,
+                        alpha.clamp(0.0, 1.0),
                     ],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
                     shader: None,
                 };
-                mesh.assign_material(mat, tag_filter);
+                if let Some(sel) = sel_faces {
+                    if mesh.materials.is_empty() {
+                        mesh.materials.push(forma_core::Material::default());
+                    }
+                    let id = mesh.add_material(mat);
+                    for fi in sel {
+                        if let Some(f) = mesh.faces.get_mut(fi) {
+                            f.mat_id = id;
+                        }
+                    }
+                } else {
+                    mesh.assign_material(mat, None);
+                }
                 Ok(mesh)
             }
             "color" => {
@@ -3559,12 +3626,30 @@ impl<'a> Parser<'a> {
             }
             "decimate" | "lod" => {
                 let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
-                let target_faces = kw
-                    .get("faces")
-                    .or_else(|| kw.get("target_faces"))
-                    .map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "faces", 4, &ctx)))
-                    .transpose()?;
-                forma_core::ops::decimate_mesh(&mesh, ratio, target_faces, op_id).map_err(|e| format!("{ctx}: {e}"))
+                let target_faces = match kw.get("faces").or_else(|| kw.get("target_faces")) {
+                    None | Some(Val::None) => None,
+                    Some(v) => Some(v.as_num(&ctx).and_then(|x| crate::parse_count(x, "faces", 4, &ctx))?),
+                };
+                let strict = kw.get("strict").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let preserve_creases = kw.get("preserve_creases").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let preserve_uv = kw.get("preserve_uv").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let opts = forma_core::ops::DecimateOptions {
+                    strict,
+                    preserve_creases,
+                    preserve_uv,
+                };
+                let (out, warn) = forma_core::ops::decimate_mesh_with_opts(
+                    &mesh,
+                    ratio,
+                    target_faces,
+                    opts,
+                    op_id,
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(w) = warn {
+                    self.scene.push_warning(format!("{ctx}: {w}"));
+                }
+                Ok(out)
             }
             "smooth" | "crease" => {
                 let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);
@@ -3655,27 +3740,38 @@ impl<'a> Parser<'a> {
                         let nx = kw.get("nx").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nx", 2, &ctx))).transpose()?.unwrap_or(2);
                         let ny = kw.get("ny").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "ny", 2, &ctx))).transpose()?.unwrap_or(2);
                         let nz = kw.get("nz").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nz", 2, &ctx))).transpose()?.unwrap_or(2);
-                        let subdivs_v = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                        let subdivs = crate::parse_count(subdivs_v, "subdivs", 0, &ctx)?;
+                        let adaptive = kw.get("adaptive").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                        let subdiv_mode = match kw.get("subdivs") {
+                            Some(v) if !matches!(v, Val::None) => {
+                                let n = crate::parse_count(v.as_num(&ctx)?, "subdivs", 0, &ctx)?;
+                                if n == 0 {
+                                    forma_core::deform::LatticeSubdiv::None
+                                } else {
+                                    forma_core::deform::LatticeSubdiv::Fixed(n)
+                                }
+                            }
+                            _ if adaptive => forma_core::deform::LatticeSubdiv::Adaptive,
+                            _ => forma_core::deform::LatticeSubdiv::Auto,
+                        };
                         if let Some(dv) = kw.get("deltas").or_else(|| kw.get("offsets")) {
                             let deltas = dv.as_vec3_list(&ctx)?;
-                            forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &deltas, true, subdivs, op_id)
-                                .map_err(|e| format!("{ctx}: {e}"))
+                            forma_core::deform::deform_lattice_grid_ex(
+                                &mesh, nx, ny, nz, &deltas, true, subdiv_mode, op_id,
+                            )
+                            .map_err(|e| format!("{ctx}: {e}"))
                         } else if let Some(pv) = kw.get("points").or_else(|| kw.get("pts")) {
                             let pts = pv.as_vec3_list(&ctx)?;
-                            forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &pts, false, subdivs, op_id)
-                                .map_err(|e| format!("{ctx}: {e}"))
+                            forma_core::deform::deform_lattice_grid_ex(
+                                &mesh, nx, ny, nz, &pts, false, subdiv_mode, op_id,
+                            )
+                            .map_err(|e| format!("{ctx}: {e}"))
                         } else {
                             let pts = kw.get("corners").or_else(|| pos.get(1))
                                 .ok_or(format!("{ctx}: deform('lattice') missing corners/points/deltas"))?.as_vec3_list(&ctx)?;
-                            if pts.len() == 8 && nx == 2 && ny == 2 && nz == 2 {
-                                let corners: [Vec3; 8] = pts.try_into().unwrap();
-                                forma_core::deform::deform_lattice(&mesh, &corners, op_id)
-                                    .map_err(|e| format!("{ctx}: {e}"))
-                            } else {
-                                forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &pts, false, subdivs, op_id)
-                                    .map_err(|e| format!("{ctx}: {e}"))
-                            }
+                            forma_core::deform::deform_lattice_grid_ex(
+                                &mesh, nx, ny, nz, &pts, false, subdiv_mode, op_id,
+                            )
+                            .map_err(|e| format!("{ctx}: {e}"))
                         }
                     }
                     _ => {
@@ -3696,6 +3792,162 @@ impl<'a> Parser<'a> {
                     "uv: charts={} util={:.1}% stretch={:.3} inv={}",
                     stats.charts, stats.utilization * 100.0, stats.mean_stretch, stats.inverted_tris
                 ));
+                Ok(mesh)
+            }
+            "project_uv" => {
+                let mode_s = kw
+                    .get("mode")
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("box")
+                    .to_ascii_lowercase();
+                let mode = match mode_s.as_str() {
+                    "planar" => forma_core::uv::ProjectUvMode::Planar,
+                    "cylindrical" | "cyl" => forma_core::uv::ProjectUvMode::Cylindrical,
+                    "box" | "triplanar" => forma_core::uv::ProjectUvMode::Box,
+                    other => {
+                        return Err(format!(
+                            "{ctx}: mode must be planar|cylindrical|box (got '{other}')"
+                        ));
+                    }
+                };
+                let axis = kw
+                    .get("axis")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("z");
+                let bounds: Option<([f64; 3], [f64; 3])> = match kw.get("bounds") {
+                    None | Some(Val::None) => None,
+                    Some(Val::List(v)) if v.len() == 2 => {
+                        let lo = v[0].as_vec3(&ctx)?;
+                        let hi = v[1].as_vec3(&ctx)?;
+                        Some(([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]))
+                    }
+                    Some(Val::List(v)) if v.len() == 6 => Some((
+                        [v[0].as_num(&ctx)?, v[1].as_num(&ctx)?, v[2].as_num(&ctx)?],
+                        [v[3].as_num(&ctx)?, v[4].as_num(&ctx)?, v[5].as_num(&ctx)?],
+                    )),
+                    Some(_) => {
+                        return Err(format!(
+                            "{ctx}: bounds expects None, ((min_x,min_y,min_z),(max_x,max_y,max_z)), or 6-tuple"
+                        ));
+                    }
+                };
+                let uv_rect: [f32; 4] = match kw.get("uv_rect").or_else(|| kw.get("rect")) {
+                    None | Some(Val::None) => [0.0, 0.0, 1.0, 1.0],
+                    Some(Val::List(v)) if v.len() == 4 => [
+                        v[0].as_num(&ctx)? as f32,
+                        v[1].as_num(&ctx)? as f32,
+                        v[2].as_num(&ctx)? as f32,
+                        v[3].as_num(&ctx)? as f32,
+                    ],
+                    Some(_) => {
+                        return Err(format!("{ctx}: uv_rect expects 4-tuple (u0, v0, u1, v1)"));
+                    }
+                };
+                let channel = kw
+                    .get("channel")
+                    .or_else(|| kw.get("uv_channel"))
+                    .map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "channel", 0, &ctx)))
+                    .transpose()?
+                    .unwrap_or(0);
+                let sel_faces: Option<Vec<usize>> = match kw.get("faces").or_else(|| kw.get("tag")) {
+                    None | Some(Val::None) => None,
+                    Some(fv) => {
+                        let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        Some(sel.select(&mesh))
+                    }
+                };
+                forma_core::uv::project_uv(
+                    &mut mesh,
+                    mode,
+                    axis,
+                    bounds,
+                    uv_rect,
+                    channel,
+                    sel_faces.as_deref(),
+                )
+                .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "oct_normals" | "pack_oct_normals" => {
+                let src: Option<&str> = match kw
+                    .get("src")
+                    .or_else(|| kw.get("source"))
+                    .or_else(|| kw.get("from"))
+                    .or_else(|| kw.get("attr"))
+                    .or_else(|| pos.first())
+                {
+                    None | Some(Val::None) => None,
+                    Some(v) => Some(v.as_str(&ctx)?),
+                };
+                let range_s = kw
+                    .get("range")
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("01")
+                    .to_ascii_lowercase();
+                let range = match range_s.as_str() {
+                    "01" | "0_1" | "unorm" | "zero_one" => forma_core::uv::OctNormalRange::ZeroOne,
+                    "snorm" | "-11" | "signed" => forma_core::uv::OctNormalRange::Snorm,
+                    other => {
+                        return Err(format!("{ctx}: range must be '01' or 'snorm' (got '{other}')"));
+                    }
+                };
+                forma_core::uv::pack_oct_normals(&mut mesh, src, range)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "material_slot" | "slot" => {
+                let slot_name = kw
+                    .get("name")
+                    .or_else(|| kw.get("slot"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing material slot name"))?
+                    .as_str(&ctx)?;
+                let sel_faces: Option<Vec<usize>> = match kw.get("faces").or_else(|| kw.get("tag")) {
+                    None | Some(Val::None) => None,
+                    Some(fv) => {
+                        let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        Some(sel.select(&mesh))
+                    }
+                };
+                mesh.assign_material_slot(slot_name, sel_faces.as_deref())
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "transfer_normals" => {
+                let proxy = kw
+                    .get("proxy")
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing proxy mesh"))?
+                    .as_mesh(&ctx)?;
+                let blend = kw
+                    .get("blend")
+                    .or_else(|| kw.get("weight"))
+                    .or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(1.0);
+                let attr: Option<&str> = match kw.get("attr").or_else(|| kw.get("name")) {
+                    None | Some(Val::None) => None,
+                    Some(v) => Some(v.as_str(&ctx)?),
+                };
+                let sel_faces: Option<Vec<usize>> = match kw.get("faces").or_else(|| kw.get("tag")) {
+                    None | Some(Val::None) => None,
+                    Some(fv) => {
+                        let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?;
+                        Some(sel.select(&mesh))
+                    }
+                };
+                mesh.transfer_normals_from(&proxy, blend, attr, sel_faces.as_deref())
+                    .map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
             }
             "remesh" => {

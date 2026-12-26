@@ -75,7 +75,7 @@ EOF
 | `bevel_extrude(pts, z0, z1, mode='diamond', angle=36)` | Watertight 3D ridge/hex/wedge/chisel bevel extrusion (`dir=` for cutting edge) |
 | `revolve([(r,z), ...], segs=32, elliptic=(1,1), pleats=0, depth=0, phase=0)` | Lathe profile around Z with optional X/Y ellipse scaling & radial pleats (`|depth|<0.85`, auto-closes at `r=0`, warns if `segs<2*pleats`) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
-| `loft3d(sections, segs=24, closed=false, subdiv=0)` | 3D loft from framed 2D sections `[(Frame, poly2d)]` / `[((ox,oy,oz), (tx,ty,tz), poly2d)]` or 3D polygon loops `[[(x,y,z), ...]]` (parallel transport, minimum-twist cyclic alignment, Catmull-Rom `subdiv`) |
+| `loft3d(sections, segs=24, closed=false, subdiv=0, sharp_corners=false, crease_angle=35.0)` | 3D loft from framed 2D sections or 3D loops; `sharp_corners=true` pins turning angles >= `crease_angle` deg, allocates `segs` proportionally across spans, and tags split-normal longitudinal ridges |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
@@ -93,17 +93,21 @@ EOF
   - `shell(t, open_top=true)` — hollow solid with wall thickness `t`.
   - `subsurf(levels=1, crease=false)` — Catmull-Clark subdivision (`crease=true` preserves sharp rims).
   - `extrude(faces, d)` | `inset(faces, amt, depth=0)` — face selectors: `top`, `bottom`, `sides`, `all`.
-  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=)` (QEM LOD reduction preserving watertightness)
+  - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=None, strict=true, preserve_creases=true, preserve_uv=true)` (strict-safe QEM LOD with spatial 1-ring self-intersection rejection, seam/UV/COLOR_0 penalties, attribute interpolation, and step-back recovery)
 - **Transforms & Relational Placement:**
   - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials & Engineering Annotations:**
-  - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` (`color` takes sRGB `[0..1]`, automatically converted via IEC 61966-2-1 to linear glTF 2.0 `baseColorFactor`; `--scene` deduplicates identical materials and warns + disambiguates conflicting same-name materials)
+  - `mat("name", color=(r,g,b)|(r,g,b,a), alpha=, metallic=0.1, roughness=0.5, faces=)` | `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `alpha < 1` emits `alphaMode: BLEND`)
+  - `material_slot("slot_name", faces=None)` (alias `slot`) — splits exported glTF `primitives[]`/`materials[]` deterministically (`BTreeMap` order) without clobbering PBR values
+  - `project_uv(mode="planar"|"cylindrical"|"box", axis="z", bounds=None, uv_rect=(0,0,1,1), channel=0, faces=None)` — deterministic analytical projection into `TEXCOORD_0` or `TEXCOORD_1` (Z-up planar: `z/+z -> (x,y)`, `-z -> (max.x-x,y)`, `y/-y -> (x,z)`, `+y -> (max.x-x,z)`, `x/+x -> (y,z)`, `-x -> (max.y-y,z)`; cylindrical unwraps seam faces without wrap streaks)
+  - `oct_normals(src="_OUTLINE_NORMAL", range="01"|"snorm")` (alias `pack_oct_normals`) — packs glTF Y-up `(nx, nz, -ny)` octahedral normals into `TEXCOORD_1` (falls back to welded smooth normals if `_OUTLINE_NORMAL` is absent; prefer `range="01"` for `--quantize`). GLSL/WGSL decode: `e = (range=="01") ? uv*2.0-1.0 : uv; n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y)); t = max(-n.z, 0.0); n.x += (n.x >= 0.0) ? -t : t; n.y += (n.y >= 0.0) ? -t : t; return normalize(n);`
+  - `transfer_normals(proxy, blend=1.0, attr=None, faces=None)` — BVH nearest-triangle barycentric normal transfer (`attr=None` writes shading `NORMAL`; `attr="_NAME"` writes `Normal3` custom attr)
   - `vcolor(r, g, b, a=1.0, faces=)` — exact linear `COLOR_0` RGBA without sRGB gamma conversion (shader control masks; `VEC4 FLOAT` raw, normalized `UNSIGNED_SHORT` with `--quantize`)
   - `vattr("_NAME", val, kind=vec3|vec4|normal, faces=)` — custom glTF 2.0 vertex attribute (leading `_`, uppercase ASCII/digits/`_`)
   - `smooth_normals(attr="_OUTLINE_NORMAL")` | `volume_normals(center=(0,0,0), radius=(1,1,1), attr="_VOLUME_NORMAL")` — welded smooth normals ignoring `crease` splits & analytic ellipsoid proxy normals (transformed/renormalized across `rot`/`scale`/`mirror`)
   - `deform("pull"|"push"|"inflate"|"pinch"|"flatten", at=, r=0.2, dir=, strength=0.05, falloff="smooth"|"linear"|"sharp", mirror_x=false)` — symmetric local falloff sculpting (`smooth=(1-t^2)^2`, `linear=1-t`, `sharp=(1-t)^2`)
-  - `deform("lattice", nx=2, ny=2, nz=2, points=|deltas=|corners=)` — multi-cell Bernstein Bézier FFD (`2..=8` per axis, index order `iz*(ny*nx)+iy*nx+ix`)
+  - `deform("lattice", nx=2, ny=2, nz=2, points=|deltas=|corners=, subdivs=, adaptive=false)` — multi-cell Bernstein Bézier FFD (`2..=8` per axis, index order `iz*(ny*nx)+iy*nx+ix`; explicit `subdivs=0` keeps exact 1.0x triangle count; `adaptive=true` avoids inflating already-dense meshes while subdividing coarse boxes)
   - `intent("press-fit"|"snap-fit"|"thread", with=part)` — declare intended assembly interference so `check`/`lint`/`--print-check` suppresses expected pairwise overlap while catching unintended collisions
   - `--quantize` (`eval` CLI / `exportMesh`) — opt-in `KHR_mesh_quantization` `.glb` output (`u16` positions, `i8` normals, `u16` UVs); `Native == WASM` deterministic math produces bit-identical `.glb` bytes across native and WASM
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
@@ -211,6 +215,26 @@ _lock = strand([(0.0, -0.16, 1.08), (0.04, -0.21, 0.94), (0.05, -0.20, 0.80)], w
 _cloak = revolve([(0.0, 0.0), (0.36, 0.0), (0.28, 0.35), (0.18, 0.68), (0.0, 0.68)], segs=48, elliptic=(1.15, 0.90), pleats=12, depth=0.14)
 _collar = loft3d([(frame((0, 0, 0.66), (0, 0, 1)), [(0.20, 0), (0, 0.17), (-0.20, 0), (0, -0.17)]), (frame((0, 0, 0.74), (0, 0, 1)), [(0.14, 0), (0, 0.13), (-0.14, 0), (0, -0.13)])], segs=16)
 bust_cloak = merge([_sculpt, _lock, _cloak, _collar]) | align_z0(0)
+```
+
+### Tier 1 Polish (Sharp Loft, Adaptive Lattice, Strict Decimate, UV/Oct Normals & Normal Transfer)
+```forma
+units(m)
+_blade = loft3d([[(0.0, 0.06, 0.0), (0.02, 0.0, 0.0), (0.0, -0.06, 0.0), (-0.02, 0.0, 0.0)], [(0.0, 0.04, 0.45), (0.015, 0.0, 0.45), (0.0, -0.04, 0.45), (-0.015, 0.0, 0.45)]], segs=16, sharp_corners=true, crease_angle=35.0)
+  | mat("steel", color=(0.72, 0.76, 0.82), metallic=0.9, roughness=0.22)
+  | slot("blade_edge")
+  | project_uv(mode="planar", axis="x", uv_rect=(0.0, 0.0, 0.5, 1.0))
+  | oct_normals(range="01")
+_proxy = sphere(0.18, segs=16, at=(0, 0, 0.22))
+_shell = box(0.28, 0.28, 0.28, at=(0.45, 0, 0.22))
+  | bevel(all, 0.02, segs=1)
+  | deform("lattice", nx=2, ny=2, nz=2, deltas=[(0,0,0),(0,0,0),(0,0,0),(0,0,0),(0,0,0.02),(0,0,0.02),(0,0,0.02),(0,0,0.02)], adaptive=true)
+  | decimate(ratio=0.50, strict=true)
+  | transfer_normals(_proxy, blend=0.8)
+  | project_uv(mode="box")
+  | oct_normals(range="01")
+  | slot("shell_body")
+tier1_demo = merge([_blade, _shell]) | align_z0(0)
 ```
 
 ---

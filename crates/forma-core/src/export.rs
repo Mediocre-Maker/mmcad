@@ -166,7 +166,37 @@ impl GltfMaterialRegistry {
 pub(crate) fn collect_scene_material_warnings<'a>(meshes: impl IntoIterator<Item = &'a PolyMesh>) -> Vec<String> {
     let mut reg = GltfMaterialRegistry::default();
     for mesh in meshes {
-        if mesh.materials.is_empty() || mesh.faces.is_empty() {
+        if mesh.faces.is_empty() {
+            continue;
+        }
+        let any_slots = mesh.faces.iter().any(|f| f.slot.is_some());
+        if any_slots {
+            let n_mats = mesh.materials.len();
+            let mut slot_mats: std::collections::BTreeMap<(String, usize), Material> =
+                std::collections::BTreeMap::new();
+            for f in &mesh.faces {
+                if f.verts.is_empty() {
+                    continue;
+                }
+                let base_gid = if n_mats > 0 { (f.mat_id as usize).min(n_mats - 1) } else { 0 };
+                let base_mat = if n_mats > 0 {
+                    mesh.materials[base_gid].clone()
+                } else {
+                    Material::default()
+                };
+                let slot_name = f.slot.clone().unwrap_or_else(|| base_mat.name.clone());
+                let key = (slot_name.clone(), base_gid);
+                slot_mats.entry(key).or_insert_with(|| Material {
+                    name: slot_name,
+                    ..base_mat
+                });
+            }
+            for mat in slot_mats.values() {
+                reg.register(mat);
+            }
+            continue;
+        }
+        if mesh.materials.is_empty() {
             continue;
         }
         let n_mats = mesh.materials.len();
@@ -406,6 +436,8 @@ fn encode_glb_mesh_data(
     };
 
     let has_mats = !mesh.materials.is_empty();
+    let has_uvs2 = mesh.has_uvs2();
+    let any_slots = mesh.faces.iter().any(|f| f.slot.is_some());
     let has_colors = mesh.has_vertex_colors();
     let custom_list: Vec<(&str, &crate::mesh::CustomAttr)> = mesh
         .custom_attrs
@@ -413,12 +445,68 @@ fn encode_glb_mesh_data(
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     let n_custom = custom_list.len();
-    let num_groups = if has_mats { mesh.materials.len() } else { 1 };
+    let (group_mats, face_group_ids): (Option<Vec<Material>>, Vec<usize>) = if any_slots {
+        let mut slot_map: std::collections::BTreeMap<(String, usize), Material> =
+            std::collections::BTreeMap::new();
+        for f in &mesh.faces {
+            let base_gid = if has_mats { (f.mat_id as usize).min(mesh.materials.len() - 1) } else { 0 };
+            let base_mat = if has_mats {
+                mesh.materials[base_gid].clone()
+            } else {
+                Material::default()
+            };
+            let sname = f.slot.clone().unwrap_or_else(|| base_mat.name.clone());
+            slot_map
+                .entry((sname.clone(), base_gid))
+                .or_insert_with(|| Material {
+                    name: sname,
+                    ..base_mat
+                });
+        }
+        let mut key_to_gid: std::collections::BTreeMap<(String, usize), usize> =
+            std::collections::BTreeMap::new();
+        let mut gmats = Vec::with_capacity(slot_map.len());
+        for (k, m) in slot_map {
+            key_to_gid.insert(k, gmats.len());
+            gmats.push(m);
+        }
+        let f_gids = mesh
+            .faces
+            .iter()
+            .map(|f| {
+                let base_gid = if has_mats { (f.mat_id as usize).min(mesh.materials.len() - 1) } else { 0 };
+                let sname = f.slot.clone().unwrap_or_else(|| {
+                    if has_mats {
+                        mesh.materials[base_gid].name.clone()
+                    } else {
+                        "default".to_string()
+                    }
+                });
+                key_to_gid[&(sname, base_gid)]
+            })
+            .collect();
+        (Some(gmats), f_gids)
+    } else {
+        (None, Vec::new())
+    };
+    let emit_mats = group_mats.is_some() || has_mats;
+    let num_groups = if let Some(ref gm) = group_mats {
+        gm.len().max(1)
+    } else if has_mats {
+        mesh.materials.len()
+    } else {
+        1
+    };
     let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
     let mut positions: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
     let mut uvs: Vec<[f64; 2]> = Vec::with_capacity(est_tris * 3);
+    let mut uvs2: Vec<[f64; 2]> = if has_uvs2 {
+        Vec::with_capacity(est_tris * 3)
+    } else {
+        Vec::new()
+    };
     let mut colors: Vec<[f32; 4]> = if has_colors {
         Vec::with_capacity(est_tris * 3)
     } else {
@@ -437,8 +525,11 @@ fn encode_glb_mesh_data(
     let mut bmax = [f64::NEG_INFINITY; 3];
     let mut uv_min = [f64::INFINITY; 2];
     let mut uv_max = [f64::NEG_INFINITY; 2];
+    let mut uv2_min = [f64::INFINITY; 2];
+    let mut uv2_max = [f64::NEG_INFINITY; 2];
 
     let use_weld = force_weld
+        || has_uvs2
         || has_colors
         || n_custom > 0
         || mesh.has_custom_normals()
@@ -458,9 +549,16 @@ fn encode_glb_mesh_data(
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
-        let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
+        let gid = if any_slots {
+            face_group_ids[fi]
+        } else if has_mats {
+            (f.mat_id as usize).min(num_groups - 1)
+        } else {
+            0
+        };
         let idxs = &mut group_indices[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
+        let has_face_uvs2 = f.uvs2.len() == f.verts.len();
         let has_face_cols = f.colors.len() == f.verts.len();
         let cn = &corner_normals[fi];
 
@@ -489,6 +587,15 @@ fn encode_glb_mesh_data(
                     triplanar_uv(v * scale, raw_n)
                 };
                 let uv = [uv_f32[0] as f64, uv_f32[1] as f64];
+                let uv2_f32 = if has_uvs2 && has_face_uvs2 {
+                    [
+                        crate::det_math::canon_f32(f.uvs2[ci][0]),
+                        crate::det_math::canon_f32(f.uvs2[ci][1]),
+                    ]
+                } else {
+                    [0.0, 0.0]
+                };
+                let uv2 = [uv2_f32[0] as f64, uv2_f32[1] as f64];
                 let col_f32 = if has_colors {
                     if has_face_cols {
                         crate::mesh::canon_rgba4(f.colors[ci])
@@ -535,6 +642,12 @@ fn encode_glb_mesh_data(
                     uv_min[k] = uv_min[k].min(uv[k]);
                     uv_max[k] = uv_max[k].max(uv[k]);
                 }
+                if has_uvs2 {
+                    for k in 0..2 {
+                        uv2_min[k] = uv2_min[k].min(uv2[k]);
+                        uv2_max[k] = uv2_max[k].max(uv2[k]);
+                    }
+                }
                 if use_weld {
                     let pf = [
                         crate::det_math::canon_f32(p[0] as f32),
@@ -560,6 +673,10 @@ fn encode_glb_mesh_data(
                     for &w in &k8 {
                         h = (h ^ (w as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     }
+                    if has_uvs2 {
+                        h = (h ^ (uv2_f32[0].to_bits() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        h = (h ^ (uv2_f32[1].to_bits() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    }
                     if has_colors {
                         for &c in &col_f32 {
                             h = (h ^ (c.to_bits() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -579,6 +696,9 @@ fn encode_glb_mesh_data(
                             positions.push(p);
                             normals.push(n);
                             uvs.push(uv);
+                            if has_uvs2 {
+                                uvs2.push(uv2);
+                            }
                             if has_colors {
                                 colors.push(col_f32);
                             }
@@ -590,8 +710,12 @@ fn encode_glb_mesh_data(
                         }
                         if vert_table[slot].0 == k8 {
                             let ci_existing = cur as usize;
-                            let col_ok = !has_colors
-                                || (0..4).all(|k| colors[ci_existing][k].to_bits() == col_f32[k].to_bits());
+                            let uv2_ok = !has_uvs2
+                                || ((uvs2[ci_existing][0] as f32).to_bits() == uv2_f32[0].to_bits()
+                                    && (uvs2[ci_existing][1] as f32).to_bits() == uv2_f32[1].to_bits());
+                            let col_ok = uv2_ok
+                                && (!has_colors
+                                    || (0..4).all(|k| colors[ci_existing][k].to_bits() == col_f32[k].to_bits()));
                             let custom_ok = col_ok
                                 && (0..n_custom).all(|ai| {
                                     (0..4).all(|k| {
@@ -610,6 +734,9 @@ fn encode_glb_mesh_data(
                     positions.push(p);
                     normals.push(n);
                     uvs.push(uv);
+                    if has_uvs2 {
+                        uvs2.push(uv2);
+                    }
                     if has_colors {
                         colors.push(col_f32);
                     }
@@ -743,6 +870,51 @@ fn encode_glb_mesh_data(
         (pos_acc, nrm_acc, uv_acc, 1.0)
     };
 
+    // Optional secondary UV set TEXCOORD_1 (FLOAT in raw mode, normalized UNSIGNED_SHORT under --quantize)
+    let uv2_acc = if has_uvs2 {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let uv2_off = bin.len();
+        if quantize {
+            let mut uv2_shift = [0.0f64; 2];
+            let mut uv2_scale = [1.0f64; 2];
+            for c in 0..2 {
+                if uv2_min[c] >= 0.0 && uv2_max[c] <= 1.0 {
+                    uv2_shift[c] = 0.0;
+                    uv2_scale[c] = 1.0;
+                } else if uv2_max[c] - uv2_min[c] <= 1.0 {
+                    let fl = uv2_min[c].floor();
+                    uv2_shift[c] = if uv2_max[c] - fl <= 1.0 { fl } else { uv2_min[c] };
+                    uv2_scale[c] = 1.0;
+                } else {
+                    uv2_shift[c] = uv2_min[c];
+                    uv2_scale[c] = (uv2_max[c] - uv2_min[c]).max(1e-12);
+                }
+            }
+            for uv in &uvs2 {
+                for c in 0..2 {
+                    let u01 = ((uv[c] - uv2_shift[c]) / uv2_scale[c]).clamp(0.0, 1.0);
+                    let qu = (u01 * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    bin.extend_from_slice(&qu.to_le_bytes());
+                }
+            }
+            let uv2_bv = push_bv(tables, uv2_off, uvs2.len() * 4, 4, 34962);
+            Some(push_acc(tables, uv2_bv, 5123, true, uvs2.len(), "VEC2", None))
+        } else {
+            for uv in &uvs2 {
+                for k in 0..2 {
+                    let c = crate::det_math::canon_f32(uv[k] as f32);
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let uv2_bv = push_bv(tables, uv2_off, uvs2.len() * 8, 0, 34962);
+            Some(push_acc(tables, uv2_bv, 5126, false, uvs2.len(), "VEC2", None))
+        }
+    } else {
+        None
+    };
+
     // Optional linear COLOR_0 (NO sRGB gamma conversion!)
     let col_acc = if has_colors {
         while bin.len() % 4 != 0 {
@@ -873,6 +1045,9 @@ fn encode_glb_mesh_data(
             prims_json,
             "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}"
         );
+        if let Some(u2a) = uv2_acc {
+            let _ = write!(prims_json, ",\"TEXCOORD_1\":{u2a}");
+        }
         if let Some(ca) = col_acc {
             let _ = write!(prims_json, ",\"COLOR_0\":{ca}");
         }
@@ -881,14 +1056,21 @@ fn encode_glb_mesh_data(
         }
         let _ = write!(prims_json, "}},\"indices\":{iacc},\"mode\":4");
         if let Some((tex_idx, fallback_m, fallback_r)) = shared_tex_info {
-            let mslot = if has_mats {
+            let mslot = if let Some(ref gm) = group_mats {
+                mat_reg.register_with_texture(&gm[gid], tex_idx)
+            } else if has_mats {
                 mat_reg.register_with_texture(&mesh.materials[gid], tex_idx)
             } else {
                 mat_reg.register_with_texture_params("baked_pbr", fallback_m, fallback_r, tex_idx)
             };
             let _ = write!(prims_json, ",\"material\":{mslot}");
-        } else if has_mats {
-            let mslot = mat_reg.register(&mesh.materials[gid]);
+        } else if emit_mats {
+            let m_ref = if let Some(ref gm) = group_mats {
+                &gm[gid]
+            } else {
+                &mesh.materials[gid]
+            };
+            let mslot = mat_reg.register(m_ref);
             let _ = write!(prims_json, ",\"material\":{mslot}");
         }
         prims_json.push('}');
@@ -975,10 +1157,14 @@ fn finish_glb_container(
             }
             let _ = write!(
                 js,
-                ",\"metallicFactor\":{},\"roughnessFactor\":{}}}}}",
+                ",\"metallicFactor\":{},\"roughnessFactor\":{}}}",
                 crate::det_math::canon_f32(m.metallic),
                 crate::det_math::canon_f32(m.roughness),
             );
+            if m.col[3] < 1.0 - 1e-6 {
+                js.push_str(",\"alphaMode\":\"BLEND\"");
+            }
+            js.push('}');
         }
         js.push(']');
     }

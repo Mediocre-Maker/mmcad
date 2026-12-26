@@ -40,6 +40,8 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     cur.tip_frames = mesh.tip_frames.clone();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let has_uvs = f.uvs.len() == f.verts.len();
+        let has_uvs2 = f.uvs2.len() == f.verts.len();
+        let has_nrms = f.normals.len() == f.verts.len();
         let has_cols = f.colors.len() == f.verts.len();
         for tri in mesh.triangulate_face_corners(fi) {
             let tv: SmallVec<[usize; 4]> =
@@ -47,9 +49,16 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             let nf = cur.add_face(tv, op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
             cur.faces[nf].crease_encode = f.crease_encode;
+            cur.faces[nf].slot = f.slot.clone();
             cur.faces[nf].tags = f.tags.clone();
             if has_uvs {
                 cur.faces[nf].uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
+            }
+            if has_uvs2 {
+                cur.faces[nf].uvs2 = vec![f.uvs2[tri[0]], f.uvs2[tri[1]], f.uvs2[tri[2]]];
+            }
+            if has_nrms {
+                cur.faces[nf].normals = vec![f.normals[tri[0]], f.normals[tri[1]], f.normals[tri[2]]];
             }
             if has_cols {
                 cur.faces[nf].colors = vec![f.colors[tri[0]], f.colors[tri[1]], f.colors[tri[2]]];
@@ -119,11 +128,26 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             let bc = get_mid(b, c, &mut next.verts);
             let ca = get_mid(c, a, &mut next.verts);
             let has_uvs = f.uvs.len() == 3;
+            let has_uvs2 = f.uvs2.len() == 3;
+            let has_nrms = f.normals.len() == 3;
             let has_cols = f.colors.len() == 3;
             let mid_uv = |u0: [f32; 2], u1: [f32; 2]| -> [f32; 2] {
                 [
                     crate::det_math::canon_f32((u0[0] + u1[0]) * 0.5),
                     crate::det_math::canon_f32((u0[1] + u1[1]) * 0.5),
+                ]
+            };
+            let mid_nrm = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                let n = Vec3::new(
+                    (a[0] as f64 + b[0] as f64) * 0.5,
+                    (a[1] as f64 + b[1] as f64) * 0.5,
+                    (a[2] as f64 + b[2] as f64) * 0.5,
+                );
+                let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+                [
+                    crate::det_math::canon_f32(nu.x as f32),
+                    crate::det_math::canon_f32(nu.y as f32),
+                    crate::det_math::canon_f32(nu.z as f32),
                 ]
             };
             let mid_col = |c0: [f32; 4], c1: [f32; 4]| -> [f32; 4] {
@@ -138,6 +162,32 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
                     [uab, f.uvs[1], ubc],
                     [uca, ubc, f.uvs[2]],
                     [uab, ubc, uca],
+                ])
+            } else {
+                None
+            };
+            let sub_uvs2 = if has_uvs2 {
+                let uab = mid_uv(f.uvs2[0], f.uvs2[1]);
+                let ubc = mid_uv(f.uvs2[1], f.uvs2[2]);
+                let uca = mid_uv(f.uvs2[2], f.uvs2[0]);
+                Some([
+                    [f.uvs2[0], uab, uca],
+                    [uab, f.uvs2[1], ubc],
+                    [uca, ubc, f.uvs2[2]],
+                    [uab, ubc, uca],
+                ])
+            } else {
+                None
+            };
+            let sub_nrms = if has_nrms {
+                let nab = mid_nrm(f.normals[0], f.normals[1]);
+                let nbc = mid_nrm(f.normals[1], f.normals[2]);
+                let nca = mid_nrm(f.normals[2], f.normals[0]);
+                Some([
+                    [f.normals[0], nab, nca],
+                    [nab, f.normals[1], nbc],
+                    [nca, nbc, f.normals[2]],
+                    [nab, nbc, nca],
                 ])
             } else {
                 None
@@ -159,9 +209,16 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
                 let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
                 next.faces[nf].mat_id = f.mat_id;
                 next.faces[nf].crease_encode = f.crease_encode;
+                next.faces[nf].slot = f.slot.clone();
                 next.faces[nf].tags = f.tags.clone();
                 if let Some(ref su) = sub_uvs {
                     next.faces[nf].uvs = su[ti].to_vec();
+                }
+                if let Some(ref su2) = sub_uvs2 {
+                    next.faces[nf].uvs2 = su2[ti].to_vec();
+                }
+                if let Some(ref sn) = sub_nrms {
+                    next.faces[nf].normals = sn[ti].to_vec();
                 }
                 if let Some(ref sc) = sub_cols {
                     next.faces[nf].colors = sc[ti].to_vec();
@@ -548,6 +605,7 @@ pub fn solidify_mesh(
             let ofi = out.add_face(ov, op_id, Some("outer"));
             out.faces[ofi].mat_id = f.mat_id;
             out.faces[ofi].crease_encode = f.crease_encode;
+            out.faces[ofi].slot = f.slot.clone();
             for t in &f.tags {
                 out.faces[ofi].add_tag(t.clone());
             }
@@ -557,6 +615,7 @@ pub fn solidify_mesh(
             let ifi = out.add_face(iv, op_id, Some("cavity"));
             out.faces[ifi].mat_id = f.mat_id;
             out.faces[ifi].crease_encode = f.crease_encode;
+            out.faces[ifi].slot = f.slot.clone();
             patch_inner_fis.push(ifi);
 
             if orig_n.len_sq() > 1e-12 {
@@ -1027,7 +1086,22 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                 continue;
             }
             let has_uvs = f.uvs.len() == k;
+            let has_uvs2 = f.uvs2.len() == k;
+            let has_nrms = f.normals.len() == k;
             let has_cols = f.colors.len() == k;
+            let mid_nrm = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                let n = Vec3::new(
+                    (a[0] as f64 + b[0] as f64) * 0.5,
+                    (a[1] as f64 + b[1] as f64) * 0.5,
+                    (a[2] as f64 + b[2] as f64) * 0.5,
+                );
+                let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+                [
+                    crate::det_math::canon_f32(nu.x as f32),
+                    crate::det_math::canon_f32(nu.y as f32),
+                    crate::det_math::canon_f32(nu.z as f32),
+                ]
+            };
             let mut mids: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
             for i in 0..k {
                 mids.push(get_mid(f.verts[i], f.verts[(i + 1) % k], &mut next.verts));
@@ -1046,6 +1120,28 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                         [uab, ubc, uca],
                     ]
                 });
+                let sub_uvs2 = has_uvs2.then(|| {
+                    let uab = mid_uv(f.uvs2[0], f.uvs2[1]);
+                    let ubc = mid_uv(f.uvs2[1], f.uvs2[2]);
+                    let uca = mid_uv(f.uvs2[2], f.uvs2[0]);
+                    [
+                        [f.uvs2[0], uab, uca],
+                        [uab, f.uvs2[1], ubc],
+                        [uca, ubc, f.uvs2[2]],
+                        [uab, ubc, uca],
+                    ]
+                });
+                let sub_nrms = has_nrms.then(|| {
+                    let nab = mid_nrm(f.normals[0], f.normals[1]);
+                    let nbc = mid_nrm(f.normals[1], f.normals[2]);
+                    let nca = mid_nrm(f.normals[2], f.normals[0]);
+                    [
+                        [f.normals[0], nab, nca],
+                        [nab, f.normals[1], nbc],
+                        [nca, nbc, f.normals[2]],
+                        [nab, nbc, nca],
+                    ]
+                });
                 let sub_cols = has_cols.then(|| {
                     let cab = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[0], f.colors[1], 0.5);
                     let cbc = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[1], f.colors[2], 0.5);
@@ -1061,9 +1157,16 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                     let nfi = next.add_face(SmallVec::from_slice(&t), op_id, None);
                     next.faces[nfi].mat_id = f.mat_id;
                     next.faces[nfi].crease_encode = f.crease_encode;
+                    next.faces[nfi].slot = f.slot.clone();
                     next.faces[nfi].tags = f.tags.clone();
                     if let Some(ref su) = sub_uvs {
                         next.faces[nfi].uvs = su[ti].to_vec();
+                    }
+                    if let Some(ref su2) = sub_uvs2 {
+                        next.faces[nfi].uvs2 = su2[ti].to_vec();
+                    }
+                    if let Some(ref sn) = sub_nrms {
+                        next.faces[nfi].normals = sn[ti].to_vec();
                     }
                     if let Some(ref sc) = sub_cols {
                         next.faces[nfi].colors = sc[ti].to_vec();
@@ -1106,6 +1209,29 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                 } else {
                     [0.0, 0.0]
                 };
+                let uv2_avg = if has_uvs2 {
+                    let inv = 1.0 / (k as f64);
+                    [
+                        crate::det_math::canon_f32((f.uvs2.iter().map(|u| u[0] as f64).sum::<f64>() * inv) as f32),
+                        crate::det_math::canon_f32((f.uvs2.iter().map(|u| u[1] as f64).sum::<f64>() * inv) as f32),
+                    ]
+                } else {
+                    [0.0, 0.0]
+                };
+                let nrm_avg = if has_nrms {
+                    let mut s = Vec3::ZERO;
+                    for nr in &f.normals {
+                        s += Vec3::new(nr[0] as f64, nr[1] as f64, nr[2] as f64);
+                    }
+                    let su = if s.len_sq() > 1e-24 { s.normalized() } else { Vec3::Z };
+                    [
+                        crate::det_math::canon_f32(su.x as f32),
+                        crate::det_math::canon_f32(su.y as f32),
+                        crate::det_math::canon_f32(su.z as f32),
+                    ]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
                 let col_avg = if has_cols {
                     crate::mesh::avg_attr4(crate::mesh::CustomAttrKind::Vec4, &f.colors)
                 } else {
@@ -1121,6 +1247,7 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                     );
                     next.faces[nfi].mat_id = f.mat_id;
                     next.faces[nfi].crease_encode = f.crease_encode;
+                    next.faces[nfi].slot = f.slot.clone();
                     next.faces[nfi].tags = f.tags.clone();
                     if has_uvs {
                         next.faces[nfi].uvs = vec![
@@ -1128,6 +1255,22 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
                             mid_uv(f.uvs[ci], f.uvs[next_ci]),
                             uv_avg,
                             mid_uv(f.uvs[prev_ci], f.uvs[ci]),
+                        ];
+                    }
+                    if has_uvs2 {
+                        next.faces[nfi].uvs2 = vec![
+                            f.uvs2[ci],
+                            mid_uv(f.uvs2[ci], f.uvs2[next_ci]),
+                            uv2_avg,
+                            mid_uv(f.uvs2[prev_ci], f.uvs2[ci]),
+                        ];
+                    }
+                    if has_nrms {
+                        next.faces[nfi].normals = vec![
+                            f.normals[ci],
+                            mid_nrm(f.normals[ci], f.normals[next_ci]),
+                            nrm_avg,
+                            mid_nrm(f.normals[prev_ci], f.normals[ci]),
                         ];
                     }
                     if has_cols {
@@ -1303,18 +1446,33 @@ fn bernstein_basis(n: usize, u: f64, out: &mut [f64; 8]) {
     }
 }
 
-/// Multi-cell tensor-product Bernstein Bézier 3D Free-Form Deformation (FFD Lattice).
+/// Subdivision policy for `deform_lattice_grid_ex`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatticeSubdiv {
+    /// Explicit `subdivs=0`: deform vertices directly with zero subdivision (exact `1.0x` triangle count).
+    None,
+    /// Explicit `subdivs>=1`: refine via `subdivide_for_deform` with fixed step count.
+    Fixed(usize),
+    /// Backward-compatible default when `subdivs` is omitted and `adaptive=false`.
+    Auto,
+    /// Skip subdivision when the mesh already has sufficient edge resolution along active lattice axes;
+    /// still subdivide coarse low-poly meshes (such as a 12-tri box).
+    Adaptive,
+}
+
+/// Multi-cell tensor-product Bernstein Bézier 3D Free-Form Deformation (FFD Lattice) with explicit
+/// subdivision policy (`None`, `Fixed(n)`, `Auto`, or `Adaptive`).
 /// Control points are ordered `iz * (ny * nx) + iy * nx + ix` (`nx, ny, nz` in `2..=8`).
 /// At `nx=ny=nz=2` this equals exact trilinear FFD.
 #[allow(clippy::too_many_arguments)]
-pub fn deform_lattice_grid(
+pub fn deform_lattice_grid_ex(
     mesh: &PolyMesh,
     nx: usize,
     ny: usize,
     nz: usize,
     ctrl_or_deltas: &[Vec3],
     is_deltas: bool,
-    subdivs: usize,
+    subdiv_mode: LatticeSubdiv,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() {
@@ -1335,12 +1493,60 @@ pub fn deform_lattice_grid(
     if ctrl_or_deltas.iter().any(|p| !p.is_finite()) {
         return Err("lattice: control points must be finite".into());
     }
-    let steps = if subdivs > 0 {
-        subdivs.clamp(2, 24)
-    } else {
-        (3 * nx.max(ny).max(nz)).clamp(6, 16)
+    let mut out = match subdiv_mode {
+        LatticeSubdiv::None => mesh.clone(),
+        LatticeSubdiv::Fixed(n) => subdivide_for_deform(mesh, 'z', n.clamp(1, 24), op_id),
+        LatticeSubdiv::Auto => {
+            let steps = (3 * nx.max(ny).max(nz)).clamp(6, 16);
+            subdivide_for_deform(mesh, 'z', steps, op_id)
+        }
+        LatticeSubdiv::Adaptive => {
+            let bb0 = mesh.aabb();
+            let sz0 = bb0.size();
+            let mut max_dx = 0.0f64;
+            let mut max_dy = 0.0f64;
+            let mut max_dz = 0.0f64;
+            for f in &mesh.faces {
+                let k = f.verts.len();
+                for i in 0..k {
+                    let a = mesh.verts[f.verts[i]];
+                    let b = mesh.verts[f.verts[(i + 1) % k]];
+                    max_dx = max_dx.max((a.x - b.x).abs());
+                    max_dy = max_dy.max((a.y - b.y).abs());
+                    max_dz = max_dz.max((a.z - b.z).abs());
+                }
+            }
+            let thresh_x = if sz0.x > 1e-6 {
+                (sz0.x / (nx.max(3) as f64)) * 1.15
+            } else {
+                f64::INFINITY
+            };
+            let thresh_y = if sz0.y > 1e-6 {
+                (sz0.y / (ny.max(3) as f64)) * 1.15
+            } else {
+                f64::INFINITY
+            };
+            let thresh_z = if sz0.z > 1e-6 {
+                (sz0.z / (nz.max(3) as f64)) * 1.15
+            } else {
+                f64::INFINITY
+            };
+            if max_dx <= thresh_x && max_dy <= thresh_y && max_dz <= thresh_z {
+                mesh.clone()
+            } else {
+                let min_thresh = thresh_x.min(thresh_y).min(thresh_z).max(1e-6);
+                let (dom_axis, dom_len) = if sz0.x >= sz0.y && sz0.x >= sz0.z {
+                    ('x', sz0.x)
+                } else if sz0.y >= sz0.z {
+                    ('y', sz0.y)
+                } else {
+                    ('z', sz0.z)
+                };
+                let steps = ((dom_len / min_thresh).ceil() as usize).clamp(4, 16);
+                subdivide_for_deform(mesh, dom_axis, steps, op_id)
+            }
+        }
     };
-    let mut out = subdivide_for_deform(mesh, 'z', steps, op_id);
     let (nc, face_comp, vol_before) = component_signed_vols(&out);
     let bb = out.aabb();
     let sz = bb.size();
@@ -1396,6 +1602,26 @@ pub fn deform_lattice_grid(
     }
     flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
     Ok(out)
+}
+
+/// Backward-compatible multi-cell Bernstein Bézier FFD lattice (`subdivs == 0` uses `LatticeSubdiv::Auto`).
+#[allow(clippy::too_many_arguments)]
+pub fn deform_lattice_grid(
+    mesh: &PolyMesh,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    ctrl_or_deltas: &[Vec3],
+    is_deltas: bool,
+    subdivs: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let mode = if subdivs > 0 {
+        LatticeSubdiv::Fixed(subdivs)
+    } else {
+        LatticeSubdiv::Auto
+    };
+    deform_lattice_grid_ex(mesh, nx, ny, nz, ctrl_or_deltas, is_deltas, mode, op_id)
 }
 
 /// Trilinear 3D Free-Form Deformation (FFD Lattice) mapping the mesh AABB into 8 deformed corner points:

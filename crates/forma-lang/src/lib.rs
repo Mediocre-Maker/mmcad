@@ -114,8 +114,8 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
 name=expr|op; def f(a,b=1)=expr; [expr for i in range(n|a,b|a,b,s)]
 Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|extrude2d(p2,z0,z1,holes=)|bevel_extrude(p2,z0,z1,mode=,angle=)|revolve(rz,segs=,elliptic=,pleats=,depth=)|loft(z_p2)|loft3d(s,segs=,closed=,subdiv=)|arc_tube(c,rx,rz,a0,a1,r=)|tube(p3,r=)|strand(p3,w=,t=,n=,twist=,segs=,blunt=,subdiv=,band_attr=)
-Ops: add(b,at=)|cut(b,at=)|intersect(b)|join(b)|inst(p,at=,rot=,scale=)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=)|shell(t,open_top=)|subsurf(1,crease=)|bevel(e,w,segs=)|crease(a)|extrude(f,d)|inset(f,amt,depth=)|deform(m,...)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(ax,m,v)|on(b)|align_z0(z)|mat(n,color=,metallic=,roughness=)|color(r,g,b)|vcolor(r,g,b,a=)|smooth_normals()|volume_normals()|intent(s)|clearance(a,b)|section(p,z)
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|extrude2d(p2,z0,z1,holes=)|bevel_extrude(p2,z0,z1,m=)|revolve(rz,segs=,pleats=,depth=)|loft(z_p2)|loft3d(s,segs=,closed=,subdiv=,sharp_corners=)|arc_tube(c,rx,rz,a0,a1,r=)|tube(p3,r=)|strand(p3,w=,t=,n=,band_attr=)
+Ops: add(b,at=)|cut(b,at=)|intersect(b)|join(b)|inst(p,at=,rot=,scale=)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=)|shell(t,open_top=)|subsurf(1,crease=)|bevel(e,w,segs=)|crease(a)|extrude(f,d)|inset(f,amt,depth=)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(ax,m,v)|on(b)|align_z0(z)|mat(n,color=,m=,r=,a=)|slot(n,f=)|color(r,g,b)|vcolor(r,g,b,a=)|smooth_normals()|volume_normals()|transfer_normals(p,b=)|project_uv(m,ax)|oct_normals(s,r=)|intent(s)|clearance(a,b)|section(p,z)
 Nature: hull|branches|tips|tufts|subdivide|displace|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el,out=)|on_hull_normal(az,el)
 Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print"#;
 
@@ -136,7 +136,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `deform(\"curve\", path=[(x,y,z),...], axis=x|y|z)` — parallel-transport curve warp (accepts `bezier()`/`nurbs()`)\n\
              - `deform(\"pull\"|\"push\"|\"inflate\"|\"pinch\"|\"flatten\", at=(x,y,z), r=0.2, dir=(0,0,1), strength=0.05, falloff=\"smooth\"|\"linear\"|\"sharp\", mirror_x=false, subdivs=0)` — aliases `center`/`radius`/`factor`/`amount`. Falloff for `t=clamp(dist/r,0,1)`: `smooth=(1-t^2)^2`, `linear=1-t`, `sharp=(1-t)^2`. `mirror_x=true` evaluates primary `(at,dir)` and mirrored `((-at.x,at.y,at.z),(-dir.x,dir.y,dir.z))` symmetrically from original positions.\n\
              - `deform(\"lattice\", corners=[8 Vec3])` — backward-compatible 2x2x2 trilinear FFD cage\n\
-             - `deform(\"lattice\", nx=2, ny=2, nz=2, points=[nx*ny*nz Vec3] | deltas=[nx*ny*nz Vec3], subdivs=0)` — tensor-product Bernstein Bezier FFD (`nx,ny,nz` in `2..=8`; index order `iz*(ny*nx)+iy*nx+ix`; `offsets=` aliases `deltas=`)"
+             - `deform(\"lattice\", nx=2, ny=2, nz=2, points=[nx*ny*nz Vec3] | deltas=[nx*ny*nz Vec3], subdivs=, adaptive=false)` — tensor-product Bernstein Bezier FFD (`nx,ny,nz` in `2..=8`; index order `iz*(ny*nx)+iy*nx+ix`; `offsets=` aliases `deltas=`). Explicit `subdivs=0` skips subdivision (exact 1.0x triangle count); `adaptive=true` skips subdivision when the mesh already has sufficient edge/vertex resolution along the lattice axes while still subdividing coarse low-poly inputs; omitted `subdivs` with `adaptive=false` preserves automatic subdivision."
         ),
         "curves" => Ok(
             "Forma-Pipe // Curves, Sketch Holes, Pleated Revolve & 3D Loft:\n\
@@ -144,7 +144,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path\n\
              - `extrude2d(outer, z0, z1, holes=[[(x,y),...], ...])` -> watertight extrusion with inner holes (no booleans)\n\
              - `revolve([(r,z),...], segs=32, elliptic=(1.0,1.0), pleats=0, depth=0.0, phase=0.0)` -> `x=r_eff*ex*cos(t)`, `y=r_eff*ey*sin(t)`, `r_eff=r*(1+depth*cos(pleats*t+phase))` (`|depth|<0.85`, pole closure at `r=0`, warns if `segs<2*pleats`)\n\
-             - `loft3d(sections, segs=24, closed=false, subdiv=0)` -> accepts framed 2D sections `[(Frame, [(u,v),...]), ...]` or `[((ox,oy,oz), (tx,ty,tz), [(u,v),...]), ...]` (parallel-transport aligned) OR explicit 3D closed polygon loops `[[(x,y,z),...], ...]` (minimum-twist cyclic resampling, Catmull-Rom ring subdivision when `subdiv>0`, watertight ear-clipped caps or closed loop)\n\
+             - `loft3d(sections, segs=24, closed=false, subdiv=0, sharp_corners=false, crease_angle=35.0)` -> accepts framed 2D sections `[(Frame, [(u,v),...]), ...]` or `[((ox,oy,oz), (tx,ty,tz), [(u,v),...]), ...]` (parallel-transport aligned) OR explicit 3D closed polygon loops `[[(x,y,z),...], ...]` (minimum-twist cyclic resampling, Catmull-Rom ring subdivision when `subdiv>0`, watertight ear-clipped caps or closed loop). When `sharp_corners=true`, vertices whose exterior turning angle >= `crease_angle` deg are pinned, remaining `segs` are allocated proportionally across spans (Largest-Remainder), corners align deterministically across sections, and longitudinal sharp edges receive split normals.\n\
              - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep\n\
              - `strand(path, width=0.20, thick=0.4*width, normal=None, twist=0.0, segs=8, blunt=false, subdiv=2, band_attr=None, band_id=0.0)` -> watertight elliptical ribbon/lock/horn sweep with normalized `TEXCOORD_0` `(u_across, v_along)` in `[0..1]`; optional `band_attr=\"_HAIR_BAND\"` (alias `attr=`) emits `VEC4` `(u_across, v_along, width_ratio, band_id)`\n\
              - `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` / `on_hull_normal(az, el, center=..., radius=..., crown_volume=0.0, top_lift=0.0)` -> ellipsoid placement & analytic unit outward normal (Z-up: `+Z` crown `el=+90`, `-Y` front `az=0`, `+X` right `az=+90`, `+Y` back `az=+-180`; `el` in `-90..90`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70` deg)"
@@ -155,10 +155,14 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `vattr(\"_NAME\", (x,y,z)|(x,y,z,w), kind=vec3|vec4|normal, faces=)` — assigns custom glTF 2.0 vertex attribute (name must start with `_`, uppercase ASCII/digits/`_`)\n\
              - `smooth_normals(attr=\"_OUTLINE_NORMAL\")` — position-welded area-weighted unit smooth normals ignoring `crease` splits (transformed & renormalized by `rot`/`scale`/`mirror`)\n\
              - `volume_normals(center=(0,0,0), radius=(1,1,1), attr=\"_VOLUME_NORMAL\")` — analytic outward ellipsoid proxy normals `normalize((p-center)/radius^2)`\n\
+             - `transfer_normals(proxy, blend=1.0, attr=None, faces=None)` — BVH nearest-triangle barycentric normal transfer mixed by `blend` in `[0..1]`; `attr=None` writes explicit shading `NORMAL`, `attr=\"_NAME\"` writes `Normal3` custom attr (max macro call budget bumped to 32,768 with depth guard 48)\n\
+             - `project_uv(mode=\"planar\"|\"cylindrical\"|\"box\", axis=\"z\", bounds=None, uv_rect=(0,0,1,1), channel=0, faces=None)` — deterministic analytical projection into `TEXCOORD_0` (`channel=0`) or `TEXCOORD_1` (`channel=1`). Z-up planar axis->(u,v): `z/+z -> (x,y)`, `-z -> (max.x-x,y)`, `y/-y -> (x,z)`, `+y -> (max.x-x,z)`, `x/+x -> (y,z)`, `-x -> (max.y-y,z)`. Cylindrical uses `atan2(rx,ry)/(2*pi)+0.5` around bounds center (`z`: `rx=x-cx, ry=-(y-cy)`; `y`: `rx=x-cx, ry=z-cz`; `x`: `rx=y-cy, ry=z-cz`) with seam-unwrap and pole averaging. Box picks dominant face normal axis (`X>=Y>=Z`).\n\
+             - `oct_normals(src=\"_OUTLINE_NORMAL\", range=\"01\"|\"snorm\")` (alias `pack_oct_normals`) — packs glTF Y-up `(nx,nz,-ny)` octahedral normals into `TEXCOORD_1` (falls back to welded smooth normals if `_OUTLINE_NORMAL` is absent; prefer `range=\"01\"` with `--quantize`). GLSL/WGSL decode: `e = (range==\"01\") ? uv*2.0-1.0 : uv; n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y)); t = max(-n.z, 0.0); n.x += (n.x >= 0.0) ? -t : t; n.y += (n.y >= 0.0) ? -t : t; return normalize(n);`\n\
+             - `material_slot(name, faces=None)` (alias `slot`) — splits exported glTF `primitives[]`/`materials[]` deterministically (`BTreeMap` order) without clobbering PBR `color`/`alpha`/`metallic`/`roughness`\n\
              - `crease(angle=35, weighted=true)` / `smooth(angle=35, weighted=true)` / `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB\n\
              - `unwrap(angle=45, margin=0.01)` — pure-Rust LSCM conformal UV unwrap + MaxRects atlas pack into [0,1]^2\n\
              - `bake(size=512)` — bakes procedural shaders (`steel|wood|bronze|stone|strata|bark|...`) + bevel ridge/cavity accents into one shared non-overlapping PNG `baseColorTexture` while preserving distinct per-part `metallicFactor`/`roughnessFactor` glTF materials\n\
-             - `decimate(ratio=0.5, faces=)` — Link-Condition QEM LOD reduction keeping WT=ok NM=0"
+             - `decimate(ratio=0.5, faces=None, strict=true, preserve_creases=true, preserve_uv=true)` — strict-safe QEM LOD with spatial 1-ring self-intersection rejection, normal-flip/sliver rejection, seam/UV/COLOR_0 penalties, attribute interpolation (`TEXCOORD_0/1`, `COLOR_0`, `Normal3`), and bounded step-back snapshot recovery with WARN"
         ),
         "remesh" => Ok(
             "Forma-Pipe // Remesh, Bisect & Import:\n\
@@ -170,7 +174,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\
              - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes or composites all public parts for `.png` (`--scene --render`) and `.svg` previews.\n\
              - `--view <quad|iso|front|right|top|back|left|bottom>` selects single-view or 2x2 studio PNG framing (isometric PNG matches SVG `ISOMETRIC 3/4` orientation).\n\
-             - `mat(name, color=(r,g,b), ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters."
+             - `mat(name, color=(r,g,b)|(r,g,b,a), alpha=, faces=, ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), emits `alphaMode: BLEND` when `alpha < 1`, deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters. `material_slot(name, faces=)` (alias `slot`) splits glTF `primitives[]` deterministically in `BTreeMap` order without clobbering PBR values."
         ),
         "print" | "dfm" => Ok(
             "Forma-Pipe // Units & 3D-Printing DFM Gate:\n\
@@ -668,6 +672,11 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
             "\"round\"", "\"min\"", "\"max\"", "\"clamp\"", "\"pow\"", "\"backlash\"",
             "\"strand\"", "\"on_hull\"", "\"on_hull_normal\"",
             "\"loft3d\"", "\"vcolor\"", "\"vattr\"", "\"smooth_normals\"", "\"volume_normals\"",
+            "\"sharp_corners\"", "\"crease_angle\"", "\"adaptive\"", "\"strict\"",
+            "\"preserve_creases\"", "\"preserve_uv\"", "\"project_uv\"", "\"oct_normals\"",
+            "\"pack_oct_normals\"", "\"material_slot\"", "\"slot\"", "\"transfer_normals\"",
+            "\"uv_rect\"", "\"channel\"", "\"range\"", "\"proxy\"", "\"planar\"",
+            "\"cylindrical\"", "\"snorm\"",
             "\"band_attr\"", "\"band_id\"", "\"elliptic\"", "\"pleats\"", "\"falloff\"", "\"mirror_x\"",
         ] {
             assert!(SPEC_PIPE_GBNF.contains(kw), "GBNF missing terminal {kw}");

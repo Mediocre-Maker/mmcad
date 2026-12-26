@@ -574,6 +574,8 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let has_uvs = f.uvs.len() == f.verts.len();
+        let has_uvs2 = f.uvs2.len() == f.verts.len();
+        let has_nrms = f.normals.len() == f.verts.len();
         let has_cols = f.colors.len() == f.verts.len();
         for tri in mesh.triangulate_face_corners(fi) {
             let tv: SmallVec<[usize; 4]> =
@@ -581,9 +583,16 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
             let nf = cur.add_face(tv, op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
             cur.faces[nf].crease_encode = f.crease_encode;
+            cur.faces[nf].slot = f.slot.clone();
             cur.faces[nf].tags = f.tags.clone();
             if has_uvs {
                 cur.faces[nf].uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
+            }
+            if has_uvs2 {
+                cur.faces[nf].uvs2 = vec![f.uvs2[tri[0]], f.uvs2[tri[1]], f.uvs2[tri[2]]];
+            }
+            if has_nrms {
+                cur.faces[nf].normals = vec![f.normals[tri[0]], f.normals[tri[1]], f.normals[tri[2]]];
             }
             if has_cols {
                 cur.faces[nf].colors = vec![f.colors[tri[0]], f.colors[tri[1]], f.colors[tri[2]]];
@@ -661,6 +670,8 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                 mid_map.get(edge_key(v[2], v[0])),
             ];
             let has_uvs = f.uvs.len() == 3;
+            let has_uvs2 = f.uvs2.len() == 3;
+            let has_nrms = f.normals.len() == 3;
             let has_cols = f.colors.len() == 3;
             let split_cnt = m.iter().filter(|x| x.is_some()).count();
             // Corner index encoding: 0=v0, 1=v1, 2=v2, 3=mid(0,1), 4=mid(1,2), 5=mid(2,0)
@@ -668,6 +679,19 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                 [
                     det_math::canon_f32((a[0] + b[0]) * 0.5),
                     det_math::canon_f32((a[1] + b[1]) * 0.5),
+                ]
+            };
+            let mid_nrm = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                let n = Vec3::new(
+                    (a[0] as f64 + b[0] as f64) * 0.5,
+                    (a[1] as f64 + b[1] as f64) * 0.5,
+                    (a[2] as f64 + b[2] as f64) * 0.5,
+                );
+                let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+                [
+                    det_math::canon_f32(nu.x as f32),
+                    det_math::canon_f32(nu.y as f32),
+                    det_math::canon_f32(nu.z as f32),
                 ]
             };
             let push_tri_idx = |dst: &mut PolyMesh, dst_attrs: &mut std::collections::BTreeMap<String, crate::mesh::CustomAttr>, c_ids: [usize; 3]| {
@@ -679,6 +703,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                 let nf = dst.add_face(SmallVec::from_slice(&tri), op_id, None);
                 dst.faces[nf].mat_id = f.mat_id;
                 dst.faces[nf].crease_encode = f.crease_encode;
+                dst.faces[nf].slot = f.slot.clone();
                 dst.faces[nf].tags = f.tags.clone();
                 if has_uvs {
                     let uv6 = [
@@ -690,6 +715,28 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                         mid_uv(f.uvs[2], f.uvs[0]),
                     ];
                     dst.faces[nf].uvs = vec![uv6[c_ids[0]], uv6[c_ids[1]], uv6[c_ids[2]]];
+                }
+                if has_uvs2 {
+                    let uv6 = [
+                        f.uvs2[0],
+                        f.uvs2[1],
+                        f.uvs2[2],
+                        mid_uv(f.uvs2[0], f.uvs2[1]),
+                        mid_uv(f.uvs2[1], f.uvs2[2]),
+                        mid_uv(f.uvs2[2], f.uvs2[0]),
+                    ];
+                    dst.faces[nf].uvs2 = vec![uv6[c_ids[0]], uv6[c_ids[1]], uv6[c_ids[2]]];
+                }
+                if has_nrms {
+                    let n6 = [
+                        f.normals[0],
+                        f.normals[1],
+                        f.normals[2],
+                        mid_nrm(f.normals[0], f.normals[1]),
+                        mid_nrm(f.normals[1], f.normals[2]),
+                        mid_nrm(f.normals[2], f.normals[0]),
+                    ];
+                    dst.faces[nf].normals = vec![n6[c_ids[0]], n6[c_ids[1]], n6[c_ids[2]]];
                 }
                 if has_cols {
                     let col6 = [
