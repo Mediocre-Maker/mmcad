@@ -406,12 +406,28 @@ fn encode_glb_mesh_data(
     };
 
     let has_mats = !mesh.materials.is_empty();
+    let has_colors = mesh.has_vertex_colors();
+    let custom_list: Vec<(&str, &crate::mesh::CustomAttr)> = mesh
+        .custom_attrs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let n_custom = custom_list.len();
     let num_groups = if has_mats { mesh.materials.len() } else { 1 };
     let est_tris = mesh.faces.len() * 2;
     let corner_normals = mesh.compute_corner_normals();
     let mut positions: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
     let mut normals: Vec<[f64; 3]> = Vec::with_capacity(est_tris * 3);
     let mut uvs: Vec<[f64; 2]> = Vec::with_capacity(est_tris * 3);
+    let mut colors: Vec<[f32; 4]> = if has_colors {
+        Vec::with_capacity(est_tris * 3)
+    } else {
+        Vec::new()
+    };
+    let mut custom_bufs: Vec<Vec<[f32; 4]>> = custom_list
+        .iter()
+        .map(|_| Vec::with_capacity(est_tris * 3))
+        .collect();
     let mut group_indices: Vec<Vec<u32>> = (0..num_groups).map(|_| Vec::new()).collect();
     if num_groups == 1 {
         group_indices[0].reserve(est_tris * 3);
@@ -422,8 +438,11 @@ fn encode_glb_mesh_data(
     let mut uv_min = [f64::INFINITY; 2];
     let mut uv_max = [f64::NEG_INFINITY; 2];
 
-    let use_weld =
-        force_weld || mesh.has_custom_normals() || mesh.faces.iter().any(|f| !f.uvs.is_empty());
+    let use_weld = force_weld
+        || has_colors
+        || n_custom > 0
+        || mesh.has_custom_normals()
+        || mesh.faces.iter().any(|f| !f.uvs.is_empty());
     let (mut vert_table, table_mask): (Vec<([u32; 8], u32)>, usize) = if use_weld {
         let total_corners: usize = mesh
             .faces
@@ -435,12 +454,14 @@ fn encode_glb_mesh_data(
     } else {
         (Vec::new(), 0)
     };
+    let mut tmp_custom: Vec<[f32; 4]> = vec![[0.0; 4]; n_custom];
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let raw_n = mesh.face_normal(fi);
         let gid = if has_mats { (f.mat_id as usize).min(num_groups - 1) } else { 0 };
         let idxs = &mut group_indices[gid];
         let has_face_uvs = f.uvs.len() == f.verts.len();
+        let has_face_cols = f.colors.len() == f.verts.len();
         let cn = &corner_normals[fi];
 
         for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
@@ -468,6 +489,44 @@ fn encode_glb_mesh_data(
                     triplanar_uv(v * scale, raw_n)
                 };
                 let uv = [uv_f32[0] as f64, uv_f32[1] as f64];
+                let col_f32 = if has_colors {
+                    if has_face_cols {
+                        crate::mesh::canon_rgba4(f.colors[ci])
+                    } else {
+                        [1.0, 1.0, 1.0, 1.0]
+                    }
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                for (ai, &(_, attr)) in custom_list.iter().enumerate() {
+                    let raw_val = if fi < attr.corners.len() && ci < attr.corners[fi].len() {
+                        attr.corners[fi][ci]
+                    } else if attr.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        [0.0, 0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    tmp_custom[ai] = if attr.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        let d_rot = conv_dir_f64(Vec3::new(
+                            raw_val[0] as f64,
+                            raw_val[1] as f64,
+                            raw_val[2] as f64,
+                        ));
+                        let dl = (d_rot[0] * d_rot[0] + d_rot[1] * d_rot[1] + d_rot[2] * d_rot[2]).sqrt();
+                        if dl > 1e-15 {
+                            [
+                                crate::det_math::canon_f32((d_rot[0] / dl) as f32),
+                                crate::det_math::canon_f32((d_rot[1] / dl) as f32),
+                                crate::det_math::canon_f32((d_rot[2] / dl) as f32),
+                                0.0,
+                            ]
+                        } else {
+                            [0.0, 1.0, 0.0, 0.0]
+                        }
+                    } else {
+                        crate::mesh::canon_attr4(attr.kind, raw_val)
+                    };
+                }
                 for k in 0..3 {
                     bmin[k] = bmin[k].min(p[k]);
                     bmax[k] = bmax[k].max(p[k]);
@@ -501,6 +560,16 @@ fn encode_glb_mesh_data(
                     for &w in &k8 {
                         h = (h ^ (w as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     }
+                    if has_colors {
+                        for &c in &col_f32 {
+                            h = (h ^ (c.to_bits() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        }
+                    }
+                    for tv in &tmp_custom {
+                        for &c in tv {
+                            h = (h ^ (c.to_bits() as u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        }
+                    }
                     h ^= h >> 31;
                     let mut slot = (h as usize) & table_mask;
                     let idx = loop {
@@ -510,11 +579,28 @@ fn encode_glb_mesh_data(
                             positions.push(p);
                             normals.push(n);
                             uvs.push(uv);
+                            if has_colors {
+                                colors.push(col_f32);
+                            }
+                            for (ai, tv) in tmp_custom.iter().enumerate() {
+                                custom_bufs[ai].push(*tv);
+                            }
                             vert_table[slot] = (k8, id);
                             break id;
                         }
                         if vert_table[slot].0 == k8 {
-                            break cur;
+                            let ci_existing = cur as usize;
+                            let col_ok = !has_colors
+                                || (0..4).all(|k| colors[ci_existing][k].to_bits() == col_f32[k].to_bits());
+                            let custom_ok = col_ok
+                                && (0..n_custom).all(|ai| {
+                                    (0..4).all(|k| {
+                                        custom_bufs[ai][ci_existing][k].to_bits() == tmp_custom[ai][k].to_bits()
+                                    })
+                                });
+                            if custom_ok {
+                                break cur;
+                            }
                         }
                         slot = (slot + 1) & table_mask;
                     };
@@ -524,6 +610,12 @@ fn encode_glb_mesh_data(
                     positions.push(p);
                     normals.push(n);
                     uvs.push(uv);
+                    if has_colors {
+                        colors.push(col_f32);
+                    }
+                    for (ai, tv) in tmp_custom.iter().enumerate() {
+                        custom_bufs[ai].push(*tv);
+                    }
                     idxs.push(id);
                 }
             }
@@ -651,6 +743,96 @@ fn encode_glb_mesh_data(
         (pos_acc, nrm_acc, uv_acc, 1.0)
     };
 
+    // Optional linear COLOR_0 (NO sRGB gamma conversion!)
+    let col_acc = if has_colors {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let col_off = bin.len();
+        if quantize {
+            for c in &colors {
+                for k in 0..4 {
+                    let q = (c[k].clamp(0.0, 1.0) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                    bin.extend_from_slice(&q.to_le_bytes());
+                }
+            }
+            let col_bv = push_bv(tables, col_off, colors.len() * 8, 8, 34962);
+            Some(push_acc(tables, col_bv, 5123, true, colors.len(), "VEC4", None))
+        } else {
+            for c in &colors {
+                for k in 0..4 {
+                    let v = crate::det_math::canon_f32(c[k]);
+                    bin.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let col_bv = push_bv(tables, col_off, colors.len() * 16, 0, 34962);
+            Some(push_acc(tables, col_bv, 5126, false, colors.len(), "VEC4", None))
+        }
+    } else {
+        None
+    };
+
+    // Optional deterministic BTreeMap-ordered custom vertex attributes
+    let mut custom_accs: Vec<(&str, usize)> = Vec::with_capacity(n_custom);
+    for (ai, &(attr_name, attr)) in custom_list.iter().enumerate() {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let buf = &custom_bufs[ai];
+        let off = bin.len();
+        let acc = match attr.kind {
+            crate::mesh::CustomAttrKind::Normal3 => {
+                if quantize {
+                    for v in buf {
+                        let nl = ((v[0] as f64) * (v[0] as f64)
+                            + (v[1] as f64) * (v[1] as f64)
+                            + (v[2] as f64) * (v[2] as f64))
+                            .sqrt();
+                        let nu = if nl > 1e-15 {
+                            [v[0] as f64 / nl, v[1] as f64 / nl, v[2] as f64 / nl]
+                        } else {
+                            [0.0, 1.0, 0.0]
+                        };
+                        for k in 0..3 {
+                            let qn = (nu[k] * 127.0).round().clamp(-127.0, 127.0) as i8;
+                            bin.push(qn as u8);
+                        }
+                        bin.push(0);
+                    }
+                    let bv = push_bv(tables, off, buf.len() * 4, 4, 34962);
+                    push_acc(tables, bv, 5120, true, buf.len(), "VEC3", None)
+                } else {
+                    for v in buf {
+                        for k in 0..3 {
+                            bin.extend_from_slice(&crate::det_math::canon_f32(v[k]).to_le_bytes());
+                        }
+                    }
+                    let bv = push_bv(tables, off, buf.len() * 12, 0, 34962);
+                    push_acc(tables, bv, 5126, false, buf.len(), "VEC3", None)
+                }
+            }
+            crate::mesh::CustomAttrKind::Vec3 => {
+                for v in buf {
+                    for k in 0..3 {
+                        bin.extend_from_slice(&crate::det_math::canon_f32(v[k]).to_le_bytes());
+                    }
+                }
+                let bv = push_bv(tables, off, buf.len() * 12, 0, 34962);
+                push_acc(tables, bv, 5126, false, buf.len(), "VEC3", None)
+            }
+            crate::mesh::CustomAttrKind::Vec4 => {
+                for v in buf {
+                    for k in 0..4 {
+                        bin.extend_from_slice(&crate::det_math::canon_f32(v[k]).to_le_bytes());
+                    }
+                }
+                let bv = push_bv(tables, off, buf.len() * 16, 0, 34962);
+                push_acc(tables, bv, 5126, false, buf.len(), "VEC4", None)
+            }
+        };
+        custom_accs.push((attr_name, acc));
+    }
+
     let shared_tex_info = if let Some(tex) = baked_tex {
         while bin.len() % 4 != 0 {
             bin.push(0);
@@ -689,8 +871,15 @@ fn encode_glb_mesh_data(
         push_comma(&mut prims_json);
         let _ = write!(
             prims_json,
-            "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}}},\"indices\":{iacc},\"mode\":4"
+            "{{\"attributes\":{{\"POSITION\":{pos_acc},\"NORMAL\":{nrm_acc},\"TEXCOORD_0\":{uv_acc}"
         );
+        if let Some(ca) = col_acc {
+            let _ = write!(prims_json, ",\"COLOR_0\":{ca}");
+        }
+        for &(aname, aacc) in &custom_accs {
+            let _ = write!(prims_json, ",{}:{aacc}", json_str(aname));
+        }
+        let _ = write!(prims_json, "}},\"indices\":{iacc},\"mode\":4");
         if let Some((tex_idx, fallback_m, fallback_r)) = shared_tex_info {
             let mslot = if has_mats {
                 mat_reg.register_with_texture(&mesh.materials[gid], tex_idx)

@@ -34,7 +34,7 @@ pub use bake::{BakedTexture, BakeStats, ShadeMode, SpatialShader};
 pub use dfm::{check_printability, parse_bed_mm, DfmIssue, PrintCheckConfig, PrintCheckReport};
 pub use export::LengthUnit;
 pub use invariants::MeshInvariants;
-pub use mesh::{Face, LineageId, Material, PolyMesh};
+pub use mesh::{validate_custom_attr_name, CustomAttr, CustomAttrKind, Face, LineageId, Material, PolyMesh};
 pub use nature::{Frame, NoiseField, NoiseKind};
 pub use render::{RenderOpts, RenderView};
 pub use scene::{Observation, Scene, SceneError};

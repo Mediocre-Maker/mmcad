@@ -34,7 +34,7 @@ list-lit       ::= "[" ws (expr (ws "," ws expr)* (ws ",")?)? ws "]"
 
 func-name  ::= "box" | "cyl" | "cylinder" | "prism" | "pipe" | "hollow_cyl" | "gear"
              | "cone" | "frustum" | "sphere" | "torus" | "revolve"
-             | "arc_tube" | "tube" | "extrude2d" | "bevel_extrude" | "ridge_extrude" | "loft" | "thread" | "helix"
+             | "arc_tube" | "tube" | "extrude2d" | "bevel_extrude" | "ridge_extrude" | "loft" | "loft3d" | "thread" | "helix"
              | "sweep" | "strand" | "on_hull" | "on_hull_normal" | "text3d" | "text" | "bezier" | "nurbs" | "bspline" | "load" | "import"
              | "clearance" | "section" | "units" | "unit" | "checkpoint" | "rollback" | "undo" | "del"
              | "range" | "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2"
@@ -49,7 +49,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "join" |
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "decimate" | "lod" | "smooth" | "crease" | "flat" | "solidify" | "deform" | "unwrap" | "uv" | "remesh" | "bisect"
-             | "mat" | "material" | "color" | "intent"
+             | "mat" | "material" | "color" | "vcolor" | "vattr" | "smooth_normals" | "volume_normals" | "intent"
              | "hull" | "subdivide" | "displace" | "tips"
              | "scatter" | "filter" | "offset" | "snap" | "place" | "merge" | "jitter"
              | "shade" | "paint" | "moss" | "bake" | "bake_texture"
@@ -58,7 +58,7 @@ selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_ri
               | "rim" | "sharp" | "boundary" | "all"
               | "top" | "bottom" | "front" | "back" | "left" | "right" | "sides" | "side"
               | "min" | "center" | "mid" | "max" | "x" | "y" | "z" | "X" | "Y" | "Z" | "pi"
-              | "mm" | "cm" | "m" | "in"
+              | "mm" | "cm" | "m" | "in" | "smooth" | "linear"
 
 kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "segments"
              | "teeth" | "module" | "mod" | "pressure_angle" | "alpha" | "pa" | "bore" | "d_bore" | "hole" | "backlash"
@@ -83,6 +83,10 @@ kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "se
              | "m" | "threshold" | "blend" | "noise" | "tex_size" | "res" | "min_d" | "min_diameter"
              | "path" | "thick" | "twist" | "twist_deg" | "blunt" | "subdiv"
              | "az" | "el" | "elevation" | "out" | "crown_volume" | "top_lift"
+             | "g" | "alpha" | "rgba" | "attr" | "band_attr" | "band_id" | "value"
+             | "strength" | "factor" | "amount" | "falloff" | "mirror_x" | "subdivs"
+             | "corners" | "nx" | "ny" | "nz" | "deltas" | "offsets"
+             | "elliptic" | "pleats" | "phase" | "sections" | "profiles" | "loops"
 
 bool-lit   ::= "true" | "false"
 ident      ::= [a-zA-Z_] [a-zA-Z0-9_]*

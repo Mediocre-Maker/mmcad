@@ -30,6 +30,118 @@ impl Default for Material {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CustomAttrKind {
+    Vec3,
+    Normal3,
+    Vec4,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomAttr {
+    pub kind: CustomAttrKind,
+    /// Per-face-corner values (`corners.len() == faces.len()`, `corners[fi].len() == faces[fi].verts.len()`).
+    /// For `Vec3`/`Normal3`, `[3]` is `0.0`.
+    pub corners: Vec<Vec<[f32; 4]>>,
+}
+
+/// Validate a glTF 2.0 custom vertex attribute semantic name (leading `_`, uppercase ASCII / digits / `_`).
+pub fn validate_custom_attr_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'_' {
+        return Err(format!(
+            "custom attribute '{name}' must begin with '_' and have at least 1 character after it (e.g. '_OUTLINE_NORMAL')"
+        ));
+    }
+    let mut has_alnum = false;
+    for &b in &bytes[1..] {
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            has_alnum = true;
+        } else if b != b'_' {
+            return Err(format!(
+                "custom attribute '{name}' must contain only uppercase ASCII letters, digits, and '_' (got '{}')",
+                b as char
+            ));
+        }
+    }
+    if !has_alnum {
+        return Err(format!(
+            "custom attribute '{name}' must contain at least one uppercase letter or digit after '_'"
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn canon_rgba4(v: [f32; 4]) -> [f32; 4] {
+    [
+        crate::det_math::canon_f32(v[0]),
+        crate::det_math::canon_f32(v[1]),
+        crate::det_math::canon_f32(v[2]),
+        crate::det_math::canon_f32(v[3]),
+    ]
+}
+
+#[inline]
+pub(crate) fn canon_attr4(kind: CustomAttrKind, v: [f32; 4]) -> [f32; 4] {
+    match kind {
+        CustomAttrKind::Vec4 => canon_rgba4(v),
+        CustomAttrKind::Vec3 => [
+            crate::det_math::canon_f32(v[0]),
+            crate::det_math::canon_f32(v[1]),
+            crate::det_math::canon_f32(v[2]),
+            0.0,
+        ],
+        CustomAttrKind::Normal3 => {
+            let n = Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+            let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+            [
+                crate::det_math::canon_f32(nu.x as f32),
+                crate::det_math::canon_f32(nu.y as f32),
+                crate::det_math::canon_f32(nu.z as f32),
+                0.0,
+            ]
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn avg_attr4(kind: CustomAttrKind, vals: &[[f32; 4]]) -> [f32; 4] {
+    if vals.is_empty() {
+        return match kind {
+            CustomAttrKind::Normal3 => [0.0, 0.0, 1.0, 0.0],
+            _ => [0.0, 0.0, 0.0, 0.0],
+        };
+    }
+    let inv = 1.0 / (vals.len() as f64);
+    let mut sum = [0.0f64; 4];
+    for v in vals {
+        sum[0] += v[0] as f64;
+        sum[1] += v[1] as f64;
+        sum[2] += v[2] as f64;
+        sum[3] += v[3] as f64;
+    }
+    let avg = [
+        (sum[0] * inv) as f32,
+        (sum[1] * inv) as f32,
+        (sum[2] * inv) as f32,
+        (sum[3] * inv) as f32,
+    ];
+    canon_attr4(kind, avg)
+}
+
+#[inline]
+pub(crate) fn lerp_attr4(kind: CustomAttrKind, a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
+    let s = 1.0 - t;
+    let out = [
+        (a[0] as f64 * s + b[0] as f64 * t) as f32,
+        (a[1] as f64 * s + b[1] as f64 * t) as f32,
+        (a[2] as f64 * s + b[2] as f64 * t) as f32,
+        (a[3] as f64 * s + b[3] as f64 * t) as f32,
+    ];
+    canon_attr4(kind, out)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Face {
     pub verts: SmallVec<[usize; 4]>,
@@ -44,6 +156,8 @@ pub struct Face {
     pub crease_encode: u16,
     #[serde(default)]
     pub uvs: Vec<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<[f32; 4]>,
 }
 
 /// Encode an optional crease-angle threshold in degrees for compact per-face storage.
@@ -76,6 +190,7 @@ impl Face {
             mat_id: 0,
             crease_encode: 0,
             uvs: Vec::new(),
+            colors: Vec::new(),
         }
     }
 
@@ -133,6 +248,8 @@ pub struct PolyMesh {
     pub tip_frames: Vec<crate::nature::Frame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baked_texture: Option<crate::bake::BakedTexture>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_attrs: BTreeMap<String, CustomAttr>,
     #[serde(default, skip_serializing)]
     pub inverted_shell: bool,
     #[serde(default, skip_serializing)]
@@ -160,6 +277,7 @@ impl PolyMesh {
             intents: Vec::new(),
             tip_frames: Vec::new(),
             baked_texture: None,
+            custom_attrs: BTreeMap::new(),
             inverted_shell: false,
             allow_overlap: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -174,6 +292,254 @@ impl PolyMesh {
         if !trimmed.is_empty() && !self.intents.iter().any(|s| s == trimmed) {
             self.intents.push(trimmed.to_string());
         }
+    }
+
+    /// Return true if any face carries per-corner linear `COLOR_0` RGBA values.
+    #[inline]
+    pub fn has_vertex_colors(&self) -> bool {
+        self.faces
+            .iter()
+            .any(|f| !f.colors.is_empty() && f.colors.len() == f.verts.len())
+    }
+
+    /// Assign linear `[r, g, b, a]` values (NO sRGB gamma conversion) to all faces or a selected subset.
+    pub fn assign_vertex_color(&mut self, rgba: [f32; 4], selected_faces: Option<&[usize]>) {
+        let c = canon_rgba4(rgba);
+        match selected_faces {
+            None => {
+                for f in &mut self.faces {
+                    f.colors = vec![c; f.verts.len()];
+                }
+            }
+            Some(sel) => {
+                for f in &mut self.faces {
+                    if f.colors.len() != f.verts.len() {
+                        f.colors = vec![[1.0, 1.0, 1.0, 1.0]; f.verts.len()];
+                    }
+                }
+                for &fi in sel {
+                    if let Some(f) = self.faces.get_mut(fi) {
+                        f.colors = vec![c; f.verts.len()];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute position-welded, area- and angle-weighted smooth unit vertex normals across ALL faces
+    /// meeting at each spatial vertex (ignoring `crease`, UV, and material splits).
+    /// Sums incident weighted normals in a reflection-invariant order so X-mirror pairs are 0-ULP symmetric.
+    pub fn compute_welded_smooth_vertex_normals(&self) -> Vec<Vec3> {
+        let nv = self.verts.len();
+        if nv == 0 {
+            return Vec::new();
+        }
+        let nf = self.faces.len();
+        let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
+        let face_area: Vec<f64> = (0..nf).map(|fi| self.face_area(fi).max(1e-18)).collect();
+        let (welded_pos, v_to_w) = self.welded_position_map(1e-8);
+        let nw = welded_pos.len();
+        let mut w_terms: Vec<SmallVec<[Vec3; 8]>> = vec![SmallVec::new(); nw];
+        let mut w_fallback: Vec<Vec3> = vec![Vec3::ZERO; nw];
+
+        for (fi, f) in self.faces.iter().enumerate() {
+            let fnrm = face_n[fi];
+            if fnrm.len_sq() < 1e-18 {
+                continue;
+            }
+            let fa = face_area[fi];
+            let k = f.verts.len();
+            for ci in 0..k {
+                let vi = f.verts[ci];
+                if vi >= v_to_w.len() {
+                    continue;
+                }
+                let wi = v_to_w[vi];
+                if w_fallback[wi].len_sq() < 1e-18 {
+                    w_fallback[wi] = fnrm;
+                }
+                let mut ang = 1.0;
+                if k >= 3 {
+                    let p = self.verts[vi];
+                    let prev = self.verts[f.verts[(ci + k - 1) % k]];
+                    let next = self.verts[f.verts[(ci + 1) % k]];
+                    let e1 = (prev - p).normalized();
+                    let e2 = (next - p).normalized();
+                    ang = crate::det_math::acos(e1.dot(e2).clamp(-1.0, 1.0)).max(1e-4);
+                }
+                w_terms[wi].push(fnrm * (fa * ang));
+            }
+        }
+
+        let mut w_norm = vec![Vec3::Z; nw];
+        for wi in 0..nw {
+            let terms = &mut w_terms[wi];
+            if terms.is_empty() {
+                continue;
+            }
+            // Reflection-invariant sort key so X-mirrored twin vertices sum in identical IEEE-754 order.
+            terms.sort_unstable_by_key(|t| {
+                (
+                    crate::det_math::f64_total_key(t.y),
+                    crate::det_math::f64_total_key(t.z),
+                    crate::det_math::f64_total_key(t.x.abs()),
+                )
+            });
+            let mut acc = Vec3::ZERO;
+            for &t in terms.iter() {
+                acc += t;
+            }
+            let n = if acc.len_sq() > 1e-24 {
+                acc.normalized()
+            } else if w_fallback[wi].len_sq() > 1e-18 {
+                w_fallback[wi]
+            } else {
+                Vec3::Z
+            };
+            w_norm[wi] = Vec3::new(
+                crate::det_math::canon_f64(n.x),
+                crate::det_math::canon_f64(n.y),
+                crate::det_math::canon_f64(n.z),
+            );
+        }
+
+        (0..nv).map(|vi| w_norm[v_to_w[vi]]).collect()
+    }
+
+    /// Store position-welded, area-weighted smooth unit normals into a custom `VEC3` attribute
+    /// (default DSL name `"_OUTLINE_NORMAL"`), ignoring hard-edge `crease` splits.
+    pub fn compute_smooth_normals_attr(&mut self, attr_name: &str) -> Result<(), String> {
+        validate_custom_attr_name(attr_name)?;
+        if self.faces.is_empty() {
+            return Err("smooth_normals: empty mesh".into());
+        }
+        let v_norms = self.compute_welded_smooth_vertex_normals();
+        let corners: Vec<Vec<[f32; 4]>> = self
+            .faces
+            .iter()
+            .map(|f| {
+                f.verts
+                    .iter()
+                    .map(|&vi| {
+                        let n = v_norms[vi];
+                        [
+                            crate::det_math::canon_f32(n.x as f32),
+                            crate::det_math::canon_f32(n.y as f32),
+                            crate::det_math::canon_f32(n.z as f32),
+                            0.0,
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+        self.custom_attrs.insert(
+            attr_name.to_string(),
+            CustomAttr {
+                kind: CustomAttrKind::Normal3,
+                corners,
+            },
+        );
+        Ok(())
+    }
+
+    /// Store analytic outward unit normals of the proxy ellipsoid `(center, radius)` into a custom
+    /// `VEC3` attribute (default DSL name `"_VOLUME_NORMAL"`).
+    /// `n = normalize((p - center) / radius^2)` with welded-smooth fallback if `p == center`.
+    pub fn compute_volume_normals_attr(
+        &mut self,
+        center: Vec3,
+        radius: Vec3,
+        attr_name: &str,
+    ) -> Result<(), String> {
+        validate_custom_attr_name(attr_name)?;
+        if self.faces.is_empty() {
+            return Err("volume_normals: empty mesh".into());
+        }
+        if !center.is_finite() || !radius.is_finite() {
+            return Err("volume_normals: center and radius must be finite".into());
+        }
+        if radius.x <= 1e-9 || radius.y <= 1e-9 || radius.z <= 1e-9 {
+            return Err("volume_normals: radius components must be strictly positive".into());
+        }
+        let rx2 = radius.x * radius.x;
+        let ry2 = radius.y * radius.y;
+        let rz2 = radius.z * radius.z;
+        let mut fallback_smooth: Option<Vec<Vec3>> = None;
+        let mut v_out = vec![[0.0f32; 4]; self.verts.len()];
+        for (vi, &p) in self.verts.iter().enumerate() {
+            let d = p - center;
+            let g = Vec3::new(d.x / rx2, d.y / ry2, d.z / rz2);
+            let n = if g.len_sq() > 1e-24 {
+                g.normalized()
+            } else {
+                let fb = fallback_smooth.get_or_insert_with(|| self.compute_welded_smooth_vertex_normals());
+                fb[vi]
+            };
+            v_out[vi] = [
+                crate::det_math::canon_f32(n.x as f32),
+                crate::det_math::canon_f32(n.y as f32),
+                crate::det_math::canon_f32(n.z as f32),
+                0.0,
+            ];
+        }
+        let corners: Vec<Vec<[f32; 4]>> = self
+            .faces
+            .iter()
+            .map(|f| f.verts.iter().map(|&vi| v_out[vi]).collect())
+            .collect();
+        self.custom_attrs.insert(
+            attr_name.to_string(),
+            CustomAttr {
+                kind: CustomAttrKind::Normal3,
+                corners,
+            },
+        );
+        Ok(())
+    }
+
+    /// Assign a constant `Vec3`, `Normal3`, or `Vec4` custom vertex attribute across all or selected faces.
+    pub fn assign_custom_attr(
+        &mut self,
+        attr_name: &str,
+        kind: CustomAttrKind,
+        val: [f32; 4],
+        selected_faces: Option<&[usize]>,
+    ) -> Result<(), String> {
+        validate_custom_attr_name(attr_name)?;
+        if self.faces.is_empty() {
+            return Err("vattr: empty mesh".into());
+        }
+        let cv = canon_attr4(kind, val);
+        let default_v = match kind {
+            CustomAttrKind::Normal3 => [0.0, 0.0, 1.0, 0.0],
+            _ => [0.0, 0.0, 0.0, 0.0],
+        };
+        let mut corners = if let Some(existing) = self.custom_attrs.get(attr_name) {
+            if existing.kind == kind && existing.corners.len() == self.faces.len() {
+                existing.corners.clone()
+            } else {
+                self.faces.iter().map(|f| vec![default_v; f.verts.len()]).collect()
+            }
+        } else {
+            self.faces.iter().map(|f| vec![default_v; f.verts.len()]).collect()
+        };
+        match selected_faces {
+            None => {
+                for (fi, f) in self.faces.iter().enumerate() {
+                    corners[fi] = vec![cv; f.verts.len()];
+                }
+            }
+            Some(sel) => {
+                for &fi in sel {
+                    if let Some(f) = self.faces.get(fi) {
+                        corners[fi] = vec![cv; f.verts.len()];
+                    }
+                }
+            }
+        }
+        self.custom_attrs
+            .insert(attr_name.to_string(), CustomAttr { kind, corners });
+        Ok(())
     }
 
     /// Set crease-angle split-normal threshold in degrees across all faces on this mesh.
@@ -616,8 +982,22 @@ impl PolyMesh {
             out.imported_split_edges = self.imported_split_edges;
         }
         out.next_lineage = self.next_lineage;
+        let mut custom_out: BTreeMap<String, CustomAttr> = self
+            .custom_attrs
+            .iter()
+            .map(|(k, a)| {
+                (
+                    k.clone(),
+                    CustomAttr {
+                        kind: a.kind,
+                        corners: Vec::new(),
+                    },
+                )
+            })
+            .collect();
         for (fi, f) in self.faces.iter().enumerate() {
             let has_uvs = f.uvs.len() == f.verts.len();
+            let has_cols = f.colors.len() == f.verts.len();
             for tri in self.triangulate_face_corners(fi) {
                 let tv: SmallVec<[usize; 4]> =
                     SmallVec::from_slice(&[f.verts[tri[0]], f.verts[tri[1]], f.verts[tri[2]]]);
@@ -628,9 +1008,30 @@ impl PolyMesh {
                 if has_uvs {
                     nf.uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
                 }
+                if has_cols {
+                    nf.colors = vec![f.colors[tri[0]], f.colors[tri[1]], f.colors[tri[2]]];
+                }
+                for (name, dst) in &mut custom_out {
+                    let src = &self.custom_attrs[name];
+                    if fi < src.corners.len() && src.corners[fi].len() == f.verts.len() {
+                        dst.corners.push(vec![
+                            src.corners[fi][tri[0]],
+                            src.corners[fi][tri[1]],
+                            src.corners[fi][tri[2]],
+                        ]);
+                    } else {
+                        let def_v = if src.kind == CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        dst.corners.push(vec![def_v; 3]);
+                    }
+                }
                 out.faces.push(nf);
             }
         }
+        out.custom_attrs = custom_out;
         out
     }
 
@@ -652,6 +1053,30 @@ impl PolyMesh {
         for tf in &mut self.tip_frames {
             tf.scale_nonuniform(s);
         }
+        // Transform stored custom normal attributes via inverse-transpose and renormalize
+        let inv_x = if s.x.abs() > 1e-12 { 1.0 / s.x } else { 1.0 };
+        let inv_y = if s.y.abs() > 1e-12 { 1.0 / s.y } else { 1.0 };
+        let inv_z = if s.z.abs() > 1e-12 { 1.0 / s.z } else { 1.0 };
+        for attr in self.custom_attrs.values_mut() {
+            if attr.kind == CustomAttrKind::Normal3 {
+                for face_vals in &mut attr.corners {
+                    for c in face_vals.iter_mut() {
+                        let n = Vec3::new(
+                            (c[0] as f64) * inv_x,
+                            (c[1] as f64) * inv_y,
+                            (c[2] as f64) * inv_z,
+                        );
+                        let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+                        *c = [
+                            crate::det_math::canon_f32(nu.x as f32),
+                            crate::det_math::canon_f32(nu.y as f32),
+                            crate::det_math::canon_f32(nu.z as f32),
+                            0.0,
+                        ];
+                    }
+                }
+            }
+        }
         // Flip winding if odd number of negative scale axes
         if s.x * s.y * s.z < 0.0 {
             self.flip_winding();
@@ -665,6 +1090,28 @@ impl PolyMesh {
         for tf in &mut self.tip_frames {
             tf.rotate_deg(rx, ry, rz);
         }
+        let rad_x = crate::det_math::to_radians(rx);
+        let rad_y = crate::det_math::to_radians(ry);
+        let rad_z = crate::det_math::to_radians(rz);
+        for attr in self.custom_attrs.values_mut() {
+            if attr.kind == CustomAttrKind::Normal3 {
+                for face_vals in &mut attr.corners {
+                    for c in face_vals.iter_mut() {
+                        let n = Vec3::new(c[0] as f64, c[1] as f64, c[2] as f64)
+                            .rotate_x(rad_x)
+                            .rotate_y(rad_y)
+                            .rotate_z(rad_z);
+                        let nu = if n.len_sq() > 1e-24 { n.normalized() } else { Vec3::Z };
+                        *c = [
+                            crate::det_math::canon_f32(nu.x as f32),
+                            crate::det_math::canon_f32(nu.y as f32),
+                            crate::det_math::canon_f32(nu.z as f32),
+                            0.0,
+                        ];
+                    }
+                }
+            }
+        }
     }
 
     pub fn flip_winding(&mut self) {
@@ -672,6 +1119,14 @@ impl PolyMesh {
             f.verts.reverse();
             if !f.uvs.is_empty() {
                 f.uvs.reverse();
+            }
+            if !f.colors.is_empty() {
+                f.colors.reverse();
+            }
+        }
+        for attr in self.custom_attrs.values_mut() {
+            for face_vals in &mut attr.corners {
+                face_vals.reverse();
             }
         }
     }
@@ -712,20 +1167,47 @@ impl PolyMesh {
         }
         let (new_verts, remap) = weld_positions_table(&self.verts, tol);
         self.verts = new_verts;
+        let orig_attrs = std::mem::take(&mut self.custom_attrs);
+        let mut new_attrs: BTreeMap<String, CustomAttr> = orig_attrs
+            .iter()
+            .map(|(k, a)| {
+                (
+                    k.clone(),
+                    CustomAttr {
+                        kind: a.kind,
+                        corners: Vec::with_capacity(self.faces.len()),
+                    },
+                )
+            })
+            .collect();
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
-        for mut f in self.faces.drain(..) {
+        for (orig_fi, mut f) in self.faces.drain(..).enumerate() {
             let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
-            for &vi in &f.verts {
+            let mut kept_ci: SmallVec<[usize; 4]> = SmallVec::new();
+            for (ci, &vi) in f.verts.iter().enumerate() {
                 let nvi = remap[vi];
                 if dedup.last().copied() != Some(nvi) {
                     dedup.push(nvi);
+                    kept_ci.push(ci);
                 }
             }
             if dedup.len() > 1 && dedup.first() == dedup.last() {
                 dedup.pop();
+                kept_ci.pop();
             }
             if dedup.len() < 3 {
                 continue;
+            }
+            let orig_len = f.verts.len();
+            if f.uvs.len() == orig_len {
+                f.uvs = kept_ci.iter().map(|&ci| f.uvs[ci]).collect();
+            } else {
+                f.uvs.clear();
+            }
+            if f.colors.len() == orig_len {
+                f.colors = kept_ci.iter().map(|&ci| f.colors[ci]).collect();
+            } else {
+                f.colors.clear();
             }
             f.verts = dedup;
             let v0 = self.verts[f.verts[0]];
@@ -734,10 +1216,24 @@ impl PolyMesh {
                 area2 = area2 + (self.verts[f.verts[k]] - v0).cross(self.verts[f.verts[k + 1]] - v0);
             }
             if area2.len_sq() > 1e-24 {
+                for (name, dst) in &mut new_attrs {
+                    let src = &orig_attrs[name];
+                    if orig_fi < src.corners.len() && src.corners[orig_fi].len() == orig_len {
+                        dst.corners.push(kept_ci.iter().map(|&ci| src.corners[orig_fi][ci]).collect());
+                    } else {
+                        let def_v = if src.kind == CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        dst.corners.push(vec![def_v; f.verts.len()]);
+                    }
+                }
                 clean_faces.push(f);
             }
         }
         self.faces = clean_faces;
+        self.custom_attrs = new_attrs;
         self.compact_unused_verts();
     }
 
@@ -785,6 +1281,71 @@ impl PolyMesh {
             }
         }
 
+        let self_has_col = self.has_vertex_colors();
+        let other_has_col = other.has_vertex_colors();
+        if self_has_col || other_has_col {
+            for f in &mut self.faces {
+                if f.colors.len() != f.verts.len() {
+                    f.colors = vec![[1.0, 1.0, 1.0, 1.0]; f.verts.len()];
+                }
+            }
+        }
+
+        // Union custom vertex attributes deterministically via BTreeMap keys.
+        let mut all_attr_keys: Vec<(String, CustomAttrKind)> = Vec::new();
+        for (k, a) in &self.custom_attrs {
+            all_attr_keys.push((k.clone(), a.kind));
+        }
+        for (k, a) in &other.custom_attrs {
+            if !self.custom_attrs.contains_key(k) {
+                all_attr_keys.push((k.clone(), a.kind));
+            }
+        }
+        let need_self_smooth = all_attr_keys
+            .iter()
+            .any(|(k, kind)| !self.custom_attrs.contains_key(k) && *kind == CustomAttrKind::Normal3);
+        let need_other_smooth = all_attr_keys
+            .iter()
+            .any(|(k, kind)| !other.custom_attrs.contains_key(k) && *kind == CustomAttrKind::Normal3);
+        let self_smooth = if need_self_smooth {
+            self.compute_welded_smooth_vertex_normals()
+        } else {
+            Vec::new()
+        };
+        let other_smooth = if need_other_smooth {
+            other.compute_welded_smooth_vertex_normals()
+        } else {
+            Vec::new()
+        };
+        for (k, kind) in &all_attr_keys {
+            if !self.custom_attrs.contains_key(k) {
+                let corners: Vec<Vec<[f32; 4]>> = self
+                    .faces
+                    .iter()
+                    .map(|f| {
+                        f.verts
+                            .iter()
+                            .map(|&vi| {
+                                if *kind == CustomAttrKind::Normal3 {
+                                    let n = self_smooth[vi];
+                                    [
+                                        crate::det_math::canon_f32(n.x as f32),
+                                        crate::det_math::canon_f32(n.y as f32),
+                                        crate::det_math::canon_f32(n.z as f32),
+                                        0.0,
+                                    ]
+                                } else {
+                                    [0.0, 0.0, 0.0, 0.0]
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                self.custom_attrs
+                    .insert(k.clone(), CustomAttr { kind: *kind, corners });
+            }
+        }
+
         let offset = self.verts.len();
         self.verts.extend_from_slice(&other.verts);
         let mat_remap: Vec<u16> = if other.materials.is_empty() {
@@ -808,8 +1369,38 @@ impl PolyMesh {
         } else {
             0
         };
-        for f in &other.faces {
+        for (other_fi, f) in other.faces.iter().enumerate() {
             let mut nf = f.clone();
+            if (self_has_col || other_has_col) && nf.colors.len() != nf.verts.len() {
+                nf.colors = vec![[1.0, 1.0, 1.0, 1.0]; nf.verts.len()];
+            }
+            for (k, kind) in &all_attr_keys {
+                let dst = self.custom_attrs.get_mut(k).unwrap();
+                if let Some(src) = other.custom_attrs.get(k) {
+                    if other_fi < src.corners.len() && src.corners[other_fi].len() == f.verts.len() {
+                        dst.corners.push(src.corners[other_fi].clone());
+                        continue;
+                    }
+                }
+                let fallback: Vec<[f32; 4]> = f
+                    .verts
+                    .iter()
+                    .map(|&vi| {
+                        if *kind == CustomAttrKind::Normal3 {
+                            let n = other_smooth[vi];
+                            [
+                                crate::det_math::canon_f32(n.x as f32),
+                                crate::det_math::canon_f32(n.y as f32),
+                                crate::det_math::canon_f32(n.z as f32),
+                                0.0,
+                            ]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        }
+                    })
+                    .collect();
+                dst.corners.push(fallback);
+            }
             for vi in &mut nf.verts {
                 *vi += offset;
             }

@@ -1958,7 +1958,27 @@ fn transport_normal(n_prev: Vec3, t_prev: Vec3, t_curr: Vec3) -> Vec3 {
 /// Build a watertight, manifold variable-width/thickness elliptical strand solid (stylized hair lock,
 /// tapered horn, or curved ribbon) with optional Catmull-Rom path subdivision, monotone cubic profile
 /// interpolation, explicit outward reference normals or parallel-transport frames, twist, and blunt/tapered caps.
+/// Populates normalized `TEXCOORD_0` `(u_across, v_along)` UVs automatically.
 pub fn make_strand(params: &StrandParams<'_>, op_id: u32) -> Result<PolyMesh, String> {
+    make_strand_with_band(params, None, 0.0, op_id)
+}
+
+/// Build a watertight variable-profile elliptical `strand` solid with normalized `TEXCOORD_0`
+/// `(u_across, v_along)` UVs and an optional per-corner `VEC4` custom attribute (`band_attr`,
+/// e.g. `"_HAIR_BAND"`) storing `(u_across, v_along, width_ratio, band_id)`.
+pub fn make_strand_with_band(
+    params: &StrandParams<'_>,
+    band_attr: Option<&str>,
+    band_id: f32,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if let Some(attr_name) = band_attr {
+        crate::mesh::validate_custom_attr_name(attr_name)?;
+    }
+    if !band_id.is_finite() {
+        return Err("strand band_id must be finite".into());
+    }
+    let band_id_c = crate::det_math::canon_f32(band_id);
     let n = params.path.len();
     if n < 2 {
         return Err("strand requires at least 2 path points".into());
@@ -2212,6 +2232,7 @@ pub fn make_strand(params: &StrandParams<'_>, op_id: u32) -> Result<PolyMesh, St
     }
 
     let mut rings = Vec::with_capacity(last_ring_idx - first_ring_idx + 1);
+    let mut ring_path_idx = Vec::with_capacity(last_ring_idx - first_ring_idx + 1);
     let mut deltas = Vec::with_capacity(segs);
     for k in first_ring_idx..=last_ring_idx {
         let hw = 0.5 * ws[k];
@@ -2244,67 +2265,673 @@ pub fn make_strand(params: &StrandParams<'_>, op_id: u32) -> Result<PolyMesh, St
             ring.push(mesh.add_vert(crate::nature::canon_vec3(pts[k] + d * sc)));
         }
         rings.push(ring);
+        ring_path_idx.push(k);
     }
 
+    // Cumulative arc-length parameterization `v_along` in [0..1] (root -> tip) and normalized `width_ratio`
+    let mut cum_len = vec![0.0f64; m_len];
+    for k in 0..(m_len - 1) {
+        cum_len[k + 1] = cum_len[k] + seg_len[k];
+    }
+    let tip_cap_ext = if !end_collapsed && !params.blunt {
+        let w_end = ws[m_len - 1];
+        let t_end = ts[m_len - 1];
+        (0.5 * (w_end * t_end).sqrt())
+            .max(0.35 * w_end.min(t_end))
+            .max(1e-6)
+    } else {
+        0.0
+    };
+    let total_len = (cum_len[m_len - 1] + tip_cap_ext).max(1e-12);
+    let max_w = ws.iter().copied().fold(0.0f64, f64::max).max(1e-12);
+    let v_of_k = |k: usize| -> f32 {
+        crate::det_math::canon_f32((cum_len[k] / total_len).clamp(0.0, 1.0) as f32)
+    };
+    let w_ratio_of_k = |k: usize| -> f32 {
+        crate::det_math::canon_f32((ws[k] / max_w).clamp(0.0, 1.0) as f32)
+    };
+    let u_of_j = |j: usize| -> f32 {
+        crate::det_math::canon_f32(((j as f64) / (segs as f64)) as f32)
+    };
+    let u_mid_of_j = |j: usize| -> f32 {
+        crate::det_math::canon_f32((((j as f64) + 0.5) / (segs as f64)) as f32)
+    };
+    let mut band_corners: Vec<Vec<[f32; 4]>> = Vec::new();
+    let push_band = |band: &mut Vec<Vec<[f32; 4]>>, uvs: &[[f32; 2]], wrs: &[f32]| {
+        if band_attr.is_some() {
+            band.push(
+                uvs.iter()
+                    .zip(wrs.iter())
+                    .map(|(uv, &wr)| [uv[0], uv[1], wr, band_id_c])
+                    .collect(),
+            );
+        }
+    };
+
     for r in 0..(rings.len() - 1) {
+        let k0 = ring_path_idx[r];
+        let k1 = ring_path_idx[r + 1];
+        let v0 = v_of_k(k0);
+        let v1 = v_of_k(k1);
+        let wr0 = w_ratio_of_k(k0);
+        let wr1 = w_ratio_of_k(k1);
         for j in 0..segs {
             let nj = (j + 1) % segs;
-            mesh.add_face(
+            let u0 = u_of_j(j);
+            let u1 = u_of_j(j + 1);
+            let fi = mesh.add_face(
                 smallvec![rings[r][j], rings[r][nj], rings[r + 1][nj], rings[r + 1][j]],
                 op_id,
                 Some("strand"),
             );
+            let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+            mesh.faces[fi].uvs = uvs.to_vec();
+            push_band(&mut band_corners, &uvs, &[wr0, wr0, wr1, wr1]);
         }
     }
 
+    let k_first = ring_path_idx[0];
+    let v_first = v_of_k(k_first);
+    let wr_first = w_ratio_of_k(k_first);
     if start_collapsed {
         let v_start = mesh.add_vert(crate::nature::canon_vec3(pts[0]));
         for j in 0..segs {
             let nj = (j + 1) % segs;
-            mesh.add_face(
+            let u0 = u_of_j(j);
+            let u1 = u_of_j(j + 1);
+            let um = u_mid_of_j(j);
+            let fi = mesh.add_face(
                 smallvec![v_start, rings[0][nj], rings[0][j]],
                 op_id,
                 Some("cap_start"),
             );
+            let uvs = [[um, 0.0], [u1, v_first], [u0, v_first]];
+            mesh.faces[fi].uvs = uvs.to_vec();
+            push_band(&mut band_corners, &uvs, &[0.0, wr_first, wr_first]);
         }
     } else {
         let start_cap: SmallVec<[usize; 4]> = rings[0].iter().rev().copied().collect();
-        mesh.add_face(start_cap, op_id, Some("cap_start"));
+        let fi = mesh.add_face(start_cap, op_id, Some("cap_start"));
+        let mut uvs = Vec::with_capacity(segs);
+        let mut wrs = Vec::with_capacity(segs);
+        for j in (0..segs).rev() {
+            uvs.push([u_of_j(j), 0.0]);
+            wrs.push(wr_first);
+        }
+        mesh.faces[fi].uvs = uvs.clone();
+        push_band(&mut band_corners, &uvs, &wrs);
     }
 
     let r_last = rings.last().unwrap();
+    let k_last = *ring_path_idx.last().unwrap();
+    let v_last = v_of_k(k_last);
+    let wr_last = w_ratio_of_k(k_last);
     if end_collapsed {
         let v_tip = mesh.add_vert(crate::nature::canon_vec3(pts[m_len - 1]));
         for j in 0..segs {
             let nj = (j + 1) % segs;
-            mesh.add_face(
+            let u0 = u_of_j(j);
+            let u1 = u_of_j(j + 1);
+            let um = u_mid_of_j(j);
+            let fi = mesh.add_face(
                 smallvec![r_last[j], r_last[nj], v_tip],
                 op_id,
                 Some("cap_end"),
             );
+            let uvs = [[u0, v_last], [u1, v_last], [um, 1.0]];
+            mesh.faces[fi].uvs = uvs.to_vec();
+            push_band(&mut band_corners, &uvs, &[wr_last, wr_last, 0.0]);
         }
     } else if params.blunt {
         let end_cap: SmallVec<[usize; 4]> = r_last.iter().copied().collect();
-        mesh.add_face(end_cap, op_id, Some("cap_end"));
+        let fi = mesh.add_face(end_cap, op_id, Some("cap_end"));
+        let mut uvs = Vec::with_capacity(segs);
+        let mut wrs = Vec::with_capacity(segs);
+        for j in 0..segs {
+            uvs.push([u_of_j(j), 1.0]);
+            wrs.push(wr_last);
+        }
+        mesh.faces[fi].uvs = uvs.clone();
+        push_band(&mut band_corners, &uvs, &wrs);
     } else {
-        let w_end = ws[m_len - 1];
-        let t_end = ts[m_len - 1];
-        let tip_len = (0.5 * (w_end * t_end).sqrt())
-            .max(0.35 * w_end.min(t_end))
-            .max(1e-6);
         let v_tip = mesh.add_vert(crate::nature::canon_vec3(
-            pts[m_len - 1] + tangents[m_len - 1] * tip_len,
+            pts[m_len - 1] + tangents[m_len - 1] * tip_cap_ext,
         ));
         for j in 0..segs {
             let nj = (j + 1) % segs;
-            mesh.add_face(
+            let u0 = u_of_j(j);
+            let u1 = u_of_j(j + 1);
+            let um = u_mid_of_j(j);
+            let fi = mesh.add_face(
                 smallvec![r_last[j], r_last[nj], v_tip],
                 op_id,
                 Some("cap_end"),
             );
+            let uvs = [[u0, v_last], [u1, v_last], [um, 1.0]];
+            mesh.faces[fi].uvs = uvs.to_vec();
+            push_band(&mut band_corners, &uvs, &[wr_last, wr_last, 0.0]);
         }
+    }
+
+    if let Some(attr_name) = band_attr {
+        mesh.custom_attrs.insert(
+            attr_name.to_string(),
+            crate::mesh::CustomAttr {
+                kind: crate::mesh::CustomAttrKind::Vec4,
+                corners: band_corners,
+            },
+        );
     }
 
     mesh.ensure_outward_winding();
     Ok(mesh)
+}
+
+/// Input section variant for `loft3d`.
+#[derive(Debug, Clone)]
+pub enum Loft3dSectionInput {
+    /// Positioned 2D section placed in a `Frame`. When `explicit_roll == false`, parallel-transport
+    /// aligns `tangent` across vertical turns to avoid 90-deg flips.
+    Framed2d {
+        frame: crate::nature::Frame,
+        explicit_roll: bool,
+        profile: Vec<(f64, f64)>,
+    },
+    /// Positioned 2D section specified by `(origin, tangent, [(u, v), ...])` using parallel transport.
+    Tangent2d {
+        origin: Vec3,
+        tangent: Vec3,
+        profile: Vec<(f64, f64)>,
+    },
+    /// Explicit closed 3D polygon loop `[(x, y, z), ...]`.
+    Loop3d(Vec<Vec3>),
+}
+
+fn newell_normal_3d(pts: &[Vec3]) -> Vec3 {
+    let n = pts.len();
+    let mut norm = Vec3::ZERO;
+    for i in 0..n {
+        let a = pts[i];
+        let b = pts[(i + 1) % n];
+        norm.x += (a.y - b.y) * (a.z + b.z);
+        norm.y += (a.z - b.z) * (a.x + b.x);
+        norm.z += (a.x - b.x) * (a.y + b.y);
+    }
+    norm.normalized()
+}
+
+fn centroid_3d(pts: &[Vec3]) -> Vec3 {
+    if pts.is_empty() {
+        return Vec3::ZERO;
+    }
+    let mut sum = Vec3::ZERO;
+    for &p in pts {
+        sum += p;
+    }
+    sum / (pts.len() as f64)
+}
+
+fn resample_closed_3d(pts: &[Vec3], segs: usize) -> Result<Vec<Vec3>, String> {
+    let m = pts.len();
+    if m < 3 {
+        return Err("loft3d 3D loop requires at least 3 vertices".into());
+    }
+    let mut cum = Vec::with_capacity(m + 1);
+    cum.push(0.0);
+    for i in 0..m {
+        let seg_l = (pts[(i + 1) % m] - pts[i]).len();
+        if !seg_l.is_finite() || seg_l <= 1e-10 {
+            return Err("loft3d 3D loop contains duplicate adjacent or closing vertices".into());
+        }
+        cum.push(cum[i] + seg_l);
+    }
+    let total = cum[m];
+    if total <= 1e-9 {
+        return Err("loft3d 3D loop has zero perimeter".into());
+    }
+    let mut out = Vec::with_capacity(segs);
+    let mut seg = 0usize;
+    for k in 0..segs {
+        let target = total * (k as f64) / (segs as f64);
+        while seg + 1 < m && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let s0 = cum[seg];
+        let s1 = cum[seg + 1];
+        let t = if s1 - s0 > 1e-12 {
+            (target - s0) / (s1 - s0)
+        } else {
+            0.0
+        };
+        out.push(pts[seg] * (1.0 - t) + pts[(seg + 1) % m] * t);
+    }
+    Ok(out)
+}
+
+fn validate_and_resample_2d_local(pts_raw: &[(f64, f64)], segs: usize) -> Result<Vec<(f64, f64)>, String> {
+    let m = pts_raw.len();
+    if m < 3 {
+        return Err("loft3d 2D section requires at least 3 points".into());
+    }
+    if pts_raw.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("loft3d 2D section contains non-finite coordinates".into());
+    }
+    for i in 0..m {
+        let (x0, y0) = pts_raw[i];
+        let (x1, y1) = pts_raw[(i + 1) % m];
+        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-10 {
+            return Err("loft3d 2D section contains duplicate adjacent or closing points".into());
+        }
+    }
+    let area = poly_area_2d(pts_raw);
+    if !area.is_finite() || area.abs() <= 1e-12 {
+        return Err("loft3d 2D section is degenerate (near-zero area)".into());
+    }
+    let mut pts = pts_raw.to_vec();
+    if area < 0.0 {
+        pts.reverse();
+    }
+    let scale = poly_scale_2d(&pts);
+    if poly_has_self_intersection_2d(&pts, (1e-8 * scale).max(1e-12)) {
+        return Err("loft3d 2D section self-intersects".into());
+    }
+    let mut cum = Vec::with_capacity(m + 1);
+    cum.push(0.0);
+    for i in 0..m {
+        let a = pts[i];
+        let b = pts[(i + 1) % m];
+        cum.push(cum[i] + crate::det_math::hypot(b.0 - a.0, b.1 - a.1));
+    }
+    let total = cum[m];
+    let mut out = Vec::with_capacity(segs);
+    let mut seg = 0usize;
+    for k in 0..segs {
+        let target = total * (k as f64) / (segs as f64);
+        while seg + 1 < m && cum[seg + 1] < target {
+            seg += 1;
+        }
+        let s0 = cum[seg];
+        let s1 = cum[seg + 1];
+        let t = if s1 - s0 > 1e-12 {
+            (target - s0) / (s1 - s0)
+        } else {
+            0.0
+        };
+        let a = pts[seg];
+        let b = pts[(seg + 1) % m];
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+    }
+    Ok(out)
+}
+
+fn best_cyclic_shift_3d(prev: &[Vec3], curr: &[Vec3]) -> usize {
+    let n = prev.len();
+    let mut best_s = 0usize;
+    let mut best_cost = f64::INFINITY;
+    for s in 0..n {
+        let mut cost = 0.0f64;
+        for i in 0..n {
+            cost += (prev[i] - curr[(i + s) % n]).len_sq();
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            best_s = s;
+        }
+    }
+    best_s
+}
+
+fn catmull_rom_ring_subdiv(rings: Vec<Vec<Vec3>>, closed: bool, subdiv: usize) -> Vec<Vec<Vec3>> {
+    if subdiv == 0 || rings.len() < 2 {
+        return rings;
+    }
+    let n_rings = rings.len();
+    let segs = rings[0].len();
+    let steps = subdiv + 1;
+    let rms_dist = |a: &[Vec3], b: &[Vec3]| -> f64 {
+        let mut s = 0.0f64;
+        for j in 0..segs {
+            s += (a[j] - b[j]).len_sq();
+        }
+        (s / (segs as f64)).sqrt()
+    };
+
+    let close_shift = if closed {
+        best_cyclic_shift_3d(&rings[n_rings - 1], &rings[0])
+    } else {
+        0
+    };
+    let get_ring = |idx: isize| -> Vec<Vec3> {
+        if closed {
+            let wraps = idx.div_euclid(n_rings as isize);
+            let ri = idx.rem_euclid(n_rings as isize) as usize;
+            let mut r = rings[ri].clone();
+            if wraps != 0 && close_shift != 0 {
+                let total_shift = (wraps * (close_shift as isize)).rem_euclid(segs as isize) as usize;
+                r.rotate_left(total_shift);
+            }
+            r
+        } else if idx < 0 {
+            let mut r = Vec::with_capacity(segs);
+            for j in 0..segs {
+                r.push(rings[0][j] * 2.0 - rings[1][j]);
+            }
+            r
+        } else if idx >= n_rings as isize {
+            let mut r = Vec::with_capacity(segs);
+            for j in 0..segs {
+                r.push(rings[n_rings - 1][j] * 2.0 - rings[n_rings - 2][j]);
+            }
+            r
+        } else {
+            rings[idx as usize].clone()
+        }
+    };
+
+    let n_segs = if closed { n_rings } else { n_rings - 1 };
+    let mut out: Vec<Vec<Vec3>> = Vec::with_capacity(n_segs * steps + usize::from(!closed));
+    for i in 0..n_segs {
+        let r0 = get_ring(i as isize - 1);
+        let r1 = get_ring(i as isize);
+        let r2 = get_ring(i as isize + 1);
+        let r3 = get_ring(i as isize + 2);
+        let dt01 = rms_dist(&r0, &r1).sqrt().max(1e-6);
+        let dt12 = rms_dist(&r1, &r2).sqrt().max(1e-6);
+        let dt23 = rms_dist(&r2, &r3).sqrt().max(1e-6);
+        let t0 = 0.0;
+        let t1 = dt01;
+        let t2 = t1 + dt12;
+        let t3 = t2 + dt23;
+        let last_s = if !closed && i + 1 == n_segs { steps } else { steps - 1 };
+        for s in 0..=last_s {
+            if s == 0 {
+                out.push(r1.clone());
+            } else if s == steps {
+                out.push(r2.clone());
+            } else {
+                let u = (s as f64) / (steps as f64);
+                let t = t1 + u * dt12;
+                let lerp_v = |a: Vec3, b: Vec3, ta: f64, tb: f64| -> Vec3 {
+                    let d = tb - ta;
+                    if d.abs() <= 1e-12 {
+                        a
+                    } else {
+                        a * ((tb - t) / d) + b * ((t - ta) / d)
+                    }
+                };
+                let mut ring = Vec::with_capacity(segs);
+                for j in 0..segs {
+                    let a1 = lerp_v(r0[j], r1[j], t0, t1);
+                    let a2 = lerp_v(r1[j], r2[j], t1, t2);
+                    let a3 = lerp_v(r2[j], r3[j], t2, t3);
+                    let b1 = lerp_v(a1, a2, t0, t2);
+                    let b2 = lerp_v(a2, a3, t1, t3);
+                    ring.push(lerp_v(b1, b2, t1, t2));
+                }
+                out.push(ring);
+            }
+        }
+    }
+    out
+}
+
+/// Loft arbitrary framed 2D cross-sections OR explicit 3D closed polygon loops into a watertight,
+/// manifold solid (optional cyclic closure `closed=true` and centripetal Catmull-Rom `subdiv`).
+pub fn make_loft3d(
+    sections: &[Loft3dSectionInput],
+    segs: usize,
+    closed: bool,
+    subdiv: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    let min_secs = if closed { 3 } else { 2 };
+    if sections.len() < min_secs {
+        return Err(format!(
+            "loft3d requires at least {min_secs} sections (got {})",
+            sections.len()
+        ));
+    }
+    if segs < 3 {
+        return Err(format!("loft3d requires segs >= 3 (got {segs})"));
+    }
+    let segs = segs.clamp(3, 128);
+    let subdiv = subdiv.min(16);
+
+    let is_3d_mode = matches!(sections[0], Loft3dSectionInput::Loop3d(_));
+    let mut rings_3d: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
+
+    if is_3d_mode {
+        let mut raw_loops: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
+        let mut centroids: Vec<Vec3> = Vec::with_capacity(sections.len());
+        for sec in sections {
+            let Loft3dSectionInput::Loop3d(ref pts) = *sec else {
+                return Err("loft3d cannot mix 3D polygon loops with framed 2D sections".into());
+            };
+            if pts.len() < 3 {
+                return Err("loft3d 3D loop requires at least 3 vertices".into());
+            }
+            if pts.iter().any(|p| !p.is_finite()) {
+                return Err("loft3d 3D loop contains non-finite coordinates".into());
+            }
+            let n = newell_normal_3d(pts);
+            if n.len_sq() < 1e-12 {
+                return Err("loft3d 3D loop is degenerate (zero Newell normal)".into());
+            }
+            centroids.push(centroid_3d(pts));
+            raw_loops.push(pts.clone());
+        }
+        let n_sec = raw_loops.len();
+        let mut prev_n = Vec3::Z;
+        for i in 0..n_sec {
+            let spine_t = if closed {
+                centroids[(i + 1) % n_sec] - centroids[(i + n_sec - 1) % n_sec]
+            } else if i == 0 {
+                centroids[1] - centroids[0]
+            } else if i + 1 == n_sec {
+                centroids[n_sec - 1] - centroids[n_sec - 2]
+            } else {
+                centroids[i + 1] - centroids[i - 1]
+            };
+            let ref_dir = if spine_t.len_sq() > 1e-12 {
+                spine_t.normalized()
+            } else if i > 0 {
+                prev_n
+            } else {
+                newell_normal_3d(&raw_loops[i])
+            };
+            let mut n_loop = newell_normal_3d(&raw_loops[i]);
+            if n_loop.dot(ref_dir) < 0.0 {
+                raw_loops[i].reverse();
+                n_loop = -n_loop;
+            }
+            prev_n = n_loop;
+            let mut resampled = resample_closed_3d(&raw_loops[i], segs)?;
+            if i > 0 {
+                let shift = best_cyclic_shift_3d(&rings_3d[i - 1], &resampled);
+                resampled.rotate_left(shift);
+            }
+            rings_3d.push(resampled);
+        }
+    } else {
+        let mut prev_u = Vec3::X;
+        let mut prev_t = Vec3::Z;
+        let mut prev_local_2d: Option<Vec<(f64, f64)>> = None;
+        for (i, sec) in sections.iter().enumerate() {
+            let (origin, t_axis, u_axis, v_axis, scale, prof) = match sec {
+                Loft3dSectionInput::Framed2d {
+                    frame,
+                    explicit_roll,
+                    profile,
+                } => {
+                    if !frame.origin.is_finite()
+                        || !frame.normal.is_finite()
+                        || !frame.tangent.is_finite()
+                        || !frame.scale.is_finite()
+                        || frame.scale <= 1e-9
+                    {
+                        return Err("loft3d Frame section must be finite with positive scale".into());
+                    }
+                    let t_ax = frame.normal.normalized();
+                    if t_ax.len_sq() < 1e-12 {
+                        return Err("loft3d Frame normal must be non-zero".into());
+                    }
+                    let u_ax = if *explicit_roll || i == 0 {
+                        let proj = frame.tangent - t_ax * frame.tangent.dot(t_ax);
+                        if proj.len_sq() > 1e-12 {
+                            proj.normalized()
+                        } else {
+                            initial_normal_for_tangent(t_ax)
+                        }
+                    } else {
+                        transport_normal(prev_u, prev_t, t_ax)
+                    };
+                    let v_ax = t_ax.cross(u_ax).normalized();
+                    (frame.origin, t_ax, u_ax, v_ax, frame.scale, profile)
+                }
+                Loft3dSectionInput::Tangent2d {
+                    origin,
+                    tangent,
+                    profile,
+                } => {
+                    if !origin.is_finite() || !tangent.is_finite() {
+                        return Err("loft3d section origin and tangent must be finite".into());
+                    }
+                    let t_ax = tangent.normalized();
+                    if t_ax.len_sq() < 1e-12 {
+                        return Err("loft3d section tangent must be non-zero".into());
+                    }
+                    let u_ax = if i == 0 {
+                        initial_normal_for_tangent(t_ax)
+                    } else {
+                        transport_normal(prev_u, prev_t, t_ax)
+                    };
+                    let v_ax = t_ax.cross(u_ax).normalized();
+                    (*origin, t_ax, u_ax, v_ax, 1.0, profile)
+                }
+                Loft3dSectionInput::Loop3d(_) => {
+                    return Err("loft3d cannot mix framed 2D sections with 3D polygon loops".into());
+                }
+            };
+            prev_u = u_axis;
+            prev_t = t_axis;
+
+            let mut local = validate_and_resample_2d_local(prof, segs)?;
+            if i == 0 {
+                let (mut cx, mut cy) = (0.0, 0.0);
+                for &(x, y) in &local {
+                    cx += x;
+                    cy += y;
+                }
+                cx /= segs as f64;
+                cy /= segs as f64;
+                let mut best_k = 0usize;
+                let mut best_ang = f64::INFINITY;
+                for (k, &(x, y)) in local.iter().enumerate() {
+                    let ang = crate::det_math::atan2(y - cy, x - cx).abs();
+                    if ang < best_ang {
+                        best_ang = ang;
+                        best_k = k;
+                    }
+                }
+                local.rotate_left(best_k);
+            } else if let Some(ref prev_l) = prev_local_2d {
+                let mut best_s = 0usize;
+                let mut best_cost = f64::INFINITY;
+                for s in 0..segs {
+                    let mut cost = 0.0f64;
+                    for j in 0..segs {
+                        let a = prev_l[j];
+                        let b = local[(j + s) % segs];
+                        let dx = a.0 - b.0;
+                        let dy = a.1 - b.1;
+                        cost += dx * dx + dy * dy;
+                    }
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_s = s;
+                    }
+                }
+                local.rotate_left(best_s);
+            }
+            let ring: Vec<Vec3> = local
+                .iter()
+                .map(|&(u, v)| origin + (u_axis * u + v_axis * v) * scale)
+                .collect();
+            prev_local_2d = Some(local);
+            rings_3d.push(ring);
+        }
+    }
+
+    let final_rings = catmull_rom_ring_subdiv(rings_3d, closed, subdiv);
+    let n_r = final_rings.len();
+    let close_shift = if closed {
+        best_cyclic_shift_3d(&final_rings[n_r - 1], &final_rings[0])
+    } else {
+        0
+    };
+
+    let mut m = PolyMesh::new();
+    let mut ring_ids: Vec<Vec<usize>> = Vec::with_capacity(n_r);
+    for ring in &final_rings {
+        let mut ids = Vec::with_capacity(segs);
+        for &p in ring {
+            ids.push(m.add_vert(crate::nature::canon_vec3(p)));
+        }
+        ring_ids.push(ids);
+    }
+
+    let n_spans = if closed { n_r } else { n_r - 1 };
+    for r in 0..n_spans {
+        let is_wrap = closed && r + 1 == n_r;
+        let nr = if is_wrap { 0 } else { r + 1 };
+        let sh = if is_wrap { close_shift } else { 0 };
+        for j in 0..segs {
+            let nj = (j + 1) % segs;
+            let jn = (j + sh) % segs;
+            let njn = (nj + sh) % segs;
+            m.add_face(
+                smallvec![ring_ids[r][j], ring_ids[r][nj], ring_ids[nr][njn], ring_ids[nr][jn]],
+                op_id,
+                Some("loft3d"),
+            );
+        }
+    }
+
+    if !closed {
+        let cap_ring = |m: &mut PolyMesh, ids: &[usize], reverse: bool, tag: &str| {
+            let mut ordered: Vec<usize> = ids.to_vec();
+            if reverse {
+                ordered.reverse();
+            }
+            let pts3: Vec<Vec3> = ordered.iter().map(|&vi| m.verts[vi]).collect();
+            let n = newell_normal_3d(&pts3);
+            if n.len_sq() < 1e-12 {
+                let sv: SmallVec<[usize; 4]> = ordered.into_iter().collect();
+                m.add_face(sv, op_id, Some(tag));
+                return;
+            }
+            let u_ax = if n.x.abs() < 0.9 {
+                n.cross(Vec3::X).normalized()
+            } else {
+                n.cross(Vec3::Y).normalized()
+            };
+            let v_ax = n.cross(u_ax).normalized();
+            let origin = pts3[0];
+            let p2: Vec<(f64, f64)> = pts3
+                .iter()
+                .map(|&p| {
+                    let d = p - origin;
+                    (d.dot(u_ax), d.dot(v_ax))
+                })
+                .collect();
+            for tri in ear_clip_2d(&p2, &ordered) {
+                m.add_face(SmallVec::from_slice(&tri), op_id, Some(tag));
+            }
+        };
+        cap_ring(&mut m, &ring_ids[0], true, "cap_start");
+        cap_ring(&mut m, &ring_ids[n_r - 1], false, "cap_end");
+    }
+
+    m.ensure_outward_winding();
+    Ok(m)
 }

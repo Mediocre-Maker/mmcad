@@ -357,6 +357,44 @@ lock = strand([p, on_hull(10, 30, out=0.05), on_hull(14, 4, out=0.03)], width=[0
   assert.equal(strandObs.parts.lock.watertight, true);
   assert.equal(strandObs.parts.lock.non_manifold_edges, 0);
   console.log("PASS 6/6: strand + on_hull + on_hull_normal WASM smoke");
+
+  // 7. MCP schema byte budget (< 2250 B) + Native == WASM SHA-256 determinism (raw & --quantize)
+  const crypto = await import("node:crypto");
+  const toolsSchema = mcpResponses[1].result.tools;
+  const schemaBytes = Buffer.byteLength(JSON.stringify(toolsSchema), "utf8");
+  assert.ok(schemaBytes < 2250, `MCP tools/list schema bloated to ${schemaBytes} bytes`);
+
+  const organicDetCode = `
+units(m)
+def _hp(az, el, out=0.0) = on_hull(az, el, out=out, center=(0, 0, 0.90), radius=(0.20, 0.22, 0.22))
+_head = sphere(0.20, segs=20, at=(0, 0, 0.90))
+  | deform("inflate", at=(0.08, -0.17, 0.92), r=0.10, strength=0.02, falloff="smooth", mirror_x=true)
+  | vcolor(0.25, 0.5, 0.75, 0.9)
+  | smooth_normals("_OUTLINE_NORMAL")
+  | volume_normals(center=(0, 0, 0.90), radius=(0.20, 0.22, 0.22), attr="_VOLUME_NORMAL")
+_hair = strand([_hp(0, 70, -0.02), _hp(8, 42, 0.03), _hp(12, 10, 0.02)], width=[0.08, 0.10, 0.0], thick=[0.04, 0.05, 0.0], segs=8, subdiv=2, band_attr="_HAIR_BAND", band_id=1.0)
+_cloak = revolve([(0.0, 0.0), (0.36, 0.0), (0.26, 0.35), (0.16, 0.68), (0.0, 0.68)], segs=48, elliptic=(1.15, 0.90), pleats=12, depth=0.14)
+_lat = box(0.2, 0.2, 0.2, at=(0, 0, 0.55)) | deform("lattice", nx=3, ny=3, nz=3, deltas=[(0,0,0) for i in range(27)])
+_pauldron = loft3d([((0.0, 0.0, 0.66), (0.0, 0.0, 1.0), [(0.2, -0.15), (0.2, 0.15), (-0.2, 0.15), (-0.2, -0.15)]), ((0.12, 0.0, 0.78), (0.4, 0.0, 0.9), [(0.14, -0.10), (0.14, 0.10), (-0.14, 0.10), (-0.14, -0.10)])], segs=16, subdiv=1)
+hero = merge([_head, _hair, _cloak, _lat, _pauldron]) | align_z0(0)
+`;
+  const nativeBin = join(ROOT, "target", "release", "mmcad");
+  const { existsSync } = await import("node:fs");
+  if (existsSync(nativeBin)) {
+    for (const quant of [false, true]) {
+      const wasmGlb = await exportMesh(organicDetCode, "glb", { strict: true, quantize: quant });
+      const natGlbPath = join(tmp, quant ? "nat_q.glb" : "nat_raw.glb");
+      const natArgs = ["eval", "--strict", "--out", natGlbPath];
+      if (quant) natArgs.push("--quantize");
+      execFileSync(nativeBin, natArgs, { input: organicDetCode, encoding: "utf-8" });
+      const natGlb = readFileSync(natGlbPath);
+      const hWasm = crypto.createHash("sha256").update(wasmGlb).digest("hex");
+      const hNat = crypto.createHash("sha256").update(natGlb).digest("hex");
+      assert.equal(hWasm, hNat, `Native != WASM SHA-256 mismatch (quant=${quant}): ${hNat} vs ${hWasm}`);
+      console.log(`PASS 7/7 (quant=${quant}): Native == WASM SHA-256=${hNat} (${wasmGlb.length} bytes)`);
+    }
+  }
+  console.log(`PASS 7/7: MCP schema=${schemaBytes} B (< 2250 B)`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -1894,7 +1894,14 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     out.materials = mesh.materials.clone();
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
+    out.intents = mesh.intents.clone();
+    out.tip_frames = mesh.tip_frames.clone();
     out.copy_flags_from(mesh);
+    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = mesh
+        .custom_attrs
+        .iter()
+        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+        .collect();
     out.verts.reserve(n_verts + n_faces + n_edges);
     out.faces.reserve(n_faces * 4);
 
@@ -1931,10 +1938,30 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     for (fi, f) in mesh.faces.iter().enumerate() {
         let fp_idx = face_pt_base + fi;
         let k = f.verts.len();
+        let has_uvs = f.uvs.len() == k;
+        let has_cols = f.colors.len() == k;
+        let uv_avg = if has_uvs {
+            let inv_k = 1.0 / (k as f64);
+            let su: f64 = f.uvs.iter().map(|u| u[0] as f64).sum();
+            let sv: f64 = f.uvs.iter().map(|u| u[1] as f64).sum();
+            [
+                crate::det_math::canon_f32((su * inv_k) as f32),
+                crate::det_math::canon_f32((sv * inv_k) as f32),
+            ]
+        } else {
+            [0.0, 0.0]
+        };
+        let col_avg = if has_cols {
+            crate::mesh::avg_attr4(crate::mesh::CustomAttrKind::Vec4, &f.colors)
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
         for ci in 0..k {
+            let ci_next = (ci + 1) % k;
+            let ci_prev = (ci + k - 1) % k;
             let v_curr = f.verts[ci];
-            let v_next = f.verts[(ci + 1) % k];
-            let v_prev = f.verts[(ci + k - 1) % k];
+            let v_next = f.verts[ci_next];
+            let v_prev = f.verts[ci_prev];
             let k_next = if v_curr < v_next {
                 ((v_curr as u64) << 32) | (v_next as u64)
             } else {
@@ -1956,9 +1983,61 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
             nf.tags = f.tags.clone();
             nf.mat_id = f.mat_id;
             nf.crease_encode = f.crease_encode;
+            if has_uvs {
+                let u_c = f.uvs[ci];
+                let u_n = f.uvs[ci_next];
+                let u_p = f.uvs[ci_prev];
+                nf.uvs = vec![
+                    u_c,
+                    [
+                        crate::det_math::canon_f32((u_c[0] + u_n[0]) * 0.5),
+                        crate::det_math::canon_f32((u_c[1] + u_n[1]) * 0.5),
+                    ],
+                    uv_avg,
+                    [
+                        crate::det_math::canon_f32((u_p[0] + u_c[0]) * 0.5),
+                        crate::det_math::canon_f32((u_p[1] + u_c[1]) * 0.5),
+                    ],
+                ];
+            }
+            if has_cols {
+                let c_c = f.colors[ci];
+                let c_n = f.colors[ci_next];
+                let c_p = f.colors[ci_prev];
+                nf.colors = vec![
+                    c_c,
+                    crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, c_c, c_n, 0.5),
+                    col_avg,
+                    crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, c_p, c_c, 0.5),
+                ];
+            }
+            for (name, dst) in &mut out_attrs {
+                let src = &mesh.custom_attrs[name];
+                if fi < src.corners.len() && src.corners[fi].len() == k {
+                    let s = &src.corners[fi];
+                    let s_c = s[ci];
+                    let s_n = s[ci_next];
+                    let s_p = s[ci_prev];
+                    let s_avg = crate::mesh::avg_attr4(src.kind, s);
+                    dst.corners.push(vec![
+                        s_c,
+                        crate::mesh::lerp_attr4(src.kind, s_c, s_n, 0.5),
+                        s_avg,
+                        crate::mesh::lerp_attr4(src.kind, s_p, s_c, 0.5),
+                    ]);
+                } else {
+                    let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        [0.0, 0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    dst.corners.push(vec![dv; 4]);
+                }
+            }
             out.faces.push(nf);
         }
     }
+    out.custom_attrs = out_attrs;
     out
 }
 
@@ -2193,13 +2272,50 @@ pub fn decimate_mesh(
         return Err("decimate: empty mesh".into());
     }
     let ratio = target_ratio.clamp(0.05, 1.0);
-    // Triangulate into working mesh
+    let has_any_uvs = mesh.faces.iter().any(|f| f.uvs.len() == f.verts.len() && !f.uvs.is_empty());
+    let has_any_cols = mesh.has_vertex_colors();
+    let attr_keys: Vec<(String, crate::mesh::CustomAttrKind)> = mesh
+        .custom_attrs
+        .iter()
+        .map(|(k, a)| (k.clone(), a.kind))
+        .collect();
+    let n_attrs = attr_keys.len();
+
+    // Triangulate into working mesh carrying per-corner UVs, COLOR_0, and custom attributes
     let mut verts: Vec<Vec3> = mesh.verts.clone();
-    let mut tris: Vec<([usize; 3], u16, u16, SmallVec<[String; 2]>)> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut tris: Vec<([usize; 3], u16, u16, SmallVec<[String; 2]>, [[f32; 2]; 3], [[f32; 4]; 3], Vec<[[f32; 4]; 3]>)> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
+        let f_has_uv = f.uvs.len() == f.verts.len();
+        let f_has_col = f.colors.len() == f.verts.len();
+        for [ca, cb, cc] in mesh.triangulate_face_corners(fi) {
+            let tri = [f.verts[ca], f.verts[cb], f.verts[cc]];
             if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                tris.push((tri, f.mat_id, f.crease_encode, f.tags.clone()));
+                let tri_uv = if has_any_uvs && f_has_uv {
+                    [f.uvs[ca], f.uvs[cb], f.uvs[cc]]
+                } else {
+                    [[0.0, 0.0]; 3]
+                };
+                let tri_col = if has_any_cols && f_has_col {
+                    [f.colors[ca], f.colors[cb], f.colors[cc]]
+                } else {
+                    [[1.0, 1.0, 1.0, 1.0]; 3]
+                };
+                let mut tri_attrs = Vec::with_capacity(n_attrs);
+                for (name, kind) in &attr_keys {
+                    let src = &mesh.custom_attrs[name];
+                    if fi < src.corners.len() && src.corners[fi].len() == f.verts.len() {
+                        tri_attrs.push([src.corners[fi][ca], src.corners[fi][cb], src.corners[fi][cc]]);
+                    } else {
+                        let dv = if *kind == crate::mesh::CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        tri_attrs.push([dv; 3]);
+                    }
+                }
+                tris.push((tri, f.mat_id, f.crease_encode, f.tags.clone(), tri_uv, tri_col, tri_attrs));
             }
         }
     }
@@ -2240,7 +2356,7 @@ pub fn decimate_mesh(
     let mut alive_tri = vec![true; tris.len()];
     let mut alive_vert = vec![true; verts.len()];
 
-    for (ti, (t, _, _, _)) in tris.iter().enumerate() {
+    for (ti, (t, _, _, _, _, _, _)) in tris.iter().enumerate() {
         let p0 = verts[t[0]];
         let p1 = verts[t[1]];
         let p2 = verts[t[2]];
@@ -2334,7 +2450,7 @@ pub fn decimate_mesh(
     let mut edge_keys: Vec<u64> = Vec::with_capacity(tris.len() * 3);
     let mut heap: BinaryHeap<EdgeItem> = BinaryHeap::with_capacity(tris.len() * 2);
 
-    for (t, _, _, _) in &tris {
+    for (t, _, _, _, _, _, _) in &tris {
         for &(a, b) in &[(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let (u, v) = if a < b { (a, b) } else { (b, a) };
             edge_keys.push(((u as u64) << 32) | (v as u64));
@@ -2416,6 +2532,39 @@ pub fn decimate_mesh(
             continue;
         }
 
+        // Interpolate per-corner UVs / COLOR_0 / custom attributes across the collapsed edge (u, v) -> new_p
+        let edge_vec = verts[v] - verts[u];
+        let edge_len2 = edge_vec.len_sq();
+        let alpha = if edge_len2 > 1e-24 {
+            ((new_p - verts[u]).dot(edge_vec) / edge_len2).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut shared_uv_u = None;
+        let mut shared_uv_v = None;
+        let mut shared_col_u = None;
+        let mut shared_col_v = None;
+        let mut shared_attr_u: Vec<Option<[f32; 4]>> = vec![None; n_attrs];
+        let mut shared_attr_v: Vec<Option<[f32; 4]>> = vec![None; n_attrs];
+        if has_any_uvs || has_any_cols || n_attrs > 0 {
+            for &ti in &v_tris[u] {
+                if !alive_tri[ti] { continue; }
+                let (t, _, _, _, ref tuv, ref tcol, ref tat) = tris[ti];
+                if let (Some(iu), Some(iv)) = (t.iter().position(|&x| x == u), t.iter().position(|&x| x == v)) {
+                    if shared_uv_u.is_none() {
+                        shared_uv_u = Some(tuv[iu]);
+                        shared_uv_v = Some(tuv[iv]);
+                        shared_col_u = Some(tcol[iu]);
+                        shared_col_v = Some(tcol[iv]);
+                        for ai in 0..n_attrs {
+                            shared_attr_u[ai] = Some(tat[ai][iu]);
+                            shared_attr_v[ai] = Some(tat[ai][iv]);
+                        }
+                    }
+                }
+            }
+        }
+
         // Perform collapse: merge v into u at new_p
         verts[u] = new_p;
         quadrics[u] = quadrics[u].add(&quadrics[v]);
@@ -2423,15 +2572,65 @@ pub fn decimate_mesh(
         vert_ver[u] = vert_ver[u].wrapping_add(1);
 
         let moved = std::mem::take(&mut v_tris[v]);
+        for ti in &v_tris[u] {
+            if !alive_tri[*ti] { continue; }
+            let (t, _, _, _, ref mut tuv, ref mut tcol, ref mut tat) = tris[*ti];
+            let has_v = t[0] == v || t[1] == v || t[2] == v;
+            if has_v { continue; }
+            if has_any_uvs {
+                if let (Some(su), Some(sv)) = (shared_uv_u, shared_uv_v) {
+                    if let Some(iu) = t.iter().position(|&x| x == u) {
+                        tuv[iu] = [
+                            crate::det_math::canon_f32((su[0] as f64 * (1.0 - alpha) + sv[0] as f64 * alpha) as f32),
+                            crate::det_math::canon_f32((su[1] as f64 * (1.0 - alpha) + sv[1] as f64 * alpha) as f32),
+                        ];
+                    }
+                }
+            }
+            if has_any_cols {
+                if let (Some(su), Some(sv)) = (shared_col_u, shared_col_v) {
+                    if let Some(iu) = t.iter().position(|&x| x == u) {
+                        tcol[iu] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, su, sv, alpha);
+                    }
+                }
+            }
+            for ai in 0..n_attrs {
+                if let (Some(su), Some(sv)) = (shared_attr_u[ai], shared_attr_v[ai]) {
+                    if let Some(iu) = t.iter().position(|&x| x == u) {
+                        tat[ai][iu] = crate::mesh::lerp_attr4(attr_keys[ai].1, su, sv, alpha);
+                    }
+                }
+            }
+        }
         for ti in moved {
             if !alive_tri[ti] { continue; }
-            let t = &mut tris[ti].0;
+            let (ref mut t, _, _, _, ref mut tuv, ref mut tcol, ref mut tat) = tris[ti];
             if t[0] == u || t[1] == u || t[2] == u {
                 alive_tri[ti] = false;
                 live_count = live_count.saturating_sub(1);
             } else {
-                for slot in t.iter_mut() {
-                    if *slot == v { *slot = u; }
+                for (slot_i, slot) in t.iter_mut().enumerate() {
+                    if *slot == v {
+                        *slot = u;
+                        if has_any_uvs {
+                            if let (Some(su), Some(sv)) = (shared_uv_u, shared_uv_v) {
+                                tuv[slot_i] = [
+                                    crate::det_math::canon_f32((su[0] as f64 * (1.0 - alpha) + sv[0] as f64 * alpha) as f32),
+                                    crate::det_math::canon_f32((su[1] as f64 * (1.0 - alpha) + sv[1] as f64 * alpha) as f32),
+                                ];
+                            }
+                        }
+                        if has_any_cols {
+                            if let (Some(su), Some(sv)) = (shared_col_u, shared_col_v) {
+                                tcol[slot_i] = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, su, sv, alpha);
+                            }
+                        }
+                        for ai in 0..n_attrs {
+                            if let (Some(su), Some(sv)) = (shared_attr_u[ai], shared_attr_v[ai]) {
+                                tat[ai][slot_i] = crate::mesh::lerp_attr4(attr_keys[ai].1, su, sv, alpha);
+                            }
+                        }
+                    }
                 }
                 v_tris[u].push(ti);
             }
@@ -2460,8 +2659,14 @@ pub fn decimate_mesh(
     out.smooth_angle_deg = mesh.smooth_angle_deg;
     out.weighted_normals = mesh.weighted_normals;
     out.copy_flags_from(mesh);
+    out.intents = mesh.intents.clone();
+    out.tip_frames = mesh.tip_frames.clone();
+    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
+        .iter()
+        .map(|(k, kind)| (k.clone(), crate::mesh::CustomAttr { kind: *kind, corners: Vec::new() }))
+        .collect();
     let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
-    for (ti, (t, mat_id, crease_encode, tags)) in tris.into_iter().enumerate() {
+    for (ti, (t, mat_id, crease_encode, tags, tuv, tcol, tat)) in tris.into_iter().enumerate() {
         if !alive_tri[ti] { continue; }
         let mut nv = SmallVec::<[usize; 4]>::new();
         for vi in t {
@@ -2479,7 +2684,17 @@ pub fn decimate_mesh(
         out.faces[fi].mat_id = mat_id;
         out.faces[fi].crease_encode = crease_encode;
         out.faces[fi].tags = tags;
+        if has_any_uvs {
+            out.faces[fi].uvs = tuv.to_vec();
+        }
+        if has_any_cols {
+            out.faces[fi].colors = tcol.to_vec();
+        }
+        for (ai, (name, _)) in attr_keys.iter().enumerate() {
+            out_attrs.get_mut(name).unwrap().corners.push(tat[ai].to_vec());
+        }
     }
+    out.custom_attrs = out_attrs;
     out.ensure_outward_winding();
     Ok(out)
 }

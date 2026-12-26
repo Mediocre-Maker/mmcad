@@ -448,7 +448,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "cone" | "frustum" => &["r0", "r_bot", "r_bottom", "r1", "r_top", "h", "height", "segs", "segments", "axis", "rot", "rotate", "at", "center", "z0"],
         "sphere" => &["r", "radius", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "torus" => &["R", "major", "r", "minor", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
-        "revolve" => &["profile", "points", "pts", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "revolve" => &["profile", "points", "pts", "segs", "segments", "elliptic", "pleats", "depth", "phase", "rot", "rotate", "at", "center", "z0"],
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &[
@@ -469,9 +469,10 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "rot", "rotate", "at", "center", "z0",
         ],
         "loft" => &["sections", "profiles", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
+        "loft3d" => &["sections", "profiles", "loops", "segs", "segments", "closed", "subdiv", "rot", "rotate", "at", "center", "z0"],
         "thread" | "helix" => &["r_minor", "r_min", "r_in", "r", "r_major", "r_maj", "r_out", "pitch", "p", "turns", "n", "segs", "segments", "rot", "rotate", "at", "center", "z0"],
         "sweep" => &["profile", "path", "closed", "scale_end", "taper", "twist", "twist_deg", "rot", "rotate", "at", "center", "z0"],
-        "strand" => &["path", "points", "pts", "width", "w", "thick", "t", "thickness", "normal", "twist", "twist_deg", "segs", "segments", "blunt", "subdiv", "rot", "rotate", "at", "center", "z0"],
+        "strand" => &["path", "points", "pts", "width", "w", "thick", "t", "thickness", "normal", "twist", "twist_deg", "segs", "segments", "blunt", "subdiv", "band_attr", "attr", "band_id", "rot", "rotate", "at", "center", "z0"],
         "on_hull" => &["az", "azimuth", "el", "elevation", "out", "offset", "center", "at", "radius", "r", "crown_volume", "top_lift"],
         "on_hull_normal" => &["az", "azimuth", "el", "elevation", "center", "at", "radius", "r", "crown_volume", "top_lift"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
@@ -533,13 +534,21 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
         "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "vcolor" => &["r", "g", "b", "a", "alpha", "color", "rgba", "faces", "tag"],
+        "vattr" => &["name", "attr", "val", "value", "kind", "faces", "tag"],
+        "smooth_normals" => &["attr", "name"],
+        "volume_normals" => &["center", "at", "radius", "r", "attr", "name"],
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
         "decimate" | "lod" => &["ratio", "faces", "target_faces"],
         "smooth" | "crease" => &["angle", "weighted"],
         "solidify" => &["t", "thickness", "offset", "open_top"],
-        "deform" => &["mode", "axis", "path", "corners", "angle", "factor", "subdivs"],
+        "deform" => &[
+            "mode", "axis", "path", "corners", "nx", "ny", "nz", "points", "pts", "deltas", "offsets",
+            "at", "center", "r", "radius", "dir", "strength", "factor", "amount", "angle", "falloff",
+            "mirror_x", "subdivs",
+        ],
         "unwrap" | "uv" => &["angle", "margin"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
@@ -1566,6 +1575,8 @@ impl<'a> Parser<'a> {
                                 | "ridged"
                                 | "strata"
                                 | "waves"
+                                | "smooth"
+                                | "linear"
                                 | "bark"
                                 | "canopy"
                                 | "foliage"
@@ -2015,7 +2026,9 @@ impl<'a> Parser<'a> {
             | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "smooth" | "crease" | "flat"
-            | "mat" | "material" | "color" | "subdivide" | "displace" | "shade" | "paint"
+            | "mat" | "material" | "color" | "vcolor" | "vattr" | "smooth_normals" | "volume_normals"
+            | "deform" | "solidify"
+            | "subdivide" | "displace" | "shade" | "paint"
             | "moss" | "bake" | "bake_texture" => {
                 if pos.len() == 1
                     && kw.is_empty()
@@ -2140,9 +2153,28 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
-                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
-                warn_if_clamped(self.scene, "revolve", "segs", segs, 6, 128);
-                forma_core::primitives::make_revolve(&prof, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
+                let segs_raw = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
+                warn_if_clamped(self.scene, "revolve", "segs", segs_raw, 6, 128);
+                let segs_eff = segs_raw.clamp(6, 128);
+                let elliptic = match kw.get("elliptic") {
+                    None => (1.0, 1.0),
+                    Some(Val::List(v)) if v.len() == 2 => (v[0].as_num(&ctx)?, v[1].as_num(&ctx)?),
+                    Some(_) => return Err(format!("{ctx}: elliptic must be a 2-tuple (ex, ey)")),
+                };
+                let pleats = match kw.get("pleats") {
+                    None => 0usize,
+                    Some(v) => crate::parse_count(v.as_num(&ctx)?, "pleats", 0, &ctx)?,
+                };
+                let depth = kw.get("depth").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let phase = kw.get("phase").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                if pleats > 0 && segs_eff < 2 * pleats {
+                    self.scene.push_warning(format!(
+                        "revolve: segs={segs_eff} is less than 2 * pleats ({}) — increase segs to avoid aliasing",
+                        2 * pleats
+                    ));
+                }
+                forma_core::primitives::make_revolve_ex(&prof, segs_raw, elliptic, pleats, depth, phase, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
             }
             "arc_tube" => {
                 let center = if let Some(v) = kw.get("center").or_else(|| kw.get("at")).or_else(|| pos.first()) {
@@ -2350,6 +2382,72 @@ impl<'a> Parser<'a> {
                 warn_if_clamped(self.scene, "loft", "segs", segs, 8, 128);
                 forma_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
+            "loft3d" => {
+                let secs_val = kw
+                    .get("sections")
+                    .or_else(|| kw.get("profiles"))
+                    .or_else(|| kw.get("loops"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing sections"))?;
+                let Val::List(items) = secs_val else {
+                    return Err(format!("{ctx}: sections must be a list"));
+                };
+                let mut sections = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        Val::List(tup) if tup.len() == 2 && matches!(tup[0], Val::Frame(_)) => {
+                            let Val::Frame(ref f) = tup[0] else { unreachable!() };
+                            let poly = tup[1].as_vec2_list(&ctx)?;
+                            let def_f = forma_core::nature::Frame::from_origin_normal_yaw(
+                                f.origin, f.normal, 0.0, f.scale,
+                            );
+                            let explicit_roll = (f.tangent - def_f.tangent).len_sq() > 1e-12;
+                            sections.push(forma_core::primitives::Loft3dSectionInput::Framed2d {
+                                frame: **f,
+                                explicit_roll,
+                                profile: poly,
+                            });
+                        }
+                        Val::List(tup)
+                            if tup.len() == 3
+                                && matches!(tup[0], Val::List(_))
+                                && matches!(tup[1], Val::List(_))
+                                && matches!(tup[2], Val::List(ref p) if !p.is_empty() && matches!(p[0], Val::List(_))) =>
+                        {
+                            let origin = tup[0].as_vec3(&ctx)?;
+                            let tangent = tup[1].as_vec3(&ctx)?;
+                            let poly = tup[2].as_vec2_list(&ctx)?;
+                            sections.push(forma_core::primitives::Loft3dSectionInput::Tangent2d {
+                                origin,
+                                tangent,
+                                profile: poly,
+                            });
+                        }
+                        _ => {
+                            let loop_pts = it.as_vec3_list(&ctx)?;
+                            sections.push(forma_core::primitives::Loft3dSectionInput::Loop3d(loop_pts));
+                        }
+                    }
+                }
+                let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, "segs", 3, &ctx)?;
+                warn_if_clamped(self.scene, "loft3d", "segs", segs, 3, 128);
+                let closed = kw
+                    .get("closed")
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_bool(&ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                let subdiv_v = kw
+                    .get("subdiv")
+                    .or_else(|| pos.get(3))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                let subdiv = crate::parse_count(subdiv_v, "subdiv", 0, &ctx)?;
+                warn_if_clamped(self.scene, "loft3d", "subdiv", subdiv, 0, 16);
+                forma_core::primitives::make_loft3d(&sections, segs, closed, subdiv, op_id)
+                    .map_err(|e| format!("{ctx}: {e}"))?
+            }
             "thread" | "helix" => {
                 let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r"], None)?;
                 let r_maj = get_num_any(1, &["r_major", "r_maj", "r_out"], Some(r_min * 1.15))?;
@@ -2542,6 +2640,16 @@ impl<'a> Parser<'a> {
                 };
                 let subdiv = crate::parse_count(subdiv_v, "subdiv", 0, &ctx)?;
                 warn_if_clamped(self.scene, "strand", "subdiv", subdiv, 0, 16);
+                let band_attr = kw
+                    .get("band_attr")
+                    .or_else(|| kw.get("attr"))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?;
+                let band_id = kw
+                    .get("band_id")
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?
+                    .unwrap_or(0.0) as f32;
                 let sp = forma_core::primitives::StrandParams {
                     path: &path,
                     width: &widths,
@@ -2552,7 +2660,7 @@ impl<'a> Parser<'a> {
                     blunt,
                     subdiv,
                 };
-                forma_core::primitives::make_strand(&sp, op_id)
+                forma_core::primitives::make_strand_with_band(&sp, band_attr, band_id, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "text3d" | "text" => {
@@ -3275,6 +3383,151 @@ impl<'a> Parser<'a> {
                 mesh.assign_material(mat, None);
                 Ok(mesh)
             }
+            "vcolor" => {
+                // Store exact linear RGBA values WITHOUT sRGB gamma conversion for shader masks/data.
+                let rgba: [f32; 4] = if let Some(cv) = kw.get("rgba").or_else(|| kw.get("color")) {
+                    match cv {
+                        Val::List(v) if v.len() == 4 => [
+                            v[0].as_num(&ctx)? as f32,
+                            v[1].as_num(&ctx)? as f32,
+                            v[2].as_num(&ctx)? as f32,
+                            v[3].as_num(&ctx)? as f32,
+                        ],
+                        Val::List(v) if v.len() == 3 => [
+                            v[0].as_num(&ctx)? as f32,
+                            v[1].as_num(&ctx)? as f32,
+                            v[2].as_num(&ctx)? as f32,
+                            kw.get("a").or_else(|| kw.get("alpha")).map(|x| x.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32,
+                        ],
+                        _ => return Err(format!("{ctx}: color/rgba expects (r, g, b) or (r, g, b, a)")),
+                    }
+                } else if pos.len() == 1 {
+                    match &pos[0] {
+                        Val::List(v) if v.len() == 4 => [
+                            v[0].as_num(&ctx)? as f32,
+                            v[1].as_num(&ctx)? as f32,
+                            v[2].as_num(&ctx)? as f32,
+                            v[3].as_num(&ctx)? as f32,
+                        ],
+                        _ => {
+                            let c = pos[0].as_vec3(&ctx)?;
+                            [
+                                c.x as f32,
+                                c.y as f32,
+                                c.z as f32,
+                                kw.get("a").or_else(|| kw.get("alpha")).map(|x| x.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32,
+                            ]
+                        }
+                    }
+                } else {
+                    let r = kw.get("r").or_else(|| pos.first()).ok_or(format!("{ctx}: missing r"))?.as_num(&ctx)?;
+                    let g = kw.get("g").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing g"))?.as_num(&ctx)?;
+                    let b = kw.get("b").or_else(|| pos.get(2)).ok_or(format!("{ctx}: missing b"))?.as_num(&ctx)?;
+                    let a = kw.get("a").or_else(|| kw.get("alpha")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                    [r as f32, g as f32, b as f32, a as f32]
+                };
+                if rgba.iter().any(|c| !c.is_finite()) {
+                    return Err(format!("{ctx}: COLOR_0 components must be finite"));
+                }
+                let sel_faces: Option<Vec<usize>> = if let Some(fv) = kw.get("faces").or_else(|| kw.get("tag")) {
+                    let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                    Some(sel.select(&mesh))
+                } else {
+                    None
+                };
+                mesh.assign_vertex_color(rgba, sel_faces.as_deref());
+                Ok(mesh)
+            }
+            "vattr" => {
+                let attr_name = kw
+                    .get("name")
+                    .or_else(|| kw.get("attr"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing custom attribute name (e.g. '_MASK')"))?
+                    .as_str(&ctx)?;
+                let val_v = kw
+                    .get("val")
+                    .or_else(|| kw.get("value"))
+                    .or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing attribute value tuple"))?;
+                let (mut kind, val) = match val_v {
+                    Val::List(v) if v.len() == 3 => (
+                        forma_core::CustomAttrKind::Vec3,
+                        [
+                            v[0].as_num(&ctx)? as f32,
+                            v[1].as_num(&ctx)? as f32,
+                            v[2].as_num(&ctx)? as f32,
+                            0.0,
+                        ],
+                    ),
+                    Val::List(v) if v.len() == 4 => (
+                        forma_core::CustomAttrKind::Vec4,
+                        [
+                            v[0].as_num(&ctx)? as f32,
+                            v[1].as_num(&ctx)? as f32,
+                            v[2].as_num(&ctx)? as f32,
+                            v[3].as_num(&ctx)? as f32,
+                        ],
+                    ),
+                    _ => return Err(format!("{ctx}: val must be a 3-tuple or 4-tuple")),
+                };
+                if let Some(kv) = kw.get("kind") {
+                    match kv.as_str(&ctx)?.to_ascii_lowercase().as_str() {
+                        "normal" | "normal3" => kind = forma_core::CustomAttrKind::Normal3,
+                        "vec3" => kind = forma_core::CustomAttrKind::Vec3,
+                        "vec4" => kind = forma_core::CustomAttrKind::Vec4,
+                        other => return Err(format!("{ctx}: unknown kind '{other}' (expected vec3|vec4|normal)")),
+                    }
+                }
+                if val.iter().any(|x| !x.is_finite()) {
+                    return Err(format!("{ctx}: attribute components must be finite"));
+                }
+                let sel_faces: Option<Vec<usize>> = if let Some(fv) = kw.get("faces").or_else(|| kw.get("tag")) {
+                    let sel = FaceSelector::parse_simple(fv.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                    Some(sel.select(&mesh))
+                } else {
+                    None
+                };
+                mesh.assign_custom_attr(attr_name, kind, val, sel_faces.as_deref())
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "smooth_normals" => {
+                let attr_name = kw
+                    .get("attr")
+                    .or_else(|| kw.get("name"))
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("_OUTLINE_NORMAL");
+                mesh.compute_smooth_normals_attr(attr_name)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
+            "volume_normals" => {
+                let center = kw
+                    .get("center")
+                    .or_else(|| kw.get("at"))
+                    .or_else(|| pos.first())
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::ZERO);
+                let radius = match kw.get("radius").or_else(|| kw.get("r")).or_else(|| pos.get(1)) {
+                    None => Vec3::splat(1.0),
+                    Some(Val::Num(r)) => Vec3::splat(*r),
+                    Some(v) => v.as_vec3(&ctx)?,
+                };
+                let attr_name = kw
+                    .get("attr")
+                    .or_else(|| kw.get("name"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_str(&ctx))
+                    .transpose()?
+                    .unwrap_or("_VOLUME_NORMAL");
+                mesh.compute_volume_normals_attr(center, radius, attr_name)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                Ok(mesh)
+            }
             "mirror" => {
                 let ax = pos.first().or_else(|| kw.get("axis")).ok_or(format!("{ctx}: missing axis"))?.as_str(&ctx)?.chars().next().unwrap_or('x');
                 let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
@@ -3332,23 +3585,98 @@ impl<'a> Parser<'a> {
             }
             "deform" => {
                 let mode = kw.get("mode").or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice)"))?.as_str(&ctx)?;
+                    .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice|pull|push|inflate|pinch|flatten)"))?.as_str(&ctx)?;
+                let mode_low = mode.to_lowercase();
+                if let Some(local_mode) = forma_core::deform::LocalDeformMode::parse(&mode_low) {
+                    let at = kw
+                        .get("at")
+                        .or_else(|| kw.get("center"))
+                        .or_else(|| pos.get(1))
+                        .map(|v| v.as_vec3(&ctx))
+                        .transpose()?
+                        .unwrap_or_else(|| mesh.aabb().center());
+                    let radius = kw
+                        .get("r")
+                        .or_else(|| kw.get("radius"))
+                        .or_else(|| pos.get(2))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(0.2);
+                    let dir = kw
+                        .get("dir")
+                        .map(|v| v.as_vec3(&ctx))
+                        .transpose()?;
+                    let strength = kw
+                        .get("strength")
+                        .or_else(|| kw.get("factor"))
+                        .or_else(|| kw.get("amount"))
+                        .or_else(|| pos.get(3))
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(0.05);
+                    let falloff = match kw.get("falloff") {
+                        None => forma_core::deform::FalloffKind::Smooth,
+                        Some(v) => forma_core::deform::FalloffKind::parse(v.as_str(&ctx)?)
+                            .map_err(|e| format!("{ctx}: {e}"))?,
+                    };
+                    let mirror_x = kw
+                        .get("mirror_x")
+                        .map(|v| v.as_bool(&ctx))
+                        .transpose()?
+                        .unwrap_or(false);
+                    let subdivs_v = kw
+                        .get("subdivs")
+                        .map(|v| v.as_num(&ctx))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    let subdivs = crate::parse_count(subdivs_v, "subdivs", 0, &ctx)?;
+                    let lp = forma_core::deform::LocalDeformParams {
+                        mode: local_mode,
+                        at,
+                        radius,
+                        dir,
+                        strength,
+                        falloff,
+                        mirror_x,
+                        subdivs,
+                    };
+                    return forma_core::deform::deform_local(&mesh, &lp, op_id)
+                        .map_err(|e| format!("{ctx}: {e}"));
+                }
                 let axis = kw.get("axis").or_else(|| pos.get(1))
                     .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
-                match mode.to_lowercase().as_str() {
+                match mode_low.as_str() {
                     "curve" => {
                         let path = kw.get("path").or_else(|| pos.get(1))
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?.as_vec3_list(&ctx)?;
                         forma_core::deform::deform_curve(&mesh, &path, axis, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
-                        let pts = kw.get("corners").or_else(|| pos.get(1))
-                            .ok_or(format!("{ctx}: deform('lattice') missing 8 corner points"))?.as_vec3_list(&ctx)?;
-                        if pts.len() != 8 {
-                            return Err(format!("{ctx}: deform('lattice') requires exactly 8 corner points, got {}", pts.len()));
+                        let nx = kw.get("nx").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nx", 2, &ctx))).transpose()?.unwrap_or(2);
+                        let ny = kw.get("ny").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "ny", 2, &ctx))).transpose()?.unwrap_or(2);
+                        let nz = kw.get("nz").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nz", 2, &ctx))).transpose()?.unwrap_or(2);
+                        let subdivs_v = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                        let subdivs = crate::parse_count(subdivs_v, "subdivs", 0, &ctx)?;
+                        if let Some(dv) = kw.get("deltas").or_else(|| kw.get("offsets")) {
+                            let deltas = dv.as_vec3_list(&ctx)?;
+                            forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &deltas, true, subdivs, op_id)
+                                .map_err(|e| format!("{ctx}: {e}"))
+                        } else if let Some(pv) = kw.get("points").or_else(|| kw.get("pts")) {
+                            let pts = pv.as_vec3_list(&ctx)?;
+                            forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &pts, false, subdivs, op_id)
+                                .map_err(|e| format!("{ctx}: {e}"))
+                        } else {
+                            let pts = kw.get("corners").or_else(|| pos.get(1))
+                                .ok_or(format!("{ctx}: deform('lattice') missing corners/points/deltas"))?.as_vec3_list(&ctx)?;
+                            if pts.len() == 8 && nx == 2 && ny == 2 && nz == 2 {
+                                let corners: [Vec3; 8] = pts.try_into().unwrap();
+                                forma_core::deform::deform_lattice(&mesh, &corners, op_id)
+                                    .map_err(|e| format!("{ctx}: {e}"))
+                            } else {
+                                forma_core::deform::deform_lattice_grid(&mesh, nx, ny, nz, &pts, false, subdivs, op_id)
+                                    .map_err(|e| format!("{ctx}: {e}"))
+                            }
                         }
-                        let corners: [Vec3; 8] = pts.try_into().unwrap();
-                        forma_core::deform::deform_lattice(&mesh, &corners, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     _ => {
                         let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);

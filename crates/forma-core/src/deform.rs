@@ -24,6 +24,11 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     };
     let target_len = (axis_len / (steps as f64)).max(1e-4);
 
+    let src_attrs = &mesh.custom_attrs;
+    let mut cur_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = src_attrs
+        .iter()
+        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+        .collect();
     // Triangulate first so midpoint splits never create T-junctions across shared edges
     let mut cur = PolyMesh::new();
     cur.verts = mesh.verts.clone();
@@ -31,14 +36,44 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     cur.smooth_angle_deg = mesh.smooth_angle_deg;
     cur.weighted_normals = mesh.weighted_normals;
     cur.copy_flags_from(mesh);
+    cur.intents = mesh.intents.clone();
+    cur.tip_frames = mesh.tip_frames.clone();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
+        let has_uvs = f.uvs.len() == f.verts.len();
+        let has_cols = f.colors.len() == f.verts.len();
+        for tri in mesh.triangulate_face_corners(fi) {
+            let tv: SmallVec<[usize; 4]> =
+                SmallVec::from_slice(&[f.verts[tri[0]], f.verts[tri[1]], f.verts[tri[2]]]);
+            let nf = cur.add_face(tv, op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
             cur.faces[nf].crease_encode = f.crease_encode;
             cur.faces[nf].tags = f.tags.clone();
+            if has_uvs {
+                cur.faces[nf].uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
+            }
+            if has_cols {
+                cur.faces[nf].colors = vec![f.colors[tri[0]], f.colors[tri[1]], f.colors[tri[2]]];
+            }
+            for (name, dst) in &mut cur_attrs {
+                let src = &src_attrs[name];
+                if fi < src.corners.len() && src.corners[fi].len() == f.verts.len() {
+                    dst.corners.push(vec![
+                        src.corners[fi][tri[0]],
+                        src.corners[fi][tri[1]],
+                        src.corners[fi][tri[2]],
+                    ]);
+                } else {
+                    let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        [0.0, 0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    dst.corners.push(vec![dv; 3]);
+                }
+            }
         }
     }
+    cur.custom_attrs = cur_attrs;
 
     // Up to 4 uniform midpoint-refinement passes until longest edge <= target_len (capped at 40k tris)
     for _pass in 0..4 {
@@ -58,6 +93,13 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         next.smooth_angle_deg = cur.smooth_angle_deg;
         next.weighted_normals = cur.weighted_normals;
         next.copy_flags_from(&cur);
+        next.intents = cur.intents.clone();
+        next.tip_frames = cur.tip_frames.clone();
+        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
+            .custom_attrs
+            .iter()
+            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+            .collect();
         let mut mid_cache = crate::det_math::EdgeUsizeMap::new();
         let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(a, b);
@@ -70,19 +112,85 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
             mid_cache.insert(k, id);
             id
         };
-        for f in &cur.faces {
+        for (fi, f) in cur.faces.iter().enumerate() {
             if f.verts.len() != 3 { continue; }
             let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
             let ab = get_mid(a, b, &mut next.verts);
             let bc = get_mid(b, c, &mut next.verts);
             let ca = get_mid(c, a, &mut next.verts);
-            for t in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+            let has_uvs = f.uvs.len() == 3;
+            let has_cols = f.colors.len() == 3;
+            let mid_uv = |u0: [f32; 2], u1: [f32; 2]| -> [f32; 2] {
+                [
+                    crate::det_math::canon_f32((u0[0] + u1[0]) * 0.5),
+                    crate::det_math::canon_f32((u0[1] + u1[1]) * 0.5),
+                ]
+            };
+            let mid_col = |c0: [f32; 4], c1: [f32; 4]| -> [f32; 4] {
+                crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, c0, c1, 0.5)
+            };
+            let sub_uvs = if has_uvs {
+                let uab = mid_uv(f.uvs[0], f.uvs[1]);
+                let ubc = mid_uv(f.uvs[1], f.uvs[2]);
+                let uca = mid_uv(f.uvs[2], f.uvs[0]);
+                Some([
+                    [f.uvs[0], uab, uca],
+                    [uab, f.uvs[1], ubc],
+                    [uca, ubc, f.uvs[2]],
+                    [uab, ubc, uca],
+                ])
+            } else {
+                None
+            };
+            let sub_cols = if has_cols {
+                let cab = mid_col(f.colors[0], f.colors[1]);
+                let cbc = mid_col(f.colors[1], f.colors[2]);
+                let cca = mid_col(f.colors[2], f.colors[0]);
+                Some([
+                    [f.colors[0], cab, cca],
+                    [cab, f.colors[1], cbc],
+                    [cca, cbc, f.colors[2]],
+                    [cab, cbc, cca],
+                ])
+            } else {
+                None
+            };
+            for (ti, t) in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]].into_iter().enumerate() {
                 let nf = next.add_face(SmallVec::from_slice(&t), op_id, None);
                 next.faces[nf].mat_id = f.mat_id;
                 next.faces[nf].crease_encode = f.crease_encode;
                 next.faces[nf].tags = f.tags.clone();
+                if let Some(ref su) = sub_uvs {
+                    next.faces[nf].uvs = su[ti].to_vec();
+                }
+                if let Some(ref sc) = sub_cols {
+                    next.faces[nf].colors = sc[ti].to_vec();
+                }
+            }
+            for (name, dst) in &mut next_attrs {
+                let src = &cur.custom_attrs[name];
+                if fi < src.corners.len() && src.corners[fi].len() == 3 {
+                    let s = &src.corners[fi];
+                    let sab = crate::mesh::lerp_attr4(src.kind, s[0], s[1], 0.5);
+                    let sbc = crate::mesh::lerp_attr4(src.kind, s[1], s[2], 0.5);
+                    let sca = crate::mesh::lerp_attr4(src.kind, s[2], s[0], 0.5);
+                    dst.corners.push(vec![s[0], sab, sca]);
+                    dst.corners.push(vec![sab, s[1], sbc]);
+                    dst.corners.push(vec![sca, sbc, s[2]]);
+                    dst.corners.push(vec![sab, sbc, sca]);
+                } else {
+                    let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        [0.0, 0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    for _ in 0..4 {
+                        dst.corners.push(vec![dv; 3]);
+                    }
+                }
             }
         }
+        next.custom_attrs = next_attrs;
         cur = next;
     }
     cur
@@ -789,13 +897,450 @@ pub fn deform_curve(
     Ok(out)
 }
 
-/// Trilinear 3D Free-Form Deformation (FFD Lattice) mapping the mesh AABB into 8 deformed corner points:
-/// order: `[000, 100, 010, 110, 001, 101, 011, 111]` in `(x, y, z)` bit order.
-pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Result<PolyMesh, String> {
+/// Local falloff sculpt/deform mode (topology-preserving).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalDeformMode {
+    Pull,
+    Push,
+    Inflate,
+    Pinch,
+    Flatten,
+}
+
+impl LocalDeformMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pull" => Some(Self::Pull),
+            "push" => Some(Self::Push),
+            "inflate" => Some(Self::Inflate),
+            "pinch" => Some(Self::Pinch),
+            "flatten" => Some(Self::Flatten),
+            _ => None,
+        }
+    }
+}
+
+/// Radial falloff kernel for `deform_local` over `t = clamp(dist / r, 0, 1)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FalloffKind {
+    /// `(1 - t^2)^2`
+    Smooth,
+    /// `1 - t`
+    Linear,
+    /// `(1 - t)^2`
+    Sharp,
+}
+
+impl FalloffKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "smooth" => Ok(Self::Smooth),
+            "linear" => Ok(Self::Linear),
+            "sharp" => Ok(Self::Sharp),
+            other => Err(format!(
+                "deform: unknown falloff '{other}' (expected smooth|linear|sharp)"
+            )),
+        }
+    }
+
+    #[inline]
+    pub fn eval(self, dist: f64, radius: f64) -> f64 {
+        if dist >= radius {
+            return 0.0;
+        }
+        let t = (dist / radius).clamp(0.0, 1.0);
+        match self {
+            Self::Smooth => {
+                let u = 1.0 - t * t;
+                u * u
+            }
+            Self::Linear => 1.0 - t,
+            Self::Sharp => {
+                let u = 1.0 - t;
+                u * u
+            }
+        }
+    }
+}
+
+/// Parameters for declarative local falloff deformation (`pull`, `push`, `inflate`, `pinch`, `flatten`).
+#[derive(Debug, Clone)]
+pub struct LocalDeformParams {
+    pub mode: LocalDeformMode,
+    pub at: Vec3,
+    pub radius: f64,
+    pub dir: Option<Vec3>,
+    pub strength: f64,
+    pub falloff: FalloffKind,
+    pub mirror_x: bool,
+    pub subdivs: usize,
+}
+
+/// Diagonal-free symmetric mesh refinement preserving `uvs`, `colors`, and `custom_attrs`.
+/// Triangles split 1-to-4 via edge midpoints; quads/n-gons split into `k` quads via edge midpoints
+/// and face centroid so X-symmetric meshes stay bit-exact symmetric.
+fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyMesh {
+    let mut cur = mesh.clone();
+    for _ in 0..steps.min(3) {
+        if cur.faces.len() * 4 > 60_000 {
+            break;
+        }
+        let nv = cur.verts.len();
+        let nf = cur.faces.len();
+        let mut mid_cache = crate::det_math::EdgeUsizeMap::new();
+        let mut next = PolyMesh::new();
+        next.verts = cur.verts.clone();
+        next.materials = cur.materials.clone();
+        next.smooth_angle_deg = cur.smooth_angle_deg;
+        next.weighted_normals = cur.weighted_normals;
+        next.intents = cur.intents.clone();
+        next.tip_frames = cur.tip_frames.clone();
+        next.copy_flags_from(&cur);
+        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
+            .custom_attrs
+            .iter()
+            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+            .collect();
+
+        let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
+            let k = edge_key(a, b);
+            if let Some(id) = mid_cache.get(k) {
+                return id;
+            }
+            let p = crate::nature::canon_vec3((verts[a] + verts[b]) * 0.5);
+            let id = verts.len();
+            verts.push(p);
+            mid_cache.insert(k, id);
+            id
+        };
+        let mid_uv = |u0: [f32; 2], u1: [f32; 2]| -> [f32; 2] {
+            [
+                crate::det_math::canon_f32((u0[0] + u1[0]) * 0.5),
+                crate::det_math::canon_f32((u0[1] + u1[1]) * 0.5),
+            ]
+        };
+
+        for fi in 0..nf {
+            let f = &cur.faces[fi];
+            let k = f.verts.len();
+            if k < 3 {
+                continue;
+            }
+            let has_uvs = f.uvs.len() == k;
+            let has_cols = f.colors.len() == k;
+            let mut mids: SmallVec<[usize; 4]> = SmallVec::with_capacity(k);
+            for i in 0..k {
+                mids.push(get_mid(f.verts[i], f.verts[(i + 1) % k], &mut next.verts));
+            }
+            if k == 3 {
+                let (a, b, c) = (f.verts[0], f.verts[1], f.verts[2]);
+                let (ab, bc, ca) = (mids[0], mids[1], mids[2]);
+                let sub_uvs = has_uvs.then(|| {
+                    let uab = mid_uv(f.uvs[0], f.uvs[1]);
+                    let ubc = mid_uv(f.uvs[1], f.uvs[2]);
+                    let uca = mid_uv(f.uvs[2], f.uvs[0]);
+                    [
+                        [f.uvs[0], uab, uca],
+                        [uab, f.uvs[1], ubc],
+                        [uca, ubc, f.uvs[2]],
+                        [uab, ubc, uca],
+                    ]
+                });
+                let sub_cols = has_cols.then(|| {
+                    let cab = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[0], f.colors[1], 0.5);
+                    let cbc = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[1], f.colors[2], 0.5);
+                    let cca = crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[2], f.colors[0], 0.5);
+                    [
+                        [f.colors[0], cab, cca],
+                        [cab, f.colors[1], cbc],
+                        [cca, cbc, f.colors[2]],
+                        [cab, cbc, cca],
+                    ]
+                });
+                for (ti, t) in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]].into_iter().enumerate() {
+                    let nfi = next.add_face(SmallVec::from_slice(&t), op_id, None);
+                    next.faces[nfi].mat_id = f.mat_id;
+                    next.faces[nfi].crease_encode = f.crease_encode;
+                    next.faces[nfi].tags = f.tags.clone();
+                    if let Some(ref su) = sub_uvs {
+                        next.faces[nfi].uvs = su[ti].to_vec();
+                    }
+                    if let Some(ref sc) = sub_cols {
+                        next.faces[nfi].colors = sc[ti].to_vec();
+                    }
+                }
+                for (name, dst) in &mut next_attrs {
+                    let src = &cur.custom_attrs[name];
+                    if fi < src.corners.len() && src.corners[fi].len() == 3 {
+                        let s = &src.corners[fi];
+                        let sab = crate::mesh::lerp_attr4(src.kind, s[0], s[1], 0.5);
+                        let sbc = crate::mesh::lerp_attr4(src.kind, s[1], s[2], 0.5);
+                        let sca = crate::mesh::lerp_attr4(src.kind, s[2], s[0], 0.5);
+                        dst.corners.push(vec![s[0], sab, sca]);
+                        dst.corners.push(vec![sab, s[1], sbc]);
+                        dst.corners.push(vec![sca, sbc, s[2]]);
+                        dst.corners.push(vec![sab, sbc, sca]);
+                    } else {
+                        let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        for _ in 0..4 {
+                            dst.corners.push(vec![dv; 3]);
+                        }
+                    }
+                }
+            } else {
+                let mut sum = Vec3::ZERO;
+                for &vi in &f.verts {
+                    sum += cur.verts[vi];
+                }
+                let fc = next.add_vert(crate::nature::canon_vec3(sum / (k as f64)));
+                let uv_avg = if has_uvs {
+                    let inv = 1.0 / (k as f64);
+                    [
+                        crate::det_math::canon_f32((f.uvs.iter().map(|u| u[0] as f64).sum::<f64>() * inv) as f32),
+                        crate::det_math::canon_f32((f.uvs.iter().map(|u| u[1] as f64).sum::<f64>() * inv) as f32),
+                    ]
+                } else {
+                    [0.0, 0.0]
+                };
+                let col_avg = if has_cols {
+                    crate::mesh::avg_attr4(crate::mesh::CustomAttrKind::Vec4, &f.colors)
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                for ci in 0..k {
+                    let prev_ci = (ci + k - 1) % k;
+                    let next_ci = (ci + 1) % k;
+                    let nfi = next.add_face(
+                        smallvec![f.verts[ci], mids[ci], fc, mids[prev_ci]],
+                        op_id,
+                        None,
+                    );
+                    next.faces[nfi].mat_id = f.mat_id;
+                    next.faces[nfi].crease_encode = f.crease_encode;
+                    next.faces[nfi].tags = f.tags.clone();
+                    if has_uvs {
+                        next.faces[nfi].uvs = vec![
+                            f.uvs[ci],
+                            mid_uv(f.uvs[ci], f.uvs[next_ci]),
+                            uv_avg,
+                            mid_uv(f.uvs[prev_ci], f.uvs[ci]),
+                        ];
+                    }
+                    if has_cols {
+                        next.faces[nfi].colors = vec![
+                            f.colors[ci],
+                            crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[ci], f.colors[next_ci], 0.5),
+                            col_avg,
+                            crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[prev_ci], f.colors[ci], 0.5),
+                        ];
+                    }
+                }
+                for (name, dst) in &mut next_attrs {
+                    let src = &cur.custom_attrs[name];
+                    if fi < src.corners.len() && src.corners[fi].len() == k {
+                        let s = &src.corners[fi];
+                        let s_avg = crate::mesh::avg_attr4(src.kind, s);
+                        for ci in 0..k {
+                            let prev_ci = (ci + k - 1) % k;
+                            let next_ci = (ci + 1) % k;
+                            dst.corners.push(vec![
+                                s[ci],
+                                crate::mesh::lerp_attr4(src.kind, s[ci], s[next_ci], 0.5),
+                                s_avg,
+                                crate::mesh::lerp_attr4(src.kind, s[prev_ci], s[ci], 0.5),
+                            ]);
+                        }
+                    } else {
+                        let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        for _ in 0..k {
+                            dst.corners.push(vec![dv; 4]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = nv;
+        next.custom_attrs = next_attrs;
+        cur = next;
+    }
+    cur
+}
+
+/// Apply a declarative local falloff sculpt/deform operation (`pull`, `push`, `inflate`, `pinch`, `flatten`).
+/// Evaluates displacements strictly from original vertex coordinates so `mirror_x=true` is bit-exact symmetric.
+pub fn deform_local(
+    mesh: &PolyMesh,
+    params: &LocalDeformParams,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Err("deform: empty mesh".into());
+    }
+    if !params.at.is_finite() || !params.strength.is_finite() {
+        return Err("deform: 'at' and 'strength' must be finite".into());
+    }
+    if !params.radius.is_finite() || params.radius <= 1e-9 {
+        return Err(format!("deform: radius must be finite and positive (got {})", params.radius));
+    }
+    let dir_unit = if let Some(d) = params.dir {
+        if !d.is_finite() || d.len() <= 1e-12 {
+            return Err("deform: 'dir' must be a finite non-zero vector".into());
+        }
+        Some(d.normalized())
+    } else {
+        None
+    };
+
+    let mut out = if params.subdivs > 0 {
+        subdivide_symmetric_steps(mesh, params.subdivs, op_id)
+    } else {
+        mesh.clone()
+    };
+    let (nc, face_comp, vol_before) = component_signed_vols(&out);
+    let smooth_normals = if params.mode == LocalDeformMode::Inflate {
+        out.compute_welded_smooth_vertex_normals()
+    } else {
+        Vec::new()
+    };
+    let orig_verts = out.verts.clone();
+
+    let eval_handle = |p: Vec3, vi: usize, h_at: Vec3, h_dir: Option<Vec3>| -> (f64, Vec3) {
+        let dist = (p - h_at).len();
+        let w = params.falloff.eval(dist, params.radius);
+        if w <= 0.0 {
+            return (0.0, Vec3::ZERO);
+        }
+        let d = match params.mode {
+            LocalDeformMode::Pull => {
+                if let Some(u) = h_dir {
+                    u * (params.strength * w)
+                } else {
+                    let v = h_at - p;
+                    let vl = v.len();
+                    if vl > 1e-12 {
+                        (v / vl) * (params.strength * w)
+                    } else {
+                        Vec3::ZERO
+                    }
+                }
+            }
+            LocalDeformMode::Push => {
+                if let Some(u) = h_dir {
+                    -u * (params.strength * w)
+                } else {
+                    let v = p - h_at;
+                    let vl = v.len();
+                    if vl > 1e-12 {
+                        (v / vl) * (params.strength * w)
+                    } else {
+                        Vec3::ZERO
+                    }
+                }
+            }
+            LocalDeformMode::Inflate => smooth_normals[vi] * (params.strength * w),
+            LocalDeformMode::Pinch => {
+                let k = params.strength.clamp(-0.95, 0.95);
+                let v = h_at - p;
+                let to_target = if let Some(u) = h_dir {
+                    v - u * v.dot(u)
+                } else {
+                    v
+                };
+                to_target * (k * w)
+            }
+            LocalDeformMode::Flatten => {
+                let u = h_dir.unwrap_or(Vec3::Z);
+                let k = params.strength.clamp(0.0, 1.0);
+                let h = (p - h_at).dot(u);
+                -u * (h * k * w)
+            }
+        };
+        (w, d)
+    };
+
+    let mir_at = Vec3::new(-params.at.x, params.at.y, params.at.z);
+    let mir_dir = dir_unit.map(|u| Vec3::new(-u.x, u.y, u.z));
+    for (vi, &p) in orig_verts.iter().enumerate() {
+        let (w1, d1) = eval_handle(p, vi, params.at, dir_unit);
+        let mut delta = d1;
+        if params.mirror_x {
+            let (w2, d2) = eval_handle(p, vi, mir_at, mir_dir);
+            delta = d1 + d2;
+            if matches!(params.mode, LocalDeformMode::Pinch | LocalDeformMode::Flatten)
+                && w1 + w2 > 1.0
+            {
+                delta = delta / (w1 + w2);
+            }
+        }
+        out.verts[vi] = crate::nature::canon_vec3(p + delta);
+    }
+
+    flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
+    Ok(out)
+}
+
+/// Evaluate 1D Bernstein basis polynomials `B_{i, n}(u)` for `i = 0..=n` via De Casteljau recurrence
+/// (pure `+ - *`, zero `powf` calls, deterministic across Native and WASM).
+fn bernstein_basis(n: usize, u: f64, out: &mut [f64; 8]) {
+    let om = 1.0 - u;
+    out[0] = 1.0;
+    for k in 1..=n {
+        let mut prev = 0.0;
+        for j in 0..k {
+            let cur = out[j];
+            out[j] = prev * u + cur * om;
+            prev = cur;
+        }
+        out[k] = prev * u;
+    }
+}
+
+/// Multi-cell tensor-product Bernstein Bézier 3D Free-Form Deformation (FFD Lattice).
+/// Control points are ordered `iz * (ny * nx) + iy * nx + ix` (`nx, ny, nz` in `2..=8`).
+/// At `nx=ny=nz=2` this equals exact trilinear FFD.
+#[allow(clippy::too_many_arguments)]
+pub fn deform_lattice_grid(
+    mesh: &PolyMesh,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    ctrl_or_deltas: &[Vec3],
+    is_deltas: bool,
+    subdivs: usize,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
     if mesh.faces.is_empty() {
         return Err("lattice: empty mesh".into());
     }
-    let mut out = subdivide_for_deform(mesh, 'z', 6, op_id);
+    if !(2..=8).contains(&nx) || !(2..=8).contains(&ny) || !(2..=8).contains(&nz) {
+        return Err(format!(
+            "lattice: nx, ny, nz must each be in 2..=8 (got {nx}x{ny}x{nz})"
+        ));
+    }
+    let expected = nx * ny * nz;
+    if ctrl_or_deltas.len() != expected {
+        return Err(format!(
+            "lattice: expected {expected} control points for {nx}x{ny}x{nz} grid, got {}",
+            ctrl_or_deltas.len()
+        ));
+    }
+    if ctrl_or_deltas.iter().any(|p| !p.is_finite()) {
+        return Err("lattice: control points must be finite".into());
+    }
+    let steps = if subdivs > 0 {
+        subdivs.clamp(2, 24)
+    } else {
+        (3 * nx.max(ny).max(nz)).clamp(6, 16)
+    };
+    let mut out = subdivide_for_deform(mesh, 'z', steps, op_id);
     let (nc, face_comp, vol_before) = component_signed_vols(&out);
     let bb = out.aabb();
     let sz = bb.size();
@@ -803,18 +1348,58 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
     let sy = sz.y.max(1e-6);
     let sz_l = sz.z.max(1e-6);
 
+    let mut grid = Vec::with_capacity(expected);
+    if is_deltas {
+        for iz in 0..nz {
+            let tz = (iz as f64) / ((nz - 1) as f64);
+            for iy in 0..ny {
+                let ty = (iy as f64) / ((ny - 1) as f64);
+                for ix in 0..nx {
+                    let tx = (ix as f64) / ((nx - 1) as f64);
+                    let rest = Vec3::new(
+                        bb.min.x + sz.x * tx,
+                        bb.min.y + sz.y * ty,
+                        bb.min.z + sz.z * tz,
+                    );
+                    let idx = iz * (ny * nx) + iy * nx + ix;
+                    grid.push(rest + ctrl_or_deltas[idx]);
+                }
+            }
+        }
+    } else {
+        grid.extend_from_slice(ctrl_or_deltas);
+    }
+
+    let mut bx = [0.0f64; 8];
+    let mut by = [0.0f64; 8];
+    let mut bz = [0.0f64; 8];
     for v in &mut out.verts {
         let u = ((v.x - bb.min.x) / sx).clamp(0.0, 1.0);
         let w = ((v.y - bb.min.y) / sy).clamp(0.0, 1.0);
         let t = ((v.z - bb.min.z) / sz_l).clamp(0.0, 1.0);
-        let c00 = corners[0] * (1.0 - u) + corners[1] * u;
-        let c10 = corners[2] * (1.0 - u) + corners[3] * u;
-        let c01 = corners[4] * (1.0 - u) + corners[5] * u;
-        let c11 = corners[6] * (1.0 - u) + corners[7] * u;
-        let c0 = c00 * (1.0 - w) + c10 * w;
-        let c1 = c01 * (1.0 - w) + c11 * w;
-        *v = c0 * (1.0 - t) + c1 * t;
+        bernstein_basis(nx - 1, u, &mut bx);
+        bernstein_basis(ny - 1, w, &mut by);
+        bernstein_basis(nz - 1, t, &mut bz);
+        let mut p = Vec3::ZERO;
+        for iz in 0..nz {
+            let wz = bz[iz];
+            let z_off = iz * (ny * nx);
+            for iy in 0..ny {
+                let wyz = wz * by[iy];
+                let yz_off = z_off + iy * nx;
+                for ix in 0..nx {
+                    p += grid[yz_off + ix] * (wyz * bx[ix]);
+                }
+            }
+        }
+        *v = crate::nature::canon_vec3(p);
     }
     flag_deform_inversion(&mut out, nc, &face_comp, &vol_before);
     Ok(out)
+}
+
+/// Trilinear 3D Free-Form Deformation (FFD Lattice) mapping the mesh AABB into 8 deformed corner points:
+/// order: `[000, 100, 010, 110, 001, 101, 011, 111]` in `(x, y, z)` bit order.
+pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Result<PolyMesh, String> {
+    deform_lattice_grid(mesh, 2, 2, 2, corners, false, 0, op_id)
 }

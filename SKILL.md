@@ -73,12 +73,13 @@ EOF
 | `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` | Watertight involute spur gear (`bore` diameter, pitch-circle `backlash` thinning, centered in Z) |
 | `extrude2d([(x,y), ...], z0, z1, bevel=)` | Extrude closed 2D polygon (optional `bevel='diamond'\|'hex'\|'wedge'\|'chisel'`) |
 | `bevel_extrude(pts, z0, z1, mode='diamond', angle=36)` | Watertight 3D ridge/hex/wedge/chisel bevel extrusion (`dir=` for cutting edge) |
-| `revolve([(r,z), ...], segs=32)` | Lathe profile around Z (auto-closes at `r=0`) |
+| `revolve([(r,z), ...], segs=32, elliptic=(1,1), pleats=0, depth=0, phase=0)` | Lathe profile around Z with optional X/Y ellipse scaling & radial pleats (`|depth|<0.85`, auto-closes at `r=0`, warns if `segs<2*pleats`) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
+| `loft3d(sections, segs=24, closed=false, subdiv=0)` | 3D loft from framed 2D sections `[(Frame, poly2d)]` / `[((ox,oy,oz), (tx,ty,tz), poly2d)]` or 3D polygon loops `[[(x,y,z), ...]]` (parallel transport, minimum-twist cyclic alignment, Catmull-Rom `subdiv`) |
 | `thread(r0, r1, pitch, turns)` | Watertight helical screw thread |
 | `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` | Curved handle / arc sweep |
 | `tube([(x,y,z), ...], r=0.08)` | Polyline pipe sweep |
-| `strand(path, width=0.20, thick=, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` | Watertight elliptical ribbon, hair lock, or tapered horn sweep (centripetal Catmull-Rom path subdivision, monotone cubic profile interpolation, optional outward reference normals or singularity-safe parallel transport, tapered or flat `blunt` end cap) |
+| `strand(path, width=0.20, thick=, normal=, twist=0.0, segs=8, blunt=false, subdiv=2, band_attr=, band_id=0.0)` | Watertight elliptical ribbon, hair lock, or tapered horn sweep with normalized `TEXCOORD_0` `(u_across, v_along)` in `[0..1]`; optional `band_attr="_HAIR_BAND"` emits `VEC4` `(u_across, v_along, width_ratio, band_id)` |
 | `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Spherical-to-ellipsoid surface point helper (`Z`-up, `-Y` front at `az=0°`, `+X` right at `az=+90°`, `+Y` back at `az=±180°`, `+Z` crown at `el=+90°`, `el` in `-90..90°`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70°`) |
 | `on_hull_normal(az, el, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Analytic unit outward normal matching `on_hull` (accounts for `crown_volume` and `top_lift` slopes) |
 | `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
@@ -98,6 +99,11 @@ EOF
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials & Engineering Annotations:**
   - `mat("name", color=(r,g,b), metallic=0.1, roughness=0.5)` | `color(r,g,b)` (`color` takes sRGB `[0..1]`, automatically converted via IEC 61966-2-1 to linear glTF 2.0 `baseColorFactor`; `--scene` deduplicates identical materials and warns + disambiguates conflicting same-name materials)
+  - `vcolor(r, g, b, a=1.0, faces=)` — exact linear `COLOR_0` RGBA without sRGB gamma conversion (shader control masks; `VEC4 FLOAT` raw, normalized `UNSIGNED_SHORT` with `--quantize`)
+  - `vattr("_NAME", val, kind=vec3|vec4|normal, faces=)` — custom glTF 2.0 vertex attribute (leading `_`, uppercase ASCII/digits/`_`)
+  - `smooth_normals(attr="_OUTLINE_NORMAL")` | `volume_normals(center=(0,0,0), radius=(1,1,1), attr="_VOLUME_NORMAL")` — welded smooth normals ignoring `crease` splits & analytic ellipsoid proxy normals (transformed/renormalized across `rot`/`scale`/`mirror`)
+  - `deform("pull"|"push"|"inflate"|"pinch"|"flatten", at=, r=0.2, dir=, strength=0.05, falloff="smooth"|"linear"|"sharp", mirror_x=false)` — symmetric local falloff sculpting (`smooth=(1-t^2)^2`, `linear=1-t`, `sharp=(1-t)^2`)
+  - `deform("lattice", nx=2, ny=2, nz=2, points=|deltas=|corners=)` — multi-cell Bernstein Bézier FFD (`2..=8` per axis, index order `iz*(ny*nx)+iy*nx+ix`)
   - `intent("press-fit"|"snap-fit"|"thread", with=part)` — declare intended assembly interference so `check`/`lint`/`--print-check` suppresses expected pairwise overlap while catching unintended collisions
   - `--quantize` (`eval` CLI / `exportMesh`) — opt-in `KHR_mesh_quantization` `.glb` output (`u16` positions, `i8` normals, `u16` UVs); `Native == WASM` deterministic math produces bit-identical `.glb` bytes across native and WASM
   - `section(part, z)` — returns 2D cross-section loop count & area at plane `Z`.
@@ -191,6 +197,20 @@ _head = sphere(1.0, segs=24) | scale(0.42, 0.44, 0.44) | move(0, 0, 0.5)
 _bang = strand([_hpt(0, 72, -0.04), _hpt(4, 48, 0.05), _hpt(8, 22, 0.08), _hpt(10, 4, 0.05)], width=[0.18, 0.24, 0.16, 0.0], thick=[0.08, 0.11, 0.07, 0.0], normal=[_hnr(0, 72), _hnr(4, 48), _hnr(8, 22), _hnr(10, 4)], segs=8, subdiv=2)
 _horn = strand([_hpt(42, 42, -0.05), _hpt(56, 56, 0.16), _hpt(62, 72, 0.34), _hpt(52, 82, 0.46)], width=[0.16, 0.12, 0.07, 0.0], thick=[0.16, 0.12, 0.07, 0.0], segs=8, subdiv=2) | mirror(x)
 bust = union([_head, _bang, _horn]) | smooth(38) | align_z0(0)
+```
+
+### Sculpted Organic Bust & Pleated Cloak (Priorities 1–3)
+```forma
+units(m)
+_sculpt = sphere(0.20, segs=20, at=(0, 0, 0.90))
+  | deform("inflate", at=(0.08, -0.17, 0.92), r=0.09, strength=0.025, falloff="smooth", mirror_x=true)
+  | vcolor(0.85, 0.65, 0.52, 1.0)
+  | smooth_normals("_OUTLINE_NORMAL")
+  | volume_normals(center=(0, 0, 0.90), radius=(0.20, 0.20, 0.20), attr="_VOLUME_NORMAL")
+_lock = strand([(0.0, -0.16, 1.08), (0.04, -0.21, 0.94), (0.05, -0.20, 0.80)], width=[0.06, 0.07, 0.0], thick=[0.03, 0.035, 0.0], segs=8, subdiv=2, band_attr="_HAIR_BAND", band_id=1.0)
+_cloak = revolve([(0.0, 0.0), (0.36, 0.0), (0.28, 0.35), (0.18, 0.68), (0.0, 0.68)], segs=48, elliptic=(1.15, 0.90), pleats=12, depth=0.14)
+_collar = loft3d([(frame((0, 0, 0.66), (0, 0, 1)), [(0.20, 0), (0, 0.17), (-0.20, 0), (0, -0.17)]), (frame((0, 0, 0.74), (0, 0, 1)), [(0.14, 0), (0, 0.13), (-0.14, 0), (0, -0.13)])], segs=16)
+bust_cloak = merge([_sculpt, _lock, _cloak, _collar]) | align_z0(0)
 ```
 
 ---

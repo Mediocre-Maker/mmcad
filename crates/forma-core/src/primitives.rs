@@ -244,6 +244,35 @@ pub(crate) fn validate_path_3d(points: &[Vec3], closed: bool, name: &str) -> Res
 /// Revolve a 2D (radius, z) profile around the Z axis to form a watertight solid of revolution.
 /// If the first or last point has radius > 0, it is automatically closed to the Z axis at that Z.
 pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
+    make_revolve_ex(profile, segs, (1.0, 1.0), 0, 0.0, 0.0, op_id)
+}
+
+/// Revolve a 2D (radius, z) profile around the Z axis with optional elliptical X/Y scaling and
+/// radial pleating (`r_eff = r * (1 + depth * cos(pleats * theta + phase))`).
+/// Preserves exact `r = 0` pole closure (`WT=ok, NM=0`).
+pub fn make_revolve_ex(
+    profile: &[(f64, f64)],
+    segs: usize,
+    elliptic: (f64, f64),
+    pleats: usize,
+    depth: f64,
+    phase: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    if !elliptic.0.is_finite() || !elliptic.1.is_finite() || elliptic.0 <= 1e-9 || elliptic.1 <= 1e-9 {
+        return Err(format!(
+            "revolve elliptic scales must be finite and positive (got ({}, {}))",
+            elliptic.0, elliptic.1
+        ));
+    }
+    if !depth.is_finite() || depth.abs() >= 0.85 {
+        return Err(format!(
+            "revolve pleat depth must be finite with |depth| < 0.85 (got {depth})"
+        ));
+    }
+    if !phase.is_finite() {
+        return Err("revolve phase must be finite".into());
+    }
     if profile.len() < 2 {
         return Err("revolve profile requires at least 2 (r, z) points".into());
     }
@@ -289,6 +318,7 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
         }
     }
 
+    let use_pleats = pleats > 0 && depth.abs() > 0.0;
     let mut m = PolyMesh::new();
     enum Ring {
         Pole(usize),
@@ -303,7 +333,14 @@ pub fn make_revolve(profile: &[(f64, f64)], segs: usize, op_id: u32) -> Result<P
             for j in 0..segs {
                 let a = 2.0 * PI * (j as f64) / (segs as f64);
                 let (s, c) = crate::det_math::sin_cos(a);
-                ring.push(m.add_vert(Vec3::new(r * c, r * s, z)));
+                let r_eff = if use_pleats {
+                    r * (1.0 + depth * crate::det_math::cos((pleats as f64) * a + phase))
+                } else {
+                    r
+                };
+                let x = crate::det_math::canon_f64(r_eff * elliptic.0 * c);
+                let y = crate::det_math::canon_f64(r_eff * elliptic.1 * s);
+                ring.push(m.add_vert(Vec3::new(x, y, z)));
             }
             rings.push(Ring::Circle(ring));
         }
@@ -1192,6 +1229,7 @@ pub fn make_gear(
 }
 
 pub use crate::curves::{
-    make_bevel_extrude_2d, make_strand, on_hull_normal, on_hull_point, BevelExtrudeMode,
-    BevelExtrudeParams, HullParams, StrandParams,
+    make_bevel_extrude_2d, make_loft3d, make_strand, make_strand_with_band, on_hull_normal,
+    on_hull_point, BevelExtrudeMode, BevelExtrudeParams, HullParams, Loft3dSectionInput,
+    StrandParams,
 };

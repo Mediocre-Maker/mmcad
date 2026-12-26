@@ -566,15 +566,48 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
     cur.copy_flags_from(mesh);
     cur.intents = mesh.intents.clone();
     cur.tip_frames = mesh.tip_frames.clone();
+    let mut cur_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = mesh
+        .custom_attrs
+        .iter()
+        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+        .collect();
 
     for (fi, f) in mesh.faces.iter().enumerate() {
-        for tri in mesh.triangulate_face(fi) {
-            let nf = cur.add_face(SmallVec::from_slice(&tri), op_id, None);
+        let has_uvs = f.uvs.len() == f.verts.len();
+        let has_cols = f.colors.len() == f.verts.len();
+        for tri in mesh.triangulate_face_corners(fi) {
+            let tv: SmallVec<[usize; 4]> =
+                SmallVec::from_slice(&[f.verts[tri[0]], f.verts[tri[1]], f.verts[tri[2]]]);
+            let nf = cur.add_face(tv, op_id, None);
             cur.faces[nf].mat_id = f.mat_id;
             cur.faces[nf].crease_encode = f.crease_encode;
             cur.faces[nf].tags = f.tags.clone();
+            if has_uvs {
+                cur.faces[nf].uvs = vec![f.uvs[tri[0]], f.uvs[tri[1]], f.uvs[tri[2]]];
+            }
+            if has_cols {
+                cur.faces[nf].colors = vec![f.colors[tri[0]], f.colors[tri[1]], f.colors[tri[2]]];
+            }
+            for (name, dst) in &mut cur_attrs {
+                let src = &mesh.custom_attrs[name];
+                if fi < src.corners.len() && src.corners[fi].len() == f.verts.len() {
+                    dst.corners.push(vec![
+                        src.corners[fi][tri[0]],
+                        src.corners[fi][tri[1]],
+                        src.corners[fi][tri[2]],
+                    ]);
+                } else {
+                    let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                        [0.0, 0.0, 1.0, 0.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    dst.corners.push(vec![dv; 3]);
+                }
+            }
         }
     }
+    cur.custom_attrs = cur_attrs;
 
     const MAX_SUBDIV_FACES: usize = 80_000;
     for _pass in 0..6 {
@@ -611,8 +644,13 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
         next.copy_flags_from(&cur);
         next.intents = cur.intents.clone();
         next.tip_frames = cur.tip_frames.clone();
+        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
+            .custom_attrs
+            .iter()
+            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
+            .collect();
 
-        for f in &cur.faces {
+        for (fi, f) in cur.faces.iter().enumerate() {
             if f.verts.len() != 3 {
                 continue;
             }
@@ -622,54 +660,114 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
                 mid_map.get(edge_key(v[1], v[2])),
                 mid_map.get(edge_key(v[2], v[0])),
             ];
+            let has_uvs = f.uvs.len() == 3;
+            let has_cols = f.colors.len() == 3;
             let split_cnt = m.iter().filter(|x| x.is_some()).count();
-            let push_tri = |dst: &mut PolyMesh, tri: [usize; 3]| {
+            // Corner index encoding: 0=v0, 1=v1, 2=v2, 3=mid(0,1), 4=mid(1,2), 5=mid(2,0)
+            let mid_uv = |a: [f32; 2], b: [f32; 2]| -> [f32; 2] {
+                [
+                    det_math::canon_f32((a[0] + b[0]) * 0.5),
+                    det_math::canon_f32((a[1] + b[1]) * 0.5),
+                ]
+            };
+            let push_tri_idx = |dst: &mut PolyMesh, dst_attrs: &mut std::collections::BTreeMap<String, crate::mesh::CustomAttr>, c_ids: [usize; 3]| {
+                let tri = [
+                    if c_ids[0] < 3 { v[c_ids[0]] } else { m[c_ids[0] - 3].unwrap() },
+                    if c_ids[1] < 3 { v[c_ids[1]] } else { m[c_ids[1] - 3].unwrap() },
+                    if c_ids[2] < 3 { v[c_ids[2]] } else { m[c_ids[2] - 3].unwrap() },
+                ];
                 let nf = dst.add_face(SmallVec::from_slice(&tri), op_id, None);
                 dst.faces[nf].mat_id = f.mat_id;
                 dst.faces[nf].crease_encode = f.crease_encode;
                 dst.faces[nf].tags = f.tags.clone();
+                if has_uvs {
+                    let uv6 = [
+                        f.uvs[0],
+                        f.uvs[1],
+                        f.uvs[2],
+                        mid_uv(f.uvs[0], f.uvs[1]),
+                        mid_uv(f.uvs[1], f.uvs[2]),
+                        mid_uv(f.uvs[2], f.uvs[0]),
+                    ];
+                    dst.faces[nf].uvs = vec![uv6[c_ids[0]], uv6[c_ids[1]], uv6[c_ids[2]]];
+                }
+                if has_cols {
+                    let col6 = [
+                        f.colors[0],
+                        f.colors[1],
+                        f.colors[2],
+                        crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[0], f.colors[1], 0.5),
+                        crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[1], f.colors[2], 0.5),
+                        crate::mesh::lerp_attr4(crate::mesh::CustomAttrKind::Vec4, f.colors[2], f.colors[0], 0.5),
+                    ];
+                    dst.faces[nf].colors = vec![col6[c_ids[0]], col6[c_ids[1]], col6[c_ids[2]]];
+                }
+                for (name, adst) in dst_attrs.iter_mut() {
+                    let src = &cur.custom_attrs[name];
+                    if fi < src.corners.len() && src.corners[fi].len() == 3 {
+                        let s = &src.corners[fi];
+                        let s6 = [
+                            s[0],
+                            s[1],
+                            s[2],
+                            crate::mesh::lerp_attr4(src.kind, s[0], s[1], 0.5),
+                            crate::mesh::lerp_attr4(src.kind, s[1], s[2], 0.5),
+                            crate::mesh::lerp_attr4(src.kind, s[2], s[0], 0.5),
+                        ];
+                        adst.corners.push(vec![s6[c_ids[0]], s6[c_ids[1]], s6[c_ids[2]]]);
+                    } else {
+                        let dv = if src.kind == crate::mesh::CustomAttrKind::Normal3 {
+                            [0.0, 0.0, 1.0, 0.0]
+                        } else {
+                            [0.0, 0.0, 0.0, 0.0]
+                        };
+                        adst.corners.push(vec![dv; 3]);
+                    }
+                }
             };
             match split_cnt {
-                0 => push_tri(&mut next, v),
+                0 => push_tri_idx(&mut next, &mut next_attrs, [0, 1, 2]),
                 1 => {
                     let rot = m.iter().position(|x| x.is_some()).unwrap();
-                    let a = v[rot];
-                    let b = v[(rot + 1) % 3];
-                    let c = v[(rot + 2) % 3];
-                    let mab = m[rot].unwrap();
-                    push_tri(&mut next, [a, mab, c]);
-                    push_tri(&mut next, [mab, b, c]);
+                    let a = rot;
+                    let b = (rot + 1) % 3;
+                    let c = (rot + 2) % 3;
+                    let mab = 3 + rot;
+                    push_tri_idx(&mut next, &mut next_attrs, [a, mab, c]);
+                    push_tri_idx(&mut next, &mut next_attrs, [mab, b, c]);
                 }
                 2 => {
                     let unsplit = m.iter().position(|x| x.is_none()).unwrap();
                     let r = (unsplit + 1) % 3;
-                    let a = v[r];
-                    let b = v[(r + 1) % 3];
-                    let c = v[(r + 2) % 3];
-                    let mab = m[r].unwrap();
-                    let mbc = m[(r + 1) % 3].unwrap();
-                    push_tri(&mut next, [mab, b, mbc]);
-                    if (next.verts[a] - next.verts[mbc]).len_sq()
-                        <= (next.verts[mab] - next.verts[c]).len_sq()
+                    let a = r;
+                    let b = (r + 1) % 3;
+                    let c = (r + 2) % 3;
+                    let mab = 3 + r;
+                    let mbc = 3 + (r + 1) % 3;
+                    let va = v[a];
+                    let vc = v[c];
+                    let vmab = m[r].unwrap();
+                    let vmbc = m[(r + 1) % 3].unwrap();
+                    push_tri_idx(&mut next, &mut next_attrs, [mab, b, mbc]);
+                    if (next.verts[va] - next.verts[vmbc]).len_sq()
+                        <= (next.verts[vmab] - next.verts[vc]).len_sq()
                     {
-                        push_tri(&mut next, [a, mab, mbc]);
-                        push_tri(&mut next, [a, mbc, c]);
+                        push_tri_idx(&mut next, &mut next_attrs, [a, mab, mbc]);
+                        push_tri_idx(&mut next, &mut next_attrs, [a, mbc, c]);
                     } else {
-                        push_tri(&mut next, [a, mab, c]);
-                        push_tri(&mut next, [mab, mbc, c]);
+                        push_tri_idx(&mut next, &mut next_attrs, [a, mab, c]);
+                        push_tri_idx(&mut next, &mut next_attrs, [mab, mbc, c]);
                     }
                 }
                 _ => {
-                    let mab = m[0].unwrap();
-                    let mbc = m[1].unwrap();
-                    let mca = m[2].unwrap();
-                    push_tri(&mut next, [v[0], mab, mca]);
-                    push_tri(&mut next, [mab, v[1], mbc]);
-                    push_tri(&mut next, [mca, mbc, v[2]]);
-                    push_tri(&mut next, [mab, mbc, mca]);
+                    push_tri_idx(&mut next, &mut next_attrs, [0, 3, 5]);
+                    push_tri_idx(&mut next, &mut next_attrs, [3, 1, 4]);
+                    push_tri_idx(&mut next, &mut next_attrs, [5, 4, 2]);
+                    push_tri_idx(&mut next, &mut next_attrs, [3, 4, 5]);
                 }
             }
         }
+        next.custom_attrs = next_attrs;
         cur = next;
     }
 

@@ -1963,11 +1963,19 @@ pub fn boolean_op(
         (a, b)
     };
 
-    let unnormalize = |mut m: PolyMesh| -> PolyMesh {
+    let has_src_attrs = a.has_vertex_colors()
+        || b.has_vertex_colors()
+        || !a.custom_attrs.is_empty()
+        || !b.custom_attrs.is_empty();
+
+    let finalize_csg = |mut m: PolyMesh| -> PolyMesh {
         if needs_norm {
             for v in &mut m.verts {
                 *v = *v * norm_scale + overlap_center;
             }
+        }
+        if has_src_attrs && !m.faces.is_empty() {
+            transfer_vertex_attrs_from_sources(&mut m, a, b);
         }
         m
     };
@@ -1976,7 +1984,7 @@ pub fn boolean_op(
     let (res, _, collapsed0) = run_bvh_csg(a_ref, b_ref, op, tag_str.as_deref(), op_id);
     let bad0 = count_bad_or_unoriented_edges(&res) + usize::from(collapsed0);
     if !collapsed0 && bad0 == 0 && !res.faces.is_empty() {
-        return Ok(unnormalize(res));
+        return Ok(finalize_csg(res));
     }
 
     // Deterministic perturbation retry on grazing curved/flush seams (only reached when exact pass has bad/unoriented edges)
@@ -2019,7 +2027,7 @@ pub fn boolean_op(
                 }
                 continue;
             }
-            return Ok(unnormalize(cand));
+            return Ok(finalize_csg(cand));
         }
         if bad < best_bad {
             best_bad = bad;
@@ -2028,7 +2036,7 @@ pub fn boolean_op(
     }
 
     if let Some(detached) = best_detached_ok {
-        return Ok(unnormalize(detached));
+        return Ok(finalize_csg(detached));
     }
 
     if !any_valid_b {
@@ -2037,7 +2045,213 @@ pub fn boolean_op(
         );
     }
 
-    Ok(unnormalize(best))
+    Ok(finalize_csg(best))
+}
+
+#[inline]
+fn closest_point_barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (f64, [f64; 3]) {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ((p - a).len_sq(), [1.0, 0.0, 0.0]);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return ((p - b).len_sq(), [0.0, 1.0, 0.0]);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        let q = a + ab * v;
+        return ((p - q).len_sq(), [1.0 - v, v, 0.0]);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return ((p - c).len_sq(), [0.0, 0.0, 1.0]);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        let q = a + ac * w;
+        return ((p - q).len_sq(), [1.0 - w, 0.0, w]);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let q = b + (c - b) * w;
+        return ((p - q).len_sq(), [0.0, 1.0 - w, w]);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    let u = 1.0 - v - w;
+    let q = a * u + b * v + c * w;
+    ((p - q).len_sq(), [u, v, w])
+}
+
+/// Transfer `COLOR_0` and custom vertex attributes from CSG operands onto the result mesh via
+/// nearest source triangle barycentric lookup (preferring matching face normal orientation).
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &PolyMesh) {
+    let mut src = a.clone();
+    src.append_mesh(b);
+    let has_col = src.has_vertex_colors();
+    let attr_keys: Vec<(String, crate::mesh::CustomAttrKind)> = src
+        .custom_attrs
+        .iter()
+        .map(|(k, attr)| (k.clone(), attr.kind))
+        .collect();
+    if !has_col && attr_keys.is_empty() {
+        return;
+    }
+
+    struct SrcTri {
+        v: [Vec3; 3],
+        n: Vec3,
+        fi: usize,
+        cs: [usize; 3],
+    }
+    let mut src_tris: Vec<SrcTri> = Vec::new();
+    let mut src_aabbs: Vec<Aabb> = Vec::new();
+    for (fi, f) in src.faces.iter().enumerate() {
+        let fnrm = src.face_normal(fi);
+        for [ca, cb, cc] in src.triangulate_face_corners(fi) {
+            let va = src.verts[f.verts[ca]];
+            let vb = src.verts[f.verts[cb]];
+            let vc = src.verts[f.verts[cc]];
+            src_aabbs.push(Aabb {
+                min: va.min(vb).min(vc),
+                max: va.max(vb).max(vc),
+            });
+            src_tris.push(SrcTri {
+                v: [va, vb, vc],
+                n: fnrm,
+                fi,
+                cs: [ca, cb, cc],
+            });
+        }
+    }
+    if src_tris.is_empty() {
+        return;
+    }
+    let bvh = AabbBvh::build(&src_aabbs);
+    let scale = src.aabb().size().len().max(1e-6);
+    let mut cand = Vec::new();
+    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
+        .iter()
+        .map(|(k, kind)| {
+            (
+                k.clone(),
+                crate::mesh::CustomAttr {
+                    kind: *kind,
+                    corners: Vec::with_capacity(out.faces.len()),
+                },
+            )
+        })
+        .collect();
+
+    for fi in 0..out.faces.len() {
+        let out_n = out.face_normal(fi);
+        let k = out.faces[fi].verts.len();
+        let mut f_cols = if has_col {
+            Vec::with_capacity(k)
+        } else {
+            Vec::new()
+        };
+        let mut f_attrs: Vec<Vec<[f32; 4]>> = attr_keys
+            .iter()
+            .map(|_| Vec::with_capacity(k))
+            .collect();
+
+        for ci in 0..k {
+            let p = out.verts[out.faces[fi].verts[ci]];
+            let mut pad = 1e-4 * scale;
+            let mut best_score = f64::INFINITY;
+            let mut best_tri = 0usize;
+            let mut best_bary = [1.0, 0.0, 0.0];
+            for _attempt in 0..5 {
+                let qbb = Aabb {
+                    min: p - Vec3::splat(pad),
+                    max: p + Vec3::splat(pad),
+                };
+                bvh.query_aabb(&qbb, 0.0, 256, &mut cand);
+                if !cand.is_empty() {
+                    for &ti_u32 in &cand {
+                        let st = &src_tris[ti_u32 as usize];
+                        let (d2, bary) = closest_point_barycentric(p, st.v[0], st.v[1], st.v[2]);
+                        let orient_pen = if out_n.dot(st.n) >= 0.0 {
+                            0.0
+                        } else {
+                            (1e-5 * scale) * (1e-5 * scale)
+                        };
+                        let score = d2 + orient_pen;
+                        if score < best_score {
+                            best_score = score;
+                            best_tri = ti_u32 as usize;
+                            best_bary = bary;
+                        }
+                    }
+                    if best_score < (0.05 * pad) * (0.05 * pad) {
+                        break;
+                    }
+                }
+                pad *= 8.0;
+            }
+            if best_score.is_infinite() {
+                for (ti, st) in src_tris.iter().enumerate() {
+                    let (d2, bary) = closest_point_barycentric(p, st.v[0], st.v[1], st.v[2]);
+                    if d2 < best_score {
+                        best_score = d2;
+                        best_tri = ti;
+                        best_bary = bary;
+                    }
+                }
+            }
+            let st = &src_tris[best_tri];
+            let interp = |vals: [[f32; 4]; 3], kind: crate::mesh::CustomAttrKind| -> [f32; 4] {
+                let mut o = [0.0f32; 4];
+                for c in 0..4 {
+                    o[c] = (vals[0][c] as f64 * best_bary[0]
+                        + vals[1][c] as f64 * best_bary[1]
+                        + vals[2][c] as f64 * best_bary[2]) as f32;
+                }
+                crate::mesh::canon_attr4(kind, o)
+            };
+            if has_col {
+                let sf = &src.faces[st.fi];
+                let cols = if sf.colors.len() == sf.verts.len() {
+                    [sf.colors[st.cs[0]], sf.colors[st.cs[1]], sf.colors[st.cs[2]]]
+                } else {
+                    [[1.0, 1.0, 1.0, 1.0]; 3]
+                };
+                f_cols.push(interp(cols, crate::mesh::CustomAttrKind::Vec4));
+            }
+            for (ai, (name, kind)) in attr_keys.iter().enumerate() {
+                let sa = &src.custom_attrs[name];
+                let vals = [
+                    sa.corners[st.fi][st.cs[0]],
+                    sa.corners[st.fi][st.cs[1]],
+                    sa.corners[st.fi][st.cs[2]],
+                ];
+                f_attrs[ai].push(interp(vals, *kind));
+            }
+        }
+        if has_col {
+            out.faces[fi].colors = f_cols;
+        }
+        for ((name, _), vals) in attr_keys.iter().zip(f_attrs) {
+            out_attrs.get_mut(name).unwrap().corners.push(vals);
+        }
+    }
+    out.custom_attrs = out_attrs;
 }
 
 /// Apply a pairwise-disjoint group of tools in one batch, automatically falling back to

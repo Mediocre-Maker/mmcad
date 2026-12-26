@@ -52,21 +52,22 @@ cargo build --release
   - `pipe(r_out, r_in, h, segs=32, axis=z)`
   - `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0, at=, z0=)` (watertight involute spur gear)
   - `sphere(r, segs=32)` | `torus(R, r, segs=32)`
-  - `revolve([(r,z), ...], segs=32)` (around Z, auto-closes to `r=0`)
+  - `revolve([(r,z), ...], segs=32, elliptic=(1,1), pleats=0, depth=0, phase=0)` (around Z, auto-closes to `r=0`, `|depth|<0.85`, warns if `segs<2*pleats`)
   - `arc_tube(center=(x,y,z), rx=, rz=, start=-90, end=90, r=0.08)` (XZ elliptical arc)
   - `tube([(x,y,z), ...], r=0.08, closed=false)`
   - `extrude2d([(x,y), ...], z0=0, z1=1)`
   - `loft([(z, [(x,y), ...]), ...], segs=24)` (`segs` 8..128)
+  - `loft3d(sections, segs=24, closed=false, subdiv=0)` (framed 2D sections or 3D polygon loops, parallel transport, minimum-twist alignment, Catmull-Rom `subdiv`)
   - `thread(r_minor, r_major, pitch, turns, segs=28)` (`segs` 12..96)
   - `sweep([(x,y), ...], [(x,y,z), ...], closed=false)`
-  - `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` (watertight variable-profile elliptical hair lock / ribbon / horn sweep with centripetal Catmull-Rom path subdivision, monotone cubic profile interpolation, optional outward reference normals or singularity-safe parallel transport, tapered or flat `blunt` end cap)
+  - `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2, band_attr=, band_id=0.0)` (normalized `TEXCOORD_0` `(u_across, v_along)`; optional `band_attr="_HAIR_BAND"` emits `VEC4` `(u_across, v_along, width_ratio, band_id)`)
   - `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` / `on_hull_normal(az, el, center=..., radius=..., crown_volume=0.0, top_lift=0.0)` (Z-up ellipsoid anchor point & unit outward normal: `-Y` front `az=0`, `+X` right `az=+90`, `+Y` back `az=+-180`, `+Z` crown `el=+90`, `el` in `-90..90`; `crown_volume`/`top_lift` smoothstep over `el=20..70` deg)
   - `text3d("TEXT", size=0.5, depth=0.1)`
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=)`, `intersect(b)`, `union([...])` (batch-accelerated when `at=[...]` or given a solid list `[...]`)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`
   - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
-  - Materials & Intent: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `--scene` deduplicates identical materials and disambiguates conflicting names), `intent("press-fit"|"snap-fit"|"thread", with=)` (suppresses expected assembly interference in `check`/`lint`)
+  - Materials, Vertex Attributes & Deform: `mat(name, color=(r,g,b), metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`), `vcolor(r,g,b,a=1.0, faces=)` (exact linear `COLOR_0` RGBA without sRGB conversion), `vattr("_NAME", val, kind=vec3|vec4|normal, faces=)`, `smooth_normals(attr="_OUTLINE_NORMAL")`, `volume_normals(center=(0,0,0), radius=(1,1,1), attr="_VOLUME_NORMAL")`, `deform("pull"|"push"|"inflate"|"pinch"|"flatten", at=, r=, dir=, strength=, falloff="smooth"|"linear"|"sharp", mirror_x=false)`, `deform("lattice", nx=2, ny=2, nz=2, points=|deltas=|corners=)`, `intent("press-fit"|"snap-fit"|"thread", with=)`
 - Cross-Platform Determinism: pure-Rust IEEE-754 trig/math guarantees bit-exact `Native == WASM` `.glb` output (`default` and `--quantize`).
 - Spatial Queries (emitted in compact observation output):
   - `clearance(part_a, part_b)` — exact 3D minimum surface distance & collision check
