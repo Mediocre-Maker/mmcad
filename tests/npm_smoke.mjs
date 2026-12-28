@@ -395,6 +395,86 @@ hero = merge([_head, _hair, _cloak, _lat, _pauldron]) | align_z0(0)
     }
   }
   console.log(`PASS 7/7: MCP schema=${schemaBytes} B (< 2250 B)`);
+
+  // 8. Issue #37 WASM/CLI/MCP checks (assert exit 2, spec symbol lookup, collision guard, physical-meter GLB, pivot/socket/extras parity)
+  const symGear = await getSpec({ symbol: "gear" });
+  assert.ok(symGear.includes("gear(") && symGear.length < specPipe.length * 0.5, `symGear=${symGear}`);
+  const cliSymGear = execFileSync(process.execPath, [cli, "spec", "gear"], { encoding: "utf-8" }).trim();
+  assert.equal(cliSymGear, symGear);
+
+  let aCode = 0;
+  let aOut = "";
+  try {
+    execFileSync(process.execPath, [cli, "eval", "--strict", "--json"], {
+      input: 'a = box(10, 10, 4, z0=2)\nassert grounded(a, z=0), "bed"\n',
+      encoding: "utf-8",
+    });
+  } catch (e) {
+    aCode = e.status;
+    aOut = e.stdout;
+  }
+  assert.equal(aCode, 2, `expected exit 2 on assert failure, got ${aCode}: ${aOut}`);
+  const aJson = JSON.parse(aOut);
+  assert.equal(aJson.code, "assertion_failed");
+  assert.ok(Array.isArray(aJson.at) && aJson.at.length === 3);
+
+  const colOutDir = join(tmp, "col_never_created");
+  let colCode = 0;
+  try {
+    execFileSync(
+      process.execPath,
+      [cli, "eval", "--variant", 'mode="Top"', "--variant", 'mode="top"', "--out-dir", colOutDir],
+      { input: 'mode = "a"\nb = box(4, 4, 4)\n', encoding: "utf-8" }
+    );
+  } catch (e) {
+    colCode = e.status;
+  }
+  assert.equal(colCode, 1, "expected exit 1 on case-insensitive variant collision");
+  assert.equal(existsSync(colOutDir), false, "out-dir must not be created on collision");
+
+  // Physical-meter GLB (1 mm = 0.001 m) + pivot/socket/extras Native == WASM parity
+  const i37Code = `
+_b = box(20, 10, 4, z0=0)
+  | pivot(10, 0, 2)
+  | socket("bolt", at=(10, 0, 4), rot=(0, 0, 90))
+  | extras(role="mount")
+  | mat("alloy", color=(0.5, 0.6, 0.7), metallic=0.9, roughness=0.25)
+  | mat_extras(grade="6061")
+p = _b | inst(at=(50, 0, 0))
+assert wall_around_hole(box(20, 10, 4, z0=0) | cut(cyl(2, 12), tag="h"), "h") >= 2.5
+`;
+  const mmGlb = await exportMesh(i37Code, "glb", { strict: true });
+  const mmJson = JSON.parse(Buffer.from(mmGlb).subarray(20, 20 + Buffer.from(mmGlb).readUInt32LE(12)).toString("utf8"));
+  assert.equal(mmJson.materials[0].extras.grade, "6061");
+  assert.equal(mmJson.nodes[0].extras.role, "mount");
+  if (existsSync(nativeBin)) {
+    for (const quant of [false, true]) {
+      const wBytes = await exportMesh(i37Code, "glb", { strict: true, quantize: quant });
+      const nPath = join(tmp, quant ? "i37_nq.glb" : "i37_nr.glb");
+      const nArgs = ["eval", "--strict", "--out", nPath];
+      if (quant) nArgs.push("--quantize");
+      execFileSync(nativeBin, nArgs, { input: i37Code, encoding: "utf-8" });
+      const nBytes = readFileSync(nPath);
+      const hw = crypto.createHash("sha256").update(wBytes).digest("hex");
+      const hn = crypto.createHash("sha256").update(nBytes).digest("hex");
+      assert.equal(hw, hn, `Issue #37 single-part parity mismatch (quant=${quant})`);
+    }
+  }
+  const mcpI37 = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "forma-mcp.mjs")], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => (code !== 0 ? reject(new Error(`MCP exited ${code}`)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: 'a = box(10,10,4,z0=2)\nassert grounded(a, z=0), "bed"' } } }) + "\n");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "inspect", arguments: { topic: "gear" } } }) + "\n");
+    child.stdin.end();
+  });
+  assert.equal(mcpI37[0].result.isError, true);
+  assert.ok(mcpI37[0].result.content[0].text.includes("assertion failed"));
+  assert.equal(mcpI37[1].result.isError, false);
+  assert.ok(mcpI37[1].result.content[0].text.includes("gear("));
+  console.log("PASS 8/8: Issue #37 WASM/CLI/MCP (assert exit 2, spec <op>, collision guard, meter GLB, pivot/socket/extras parity)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

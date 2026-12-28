@@ -9,6 +9,88 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
+#[cold]
+#[inline(never)]
+fn err_non_finite_f32(label: &str, val: f64) -> String {
+    format!("GLB export rejected non-finite f32 {label} ({val})")
+}
+
+#[inline]
+fn check_f32(val: f64, label: &'static str) -> Result<f32, String> {
+    if !val.is_finite() {
+        return Err(err_non_finite_f32(label, val));
+    }
+    let f = crate::det_math::canon_f32(val as f32);
+    if !f.is_finite() {
+        return Err(err_non_finite_f32(label, val));
+    }
+    Ok(f)
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_extra_val(v: &crate::mesh::ExtraVal, out: &mut String) -> Result<(), String> {
+    match v {
+        crate::mesh::ExtraVal::Null => out.push_str("null"),
+        crate::mesh::ExtraVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        crate::mesh::ExtraVal::Num(n) => {
+            check_f32(*n, "extras")?;
+            let c = crate::det_math::canon_f64(*n);
+            if c.fract() == 0.0 && c.abs() <= 9_007_199_254_740_992.0 {
+                let _ = write!(out, "{}", c as i64);
+            } else {
+                let _ = write!(out, "{c}");
+            }
+        }
+        crate::mesh::ExtraVal::Str(s) => write_json_str(s, out),
+        crate::mesh::ExtraVal::Arr(arr) => {
+            out.push('[');
+            for (i, it) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_extra_val(it, out)?;
+            }
+            out.push(']');
+        }
+    }
+    Ok(())
+}
+
+fn encode_extras_json(map: &crate::mesh::ExtrasMap) -> Result<String, String> {
+    if map.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::with_capacity(map.len() * 24 + 2);
+    out.push('{');
+    for (i, (k, v)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_str(k, &mut out);
+        out.push(':');
+        write_extra_val(v, &mut out)?;
+    }
+    out.push('}');
+    Ok(out)
+}
+
 /// Convert one sRGB channel in `[0, 1]` to linear light using IEC 61966-2-1.
 #[inline]
 pub fn srgb_to_linear_f32(c: f32) -> f32 {
@@ -62,6 +144,7 @@ struct GltfMatEntry {
     metallic: f32,
     roughness: f32,
     tex_idx: Option<usize>,
+    extras_json: String,
     bits: [u32; 6],
 }
 
@@ -108,9 +191,14 @@ impl GltfMaterialRegistry {
         metallic: f32,
         roughness: f32,
         tex_idx: Option<usize>,
-    ) -> usize {
-        let metallic = metallic.clamp(0.0, 1.0);
-        let roughness = roughness.clamp(0.0, 1.0);
+        extras: &crate::mesh::ExtrasMap,
+    ) -> Result<usize, String> {
+        for &v in &lin {
+            check_f32(v as f64, "material.color")?;
+        }
+        let metallic = check_f32(metallic as f64, "material.metallic")?.clamp(0.0, 1.0);
+        let roughness = check_f32(roughness as f64, "material.roughness")?.clamp(0.0, 1.0);
+        let extras_json = encode_extras_json(extras)?;
         let fbits = |v: f32| if v == 0.0 { 0u32 } else { crate::det_math::canon_f32(v).to_bits() };
         let bits = [
             fbits(lin[0]),
@@ -123,9 +211,14 @@ impl GltfMaterialRegistry {
         if let Some(slot) = self
             .entries
             .iter()
-            .position(|e| e.orig_name == name && e.tex_idx == tex_idx && e.bits == bits)
+            .position(|e| {
+                e.orig_name == name
+                    && e.tex_idx == tex_idx
+                    && e.bits == bits
+                    && e.extras_json == extras_json
+            })
         {
-            return slot;
+            return Ok(slot);
         }
         let emit_name = self.unique_name(name);
         let slot = self.entries.len();
@@ -136,18 +229,29 @@ impl GltfMaterialRegistry {
             metallic,
             roughness,
             tex_idx,
+            extras_json,
             bits,
         });
-        slot
+        Ok(slot)
     }
 
-    fn register(&mut self, mat: &Material) -> usize {
+    fn register(&mut self, mat: &Material) -> Result<usize, String> {
+        for &v in &mat.color {
+            check_f32(v as f64, "material.color")?;
+        }
         let lin = srgb_rgba_to_linear(mat.color);
-        self.register_internal(&mat.name, lin, mat.metallic, mat.roughness, None)
+        self.register_internal(&mat.name, lin, mat.metallic, mat.roughness, None, &mat.extras)
     }
 
-    fn register_with_texture(&mut self, mat: &Material, tex_idx: usize) -> usize {
-        self.register_internal(&mat.name, [1.0, 1.0, 1.0, 1.0], mat.metallic, mat.roughness, Some(tex_idx))
+    fn register_with_texture(&mut self, mat: &Material, tex_idx: usize) -> Result<usize, String> {
+        self.register_internal(
+            &mat.name,
+            [1.0, 1.0, 1.0, 1.0],
+            mat.metallic,
+            mat.roughness,
+            Some(tex_idx),
+            &mat.extras,
+        )
     }
 
     fn register_with_texture_params(
@@ -156,8 +260,9 @@ impl GltfMaterialRegistry {
         metallic: f32,
         roughness: f32,
         tex_idx: usize,
-    ) -> usize {
-        self.register_internal(name, [1.0, 1.0, 1.0, 1.0], metallic, roughness, Some(tex_idx))
+    ) -> Result<usize, String> {
+        let empty = Vec::new();
+        self.register_internal(name, [1.0, 1.0, 1.0, 1.0], metallic, roughness, Some(tex_idx), &empty)
     }
 }
 
@@ -192,7 +297,7 @@ pub(crate) fn collect_scene_material_warnings<'a>(meshes: impl IntoIterator<Item
                 });
             }
             for mat in slot_mats.values() {
-                reg.register(mat);
+                let _ = reg.register(mat);
             }
             continue;
         }
@@ -208,7 +313,7 @@ pub(crate) fn collect_scene_material_warnings<'a>(meshes: impl IntoIterator<Item
         }
         for (gid, mat) in mesh.materials.iter().enumerate() {
             if used[gid] {
-                reg.register(mat);
+                let _ = reg.register(mat);
             }
         }
     }
@@ -327,7 +432,9 @@ fn push_comma(s: &mut String) {
 
 #[inline]
 fn json_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    let mut out = String::with_capacity(s.len() + 2);
+    write_json_str(s, &mut out);
+    out
 }
 
 #[inline(never)]
@@ -403,8 +510,12 @@ fn encode_glb_mesh_data(
     let baked_tex = mesh.baked_texture.as_ref();
 
     let scale = unit.to_meters();
+    let pivot = raw_mesh.pivot.unwrap_or(Vec3::ZERO);
+    for &pv in &pivot.to_array() {
+        check_f32(pv * scale, "pivot")?;
+    }
     let conv_pos_f64 = |p: Vec3| -> [f64; 3] {
-        let sp = p * scale;
+        let sp = (p - pivot) * scale;
         if yup {
             [
                 crate::det_math::canon_f64(sp.x),
@@ -566,10 +677,19 @@ fn encode_glb_mesh_data(
             for ci in [ca, cb, cc] {
                 let vi = f.verts[ci];
                 let v = mesh.verts[vi];
+                if !v.is_finite() {
+                    return Err(format!("GLB export rejected non-finite f32 POSITION at vert {vi}"));
+                }
                 let p = conv_pos_f64(v);
+                for &pk in &p {
+                    check_f32(pk, "POSITION")?;
+                }
+                if !cn[ci].is_finite() {
+                    return Err(err_non_finite_f32("NORMAL", f64::NAN));
+                }
                 let n_raw = conv_dir_f64(cn[ci]);
                 let n_len = (n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]).sqrt();
-                let n = if n_len > 1e-15 {
+                let n = if n_len > 1e-15 && n_len.is_finite() {
                     [
                         crate::det_math::canon_f64(n_raw[0] / n_len),
                         crate::det_math::canon_f64(n_raw[1] / n_len),
@@ -578,19 +698,26 @@ fn encode_glb_mesh_data(
                 } else {
                     [0.0, 1.0, 0.0]
                 };
+                for &nk in &n {
+                    check_f32(nk, "NORMAL")?;
+                }
                 let uv_f32 = if has_face_uvs {
                     [
-                        crate::det_math::canon_f32(f.uvs[ci][0]),
-                        crate::det_math::canon_f32(f.uvs[ci][1]),
+                        check_f32(f.uvs[ci][0] as f64, "TEXCOORD_0.u")?,
+                        check_f32(f.uvs[ci][1] as f64, "TEXCOORD_0.v")?,
                     ]
                 } else {
-                    triplanar_uv(v * scale, raw_n)
+                    let t_uv = triplanar_uv(v * scale, raw_n);
+                    [
+                        check_f32(t_uv[0] as f64, "TEXCOORD_0.u")?,
+                        check_f32(t_uv[1] as f64, "TEXCOORD_0.v")?,
+                    ]
                 };
                 let uv = [uv_f32[0] as f64, uv_f32[1] as f64];
                 let uv2_f32 = if has_uvs2 && has_face_uvs2 {
                     [
-                        crate::det_math::canon_f32(f.uvs2[ci][0]),
-                        crate::det_math::canon_f32(f.uvs2[ci][1]),
+                        check_f32(f.uvs2[ci][0] as f64, "TEXCOORD_1.u")?,
+                        check_f32(f.uvs2[ci][1] as f64, "TEXCOORD_1.v")?,
                     ]
                 } else {
                     [0.0, 0.0]
@@ -598,14 +725,20 @@ fn encode_glb_mesh_data(
                 let uv2 = [uv2_f32[0] as f64, uv2_f32[1] as f64];
                 let col_f32 = if has_colors {
                     if has_face_cols {
-                        crate::mesh::canon_rgba4(f.colors[ci])
+                        let rc = f.colors[ci];
+                        [
+                            check_f32(rc[0] as f64, "COLOR_0.r")?,
+                            check_f32(rc[1] as f64, "COLOR_0.g")?,
+                            check_f32(rc[2] as f64, "COLOR_0.b")?,
+                            check_f32(rc[3] as f64, "COLOR_0.a")?,
+                        ]
                     } else {
                         [1.0, 1.0, 1.0, 1.0]
                     }
                 } else {
                     [1.0, 1.0, 1.0, 1.0]
                 };
-                for (ai, &(_, attr)) in custom_list.iter().enumerate() {
+                for (ai, &(_aname, attr)) in custom_list.iter().enumerate() {
                     let raw_val = if fi < attr.corners.len() && ci < attr.corners[fi].len() {
                         attr.corners[fi][ci]
                     } else if attr.kind == crate::mesh::CustomAttrKind::Normal3 {
@@ -613,6 +746,10 @@ fn encode_glb_mesh_data(
                     } else {
                         [0.0, 0.0, 0.0, 0.0]
                     };
+                    let n_comps = if attr.kind == crate::mesh::CustomAttrKind::Vec4 { 4 } else { 3 };
+                    for &rv in &raw_val[..n_comps] {
+                        check_f32(rv as f64, "custom_attr")?;
+                    }
                     tmp_custom[ai] = if attr.kind == crate::mesh::CustomAttrKind::Normal3 {
                         let d_rot = conv_dir_f64(Vec3::new(
                             raw_val[0] as f64,
@@ -620,11 +757,11 @@ fn encode_glb_mesh_data(
                             raw_val[2] as f64,
                         ));
                         let dl = (d_rot[0] * d_rot[0] + d_rot[1] * d_rot[1] + d_rot[2] * d_rot[2]).sqrt();
-                        if dl > 1e-15 {
+                        if dl > 1e-15 && dl.is_finite() {
                             [
-                                crate::det_math::canon_f32((d_rot[0] / dl) as f32),
-                                crate::det_math::canon_f32((d_rot[1] / dl) as f32),
-                                crate::det_math::canon_f32((d_rot[2] / dl) as f32),
+                                check_f32(d_rot[0] / dl, "custom_attr")?,
+                                check_f32(d_rot[1] / dl, "custom_attr")?,
+                                check_f32(d_rot[2] / dl, "custom_attr")?,
                                 0.0,
                             ]
                         } else {
@@ -766,6 +903,11 @@ fn encode_glb_mesh_data(
         } else {
             1.0
         };
+        check_f32(q_scale, "quantized POSITION scale")?;
+        for k in 0..3 {
+            check_f32(bmin[k], "quantized POSITION bmin")?;
+            check_f32(bmax[k], "quantized POSITION bmax")?;
+        }
         let mut qmin = [u16::MAX; 3];
         let mut qmax = [0u16; 3];
         let pos_off = bin.len();
@@ -1057,11 +1199,11 @@ fn encode_glb_mesh_data(
         let _ = write!(prims_json, "}},\"indices\":{iacc},\"mode\":4");
         if let Some((tex_idx, fallback_m, fallback_r)) = shared_tex_info {
             let mslot = if let Some(ref gm) = group_mats {
-                mat_reg.register_with_texture(&gm[gid], tex_idx)
+                mat_reg.register_with_texture(&gm[gid], tex_idx)?
             } else if has_mats {
-                mat_reg.register_with_texture(&mesh.materials[gid], tex_idx)
+                mat_reg.register_with_texture(&mesh.materials[gid], tex_idx)?
             } else {
-                mat_reg.register_with_texture_params("baked_pbr", fallback_m, fallback_r, tex_idx)
+                mat_reg.register_with_texture_params("baked_pbr", fallback_m, fallback_r, tex_idx)?
             };
             let _ = write!(prims_json, ",\"material\":{mslot}");
         } else if emit_mats {
@@ -1070,7 +1212,7 @@ fn encode_glb_mesh_data(
             } else {
                 &mesh.materials[gid]
             };
-            let mslot = mat_reg.register(m_ref);
+            let mslot = mat_reg.register(m_ref)?;
             let _ = write!(prims_json, ",\"material\":{mslot}");
         }
         prims_json.push('}');
@@ -1089,7 +1231,7 @@ fn finish_glb_container(
     yup: bool,
     unit: LengthUnit,
     nodes_json: &str,
-    node_count: usize,
+    root_nodes: &[usize],
     meshes_json: &str,
     tables: GlbTables,
     mut bin: Vec<u8>,
@@ -1106,11 +1248,11 @@ fn finish_glb_container(
         yup,
         unit.as_str()
     );
-    for i in 0..node_count {
+    for (i, &rn) in root_nodes.iter().enumerate() {
         if i > 0 {
             js.push(',');
         }
-        let _ = write!(js, "{i}");
+        let _ = write!(js, "{rn}");
     }
     let _ = write!(
         js,
@@ -1164,6 +1306,9 @@ fn finish_glb_container(
             if m.col[3] < 1.0 - 1e-6 {
                 js.push_str(",\"alphaMode\":\"BLEND\"");
             }
+            if !m.extras_json.is_empty() {
+                let _ = write!(js, ",\"extras\":{}", m.extras_json);
+            }
             js.push('}');
         }
         js.push(']');
@@ -1193,16 +1338,39 @@ fn finish_glb_container(
 }
 
 #[inline(never)]
-fn push_node_json(
+#[allow(clippy::too_many_arguments)]
+fn push_node_json_full(
     out: &mut String,
     name: &str,
-    mesh_idx: usize,
+    mesh_idx: Option<usize>,
     trans: Option<[f64; 3]>,
     rot_quat: Option<[f64; 4]>,
     scale: Option<[f64; 3]>,
-) {
+    children: &[usize],
+    extras: &crate::mesh::ExtrasMap,
+) -> Result<(), String> {
+    if let Some(t) = trans {
+        for &v in &t {
+            check_f32(v, "node.translation")?;
+        }
+    }
+    if let Some(q) = rot_quat {
+        for &v in &q {
+            check_f32(v, "node.rotation")?;
+        }
+    }
+    if let Some(sc) = scale {
+        for &v in &sc {
+            check_f32(v, "node.scale")?;
+        }
+    }
+    let ejs = encode_extras_json(extras)?;
     push_comma(out);
-    let _ = write!(out, "{{\"name\":{},\"mesh\":{mesh_idx}", json_str(name));
+    let _ = write!(out, "{{\"name\":");
+    write_json_str(name, out);
+    if let Some(mi) = mesh_idx {
+        let _ = write!(out, ",\"mesh\":{mi}");
+    }
     if let Some(t) = trans {
         let _ = write!(
             out,
@@ -1231,16 +1399,33 @@ fn push_node_json(
             crate::det_math::canon_f64(sc[2])
         );
     }
+    if !children.is_empty() {
+        out.push_str(",\"children\":[");
+        for (i, &ch) in children.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{ch}");
+        }
+        out.push(']');
+    }
+    if !ejs.is_empty() {
+        let _ = write!(out, ",\"extras\":{ejs}");
+    }
     out.push('}');
+    Ok(())
 }
 
 /// Scene graph node input for instanced glTF 2.0 `.glb` export.
 pub struct SceneGlbNode<'a> {
     pub name: &'a str,
-    pub mesh: &'a std::sync::Arc<PolyMesh>,
+    pub mesh: &'a PolyMesh,
+    pub mesh_id: usize,
     pub translation: [f64; 3],
     pub rotation_deg: [f64; 3],
     pub scale: [f64; 3],
+    pub node_extras: Option<&'a crate::mesh::ExtrasMap>,
+    pub extra_sockets: Option<&'a crate::mesh::SocketMap>,
 }
 
 fn euler_xyz_matrix(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> [[f64; 3]; 3] {
@@ -1376,13 +1561,19 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
     let mut mesh_cache: Vec<(usize, Option<[u64; 3]>, usize, [f64; 3], f64)> = Vec::new();
     let mut nodes_json = String::new();
     let mut node_count = 0usize;
+    let mut root_nodes: Vec<usize> = Vec::with_capacity(nodes.len());
 
     for node in nodes {
-        let proto = node.mesh.as_ref();
+        for k in 0..3 {
+            check_f32(node.translation[k], "node.translation")?;
+            check_f32(node.rotation_deg[k], "node.rotation_deg")?;
+            check_f32(node.scale[k], "node.scale")?;
+        }
+        let proto = node.mesh;
         if proto.faces.is_empty() || proto.verts.is_empty() {
             continue;
         }
-        let ptr = std::sync::Arc::as_ptr(node.mesh) as usize;
+        let ptr = node.mesh_id;
         let uni_scale = uniform_positive_scale(node.scale);
         let cache_key = match uni_scale {
             Some(_) => (ptr, None),
@@ -1394,6 +1585,12 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
                     crate::det_math::canon_f64(node.scale[2]).to_bits(),
                 ]),
             ),
+        };
+        let baked_pivot = if uni_scale.is_some() {
+            proto.pivot.unwrap_or(Vec3::ZERO)
+        } else {
+            let p0 = proto.pivot.unwrap_or(Vec3::ZERO);
+            Vec3::new(p0.x * node.scale[0], p0.y * node.scale[1], p0.z * node.scale[2])
         };
         let (mesh_idx, bmin, q_scale) = if let Some(&(_, _, mid, bm, qs)) =
             mesh_cache.iter().find(|&&(p, s, _, _, _)| p == cache_key.0 && s == cache_key.1)
@@ -1449,7 +1646,11 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
 
         let inst_k = uni_scale.unwrap_or(1.0);
         let has_uni_k = uni_scale.is_some() && (inst_k - 1.0).abs() > 1e-9;
-        let t = node.translation;
+        let t = [
+            node.translation[0] + proto.pivot.unwrap_or(Vec3::ZERO).x,
+            node.translation[1] + proto.pivot.unwrap_or(Vec3::ZERO).y,
+            node.translation[2] + proto.pivot.unwrap_or(Vec3::ZERO).z,
+        ];
         let has_trans = t[0].abs() > 1e-9 || t[1].abs() > 1e-9 || t[2].abs() > 1e-9;
         let tv = if has_trans { conv_trans(t) } else { [0.0, 0.0, 0.0] };
 
@@ -1466,9 +1667,9 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
         } else {
             let ot = if has_trans {
                 Some([
-                    crate::det_math::canon_f32(tv[0] as f32) as f64,
-                    crate::det_math::canon_f32(tv[1] as f32) as f64,
-                    crate::det_math::canon_f32(tv[2] as f32) as f64,
+                    check_f32(tv[0], "node.translation")? as f64,
+                    check_f32(tv[1], "node.translation")? as f64,
+                    check_f32(tv[2], "node.translation")? as f64,
                 ])
             } else {
                 None
@@ -1481,8 +1682,95 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
             (ot, os)
         };
 
-        push_node_json(&mut nodes_json, node.name, mesh_idx, out_trans, rot_quat, out_scale);
+        let mut merged_extras = proto.node_extras.clone();
+        if let Some(ne) = node.node_extras {
+            crate::mesh::extras_extend(&mut merged_extras, ne);
+        }
+        let mut merged_sockets = proto.sockets.clone();
+        if let Some(es) = node.extra_sockets {
+            for (k, v) in es {
+                crate::mesh::sockets_insert(&mut merged_sockets, k.clone(), v.clone());
+            }
+        }
+
+        let parent_idx = node_count;
+        let mut child_indices: Vec<usize> = Vec::with_capacity(merged_sockets.len());
+        for i in 0..merged_sockets.len() {
+            child_indices.push(parent_idx + 1 + i);
+        }
+        push_node_json_full(
+            &mut nodes_json,
+            node.name,
+            Some(mesh_idx),
+            out_trans,
+            rot_quat,
+            out_scale,
+            &child_indices,
+            &merged_extras,
+        )?;
+        root_nodes.push(parent_idx);
         node_count += 1;
+
+        for (sname, sock) in &merged_sockets {
+            for k in 0..3 {
+                check_f32(sock.position.to_array()[k], "socket.position")?;
+                check_f32(sock.rotation_deg.to_array()[k], "socket.rotation")?;
+            }
+            let s_pos_local = if uni_scale.is_some() {
+                sock.position - baked_pivot
+            } else {
+                Vec3::new(
+                    sock.position.x * node.scale[0] - baked_pivot.x,
+                    sock.position.y * node.scale[1] - baked_pivot.y,
+                    sock.position.z * node.scale[2] - baked_pivot.z,
+                )
+            };
+            let s_m = conv_trans(s_pos_local.to_array());
+            let (s_trans, s_scale) = if quantize {
+                let inv_q = 1.0 / q_scale;
+                check_f32(inv_q, "socket.scale")?;
+                (
+                    Some([
+                        (s_m[0] - bmin[0]) * inv_q,
+                        (s_m[1] - bmin[1]) * inv_q,
+                        (s_m[2] - bmin[2]) * inv_q,
+                    ]),
+                    Some([inv_q, inv_q, inv_q]),
+                )
+            } else {
+                (Some(s_m), None)
+            };
+            let sr = sock.rotation_deg.to_array();
+            let s_has_rot = sr[0].abs() > 1e-9 || sr[1].abs() > 1e-9 || sr[2].abs() > 1e-9;
+            let s_quat = if s_has_rot {
+                let rm_z = euler_xyz_matrix(sr[0], sr[1], sr[2]);
+                let rm_out = if yup {
+                    mat3_mul(Z_TO_Y, mat3_mul(rm_z, Y_TO_Z))
+                } else {
+                    rm_z
+                };
+                Some(mat3_to_quat(rm_out))
+            } else {
+                None
+            };
+            let mut s_extras = sock.extras.clone();
+            crate::mesh::extras_insert(
+                &mut s_extras,
+                "forma_socket".into(),
+                crate::mesh::ExtraVal::Bool(true),
+            );
+            push_node_json_full(
+                &mut nodes_json,
+                sname,
+                None,
+                s_trans,
+                s_quat,
+                s_scale,
+                &[],
+                &s_extras,
+            )?;
+            node_count += 1;
+        }
     }
 
     if node_count == 0 {
@@ -1493,7 +1781,7 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
         yup,
         unit,
         &nodes_json,
-        node_count,
+        &root_nodes,
         &meshes_json,
         tables,
         bin,
@@ -1512,29 +1800,17 @@ pub fn write_glb_bytes_with_opts(
     unit: LengthUnit,
     quantize: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut bin = Vec::new();
-    let mut tables = GlbTables::new();
-    let mut mat_reg = GltfMaterialRegistry::default();
-    let enc = encode_glb_mesh_data(
+    let node = SceneGlbNode {
+        name: "forma_mesh",
         mesh,
-        yup,
-        unit,
-        quantize,
-        false,
-        &mut bin,
-        &mut tables,
-        &mut mat_reg,
-    )?;
-
-    let mut nodes_json = String::new();
-    if quantize {
-        let qs = enc.q_scale;
-        push_node_json(&mut nodes_json, "forma_mesh", 0, Some(enc.bmin), None, Some([qs, qs, qs]));
-    } else {
-        push_node_json(&mut nodes_json, "forma_mesh", 0, None, None, None);
-    }
-    let meshes_json = format!("{{\"name\":\"forma_mesh\",\"primitives\":[{}]}}", enc.prims_json);
-    finish_glb_container(yup, unit, &nodes_json, 1, &meshes_json, tables, bin, &mat_reg, quantize)
+        mesh_id: mesh as *const PolyMesh as usize,
+        translation: [0.0, 0.0, 0.0],
+        rotation_deg: [0.0, 0.0, 0.0],
+        scale: [1.0, 1.0, 1.0],
+        node_extras: None,
+        extra_sockets: None,
+    };
+    write_scene_instanced_glb_bytes_with_opts(&[node], yup, unit, quantize).map(|(b, _)| b)
 }
 
 /// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (zero disk I/O),
@@ -1543,9 +1819,9 @@ pub fn write_glb_bytes_with_unit(mesh: &PolyMesh, yup: bool, unit: LengthUnit) -
     write_glb_bytes_with_opts(mesh, yup, unit, false)
 }
 
-/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (assumes meter model coordinates).
+/// Serialize a PolyMesh to binary glTF 2.0 (.glb) bytes in memory (defaults to mm -> glTF 2.0 meters).
 pub fn write_glb_bytes(mesh: &PolyMesh, yup: bool) -> Result<Vec<u8>, String> {
-    write_glb_bytes_with_unit(mesh, yup, LengthUnit::M)
+    write_glb_bytes_with_unit(mesh, yup, LengthUnit::Mm)
 }
 
 /// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) with true mesh instancing,
@@ -1557,16 +1833,19 @@ pub fn write_scene_glb_bytes_with_opts(
     unit: LengthUnit,
     quantize: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    let wrapped: Vec<SceneGlbNode<'_>> = nodes
-        .iter()
-        .map(|&(name, mesh, translation)| SceneGlbNode {
+    let mut wrapped: Vec<SceneGlbNode<'_>> = Vec::with_capacity(nodes.len());
+    for &(name, mesh, translation) in nodes {
+        wrapped.push(SceneGlbNode {
             name,
-            mesh,
+            mesh: mesh.as_ref(),
+            mesh_id: std::sync::Arc::as_ptr(mesh) as usize,
             translation,
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
-        })
-        .collect();
+            node_extras: None,
+            extra_sockets: None,
+        });
+    }
     write_scene_instanced_glb_bytes_with_opts(&wrapped, yup, unit, quantize)
 }
 
@@ -1591,12 +1870,12 @@ pub fn write_scene_glb_bytes_with_unit(
     write_scene_glb_bytes_with_warnings(nodes, yup, unit).map(|(bytes, _)| bytes)
 }
 
-/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) (assumes meter model coordinates).
+/// Export a multi-object named scene graph to binary glTF 2.0 (`.glb`) (defaults to mm -> glTF 2.0 meters).
 pub fn write_scene_glb_bytes(
     nodes: &[(&str, &std::sync::Arc<PolyMesh>, [f64; 3])],
     yup: bool,
 ) -> Result<Vec<u8>, String> {
-    write_scene_glb_bytes_with_unit(nodes, yup, LengthUnit::M)
+    write_scene_glb_bytes_with_unit(nodes, yup, LengthUnit::Mm)
 }
 
 /// Export a PolyMesh to binary glTF 2.0 (.glb) with optional `KHR_mesh_quantization`.
@@ -1623,7 +1902,7 @@ pub fn write_glb_with_unit(mesh: &PolyMesh, path: &Path, yup: bool, unit: Length
 /// automatic triplanar or unwrapped `TEXCOORD_0` UVs, and optional per-face PBR `materials`.
 /// Note: `yup = true` emits glTF 2.0 spec-compliant Y-up coordinates (`(x,y,z) -> (x,z,-y)`).
 pub fn write_glb(mesh: &PolyMesh, path: &Path, yup: bool) -> Result<(), String> {
-    write_glb_with_unit(mesh, path, yup, LengthUnit::M)
+    write_glb_with_unit(mesh, path, yup, LengthUnit::Mm)
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
@@ -2027,7 +2306,7 @@ pub fn export_mesh_bytes_with_unit(mesh: &PolyMesh, ext: &str, unit: LengthUnit)
 /// Export by extension string (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`) into memory bytes.
 pub fn export_mesh_bytes(mesh: &PolyMesh, ext: &str) -> Result<Vec<u8>, String> {
     match ext.trim_start_matches('.').to_lowercase().as_str() {
-        "glb" => write_glb_bytes(mesh, true),
+        "glb" => write_glb_bytes_with_unit(mesh, true, LengthUnit::Mm),
         "obj" => write_obj_bytes(mesh),
         "stl" => write_stl_binary_bytes(mesh),
         "3mf" => write_3mf_bytes(mesh),
@@ -2074,7 +2353,7 @@ pub fn export_mesh(mesh: &PolyMesh, path: &Path) -> Result<(), String> {
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" => write_glb(mesh, path, true),
+        "glb" => write_glb_with_unit(mesh, path, true, LengthUnit::Mm),
         "obj" => write_obj(mesh, path),
         "stl" => write_stl_binary(mesh, path),
         "3mf" => write_3mf(mesh, path),

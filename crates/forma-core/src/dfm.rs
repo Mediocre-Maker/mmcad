@@ -326,6 +326,7 @@ fn summarize_component_shells(
     let mut comp_min_z = vec![f64::INFINITY; nc];
     let mut comp_vol6 = vec![0.0; nc];
     let mut comp_bb = vec![Aabb::empty(); nc];
+    let mut comp_anchor: Vec<Option<Vec3>> = vec![None; nc];
     for fi in 0..mesh.faces.len() {
         let cid = face_comp[fi] as usize;
         for &vi in &mesh.faces[fi].verts {
@@ -333,8 +334,13 @@ fn summarize_component_shells(
             comp_min_z[cid] = comp_min_z[cid].min(p.z);
             comp_bb[cid].include(p);
         }
+        let Some(&v0_idx) = mesh.faces[fi].verts.first() else { continue };
+        let c_ref = *comp_anchor[cid].get_or_insert(mesh.verts[v0_idx]);
         for [a, b, c] in mesh.triangulate_face(fi) {
-            comp_vol6[cid] += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+            let r0 = mesh.verts[a] - c_ref;
+            let r1 = mesh.verts[b] - c_ref;
+            let r2 = mesh.verts[c] - c_ref;
+            comp_vol6[cid] += r0.dot(r1.cross(r2));
         }
     }
 
@@ -815,8 +821,7 @@ pub fn intent_allows_interference(note: &str, part_a: &str, part_b: &str) -> boo
         || (!part_b.is_empty() && contains_ascii_ci(trimmed, part_b))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cold]
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
 pub fn meshes_strictly_interpenetrate(a: &PolyMesh, b: &PolyMesh, tol: f64) -> bool {
     let ba = a.aabb();

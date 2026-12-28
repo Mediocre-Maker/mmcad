@@ -96,7 +96,9 @@ fn test_strict_single_shell_self_intersection_and_path_guards() {
         4
     )
     .is_err());
-    assert!(make_extrude_2d(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)], 0.0, 1.0, 5).is_err());
+    // Closing duplicate vertex is auto-cleaned (3 distinct points -> valid prism); <3 distinct points rejected.
+    assert!(make_extrude_2d(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)], 0.0, 1.0, 5).is_ok());
+    assert!(make_extrude_2d(&[(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)], 0.0, 1.0, 5).is_err());
     assert!(make_revolve(&[(-0.2, 0.0), (1.0, 1.0)], 16, 6).is_err());
     assert!(make_revolve(&[(f64::NAN, 0.0), (1.0, 1.0)], 16, 7).is_err());
 }
@@ -386,10 +388,28 @@ fn test_uniform_inset_edge_offsets_and_fit_errors() {
     let l_ins = inset_faces(&l_shape, &FaceSelector::Top, 1.0, -0.5, 4).unwrap();
     let l_inv = MeshInvariants::compute(&l_ins);
     assert!(l_inv.is_valid_solid() && !has_self_intersections(&l_ins));
-    let l_inner = l_ins.faces.iter().find(|f| f.has_tag("inner")).unwrap();
-    let l_inner_min_x = l_inner.verts.iter().map(|&v| l_ins.verts[v].x).fold(f64::INFINITY, f64::min);
-    let l_inner_max_x = l_inner.verts.iter().map(|&v| l_ins.verts[v].x).fold(f64::NEG_INFINITY, f64::max);
-    assert!((l_inner_min_x - 1.0).abs() < 1e-6 && (l_inner_max_x - 9.0).abs() < 1e-6);
+    let mut l_inner_min_x = f64::INFINITY;
+    let mut l_inner_max_x = f64::NEG_INFINITY;
+    let mut l_inner_min_y = f64::INFINITY;
+    let mut l_inner_max_y = f64::NEG_INFINITY;
+    let mut l_inner_cnt = 0usize;
+    for f in l_ins.faces.iter().filter(|f| f.has_tag("inner")) {
+        l_inner_cnt += 1;
+        for &v in &f.verts {
+            let p = l_ins.verts[v];
+            l_inner_min_x = l_inner_min_x.min(p.x);
+            l_inner_max_x = l_inner_max_x.max(p.x);
+            l_inner_min_y = l_inner_min_y.min(p.y);
+            l_inner_max_y = l_inner_max_y.max(p.y);
+        }
+    }
+    assert!(l_inner_cnt > 0);
+    assert!(
+        (l_inner_min_x - 1.0).abs() < 1e-6
+            && (l_inner_max_x - 9.0).abs() < 1e-6
+            && (l_inner_min_y - 1.0).abs() < 1e-6
+            && (l_inner_max_y - 9.0).abs() < 1e-6
+    );
     assert!(inset_faces(&l_shape, &FaceSelector::Top, 8.0, 0.0, 5).is_err());
 
     // 3. Invalid/unfit inset amounts return clear errors

@@ -112,12 +112,121 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf"
 /// Concise system prompt spec for Candidate A (Forma-Pipe).
 /// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
 pub const SPEC_PIPE: &str = r#"Forma-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
-name=expr|op; def f(a,b=1)=expr; [expr for i in range(n|a,b|a,b,s)]
-Math: + - * / % pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary(b,s,i,seed=)
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)(6:hex)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|extrude2d(p2,z0,z1,holes=)|bevel_extrude(p2,z0,z1,m=)|revolve(rz,segs=,pleats=,depth=)|loft(z_p2)|loft3d(s,segs=,closed=,subdiv=,sharp_corners=)|arc_tube(c,rx,rz,a0,a1,r=)|tube(p3,r=)|strand(p3,w=,t=,n=,band_attr=)
-Ops: add(b,at=)|cut(b,at=)|intersect(b)|join(b)|inst(p,at=,rot=,scale=)|mirror(x|y|z)|array(n,step)|radial(n,r=,axis=)|shell(t,open_top=)|subsurf(1,crease=)|bevel(e,w,segs=)|crease(a)|extrude(f,d)|inset(f,amt,depth=)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(rx,ry,rz)|scale(sx,sy,sz)|align(ax,m,v)|on(b)|align_z0(z)|mat(n,color=,m=,r=,a=)|slot(n,f=)|color(r,g,b)|vcolor(r,g,b,a=)|smooth_normals()|volume_normals()|transfer_normals(p,b=)|project_uv(m,ax)|oct_normals(s,r=)|intent(s)|clearance(a,b)|section(p,z)
+name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"
+Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
+Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|fillet2d(p2,r=,closed=)|extrude2d(p2,z0,z1,holes=,plane=)|bevel_extrude|revolve(rz,pleats=)|loft(z_p2)|loft3d(s,segs=,sharp_corners=)|arc_tube|tube(p3,r=)|strand(p3,w=,t=)
+Ops: add(b,at=)|cut(b,at=,tag=)|intersect|join|inst(p,at=,rot=,scale=)|pivot|socket|extras|mirror(x|y|z)|array(n,step)|radial(n,r=)|shell(t)|subsurf(1,crease=)|bevel(e,w)|crease(a)|extrude(f,d)|inset(f,a)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(rx,ry,rz)|scale|align|on(b)|align_z0(z)|mat(n,color=)|slot(n,f=)|color(r,g,b)|vcolor|smooth_normals|volume_normals|transfer_normals(p)|project_uv(m)|oct_normals(s)|intent(s)|clearance(a,b)|connected(t)|grounded(t,z=0)|wall_around_hole(p,s)|section(p,z)
 Nature: hull|branches|tips|tufts|subdivide|displace|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el,out=)|on_hull_normal(az,el)
-Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print"#;
+Topics/Op: hardsurface|nature|deform|curves|uv|remesh|scene|print|<op>"#;
+
+/// Compact single-symbol reference table (`"a|b"` aliases share one entry to keep `.rodata` small).
+const SYMBOL_SPECS: &[(&str, &str)] = &[
+    ("assert", "assert <expr> [, \"label\"] — exits 2 (CLI) / isError (MCP) with witness coords on failure. Ops: == != < <= > >=. Ex: assert clearance(a,b) >= 0.5, \"fit\""),
+    ("box", "box(sx, sy=sx, sz=sy, at=, z0=, rot=) — centered Z-up rectangular solid."),
+    ("cyl|cylinder|prism", "cyl(r, h, segs=32, axis=z, at=, z0=, rot=) — cylinder or regular prism (segs=6 hex)."),
+    ("cone|frustum", "cone(r0, r1, h, segs=32, axis=z, at=, z0=) — cone (r1=0) or frustum."),
+    ("sphere", "sphere(r, segs=24, at=, z0=) — closed UV sphere."),
+    ("torus", "torus(R, r, segs=32, at=, z0=) — torus around Z axis."),
+    ("pipe|hollow_cyl", "pipe(r_out, r_in, h, segs=32, axis=z, at=, z0=) — hollow tube."),
+    ("thread|helix", "thread(r_minor, r_major, pitch, turns=4, segs=28, at=, z0=) — solid helical thread."),
+    ("gear", "gear(teeth, module=1, h=1, pressure_angle=20, bore=0, backlash=0, at=, z0=) — involute spur gear with balanced cap triangulation."),
+    ("fillet2d|fillet_2d", "fillet2d([(x,y)|(x,y,r), ...], r=0, closed=true, segs=8) — per-corner 2D contour fillets with proportional edge clamping and duplicate cleanup."),
+    ("extrude2d", "extrude2d(pts2, z0=0, z1=1, holes=[], plane=\"xy\"|\"xz\"|\"yz\", h=, center=false, bevel=) — watertight extrusion with semantic cap tags (top/bottom, front/back, left/right)."),
+    ("bevel_extrude|ridge_extrude", "bevel_extrude(pts2, z0=-0.05, z1=0.05, mode=\"diamond\"|\"hex\"|\"wedge\"|\"chisel\", angle=, dir=, spread=75, edge=0, crease=28)"),
+    ("revolve", "revolve([(r,z),...], segs=32, elliptic=(1,1), pleats=0, depth=0, phase=0) — lathe solid around Z."),
+    ("loft", "loft([(z, pts2), ...], segs=24) — Z-stacked multi-section loft."),
+    ("loft3d", "loft3d(sections, segs=24, closed=false, subdiv=0, sharp_corners=false, crease_angle=35) — centroid-stabilized 3D rail/frame loft."),
+    ("arc_tube", "arc_tube(center, rx, rz, a0, a1, r=, segs=24) — XZ elliptical arc tube."),
+    ("tube", "tube(pts3, r=0.08, segs=12, closed=false) — closed-end swept polyline tube."),
+    ("strand", "strand(path, width=0.2, thick=0.4*w, normal=, twist=0, segs=8, blunt=false, subdiv=2, band_attr=, band_id=0) — ribbon/lock sweep."),
+    ("sweep", "sweep(profile2d, path3d, scale_end=1, twist=0, closed=false) — rail sweep along 3D path."),
+    ("bezier", "bezier(pts3, segs=24) — Bezier curve point list."),
+    ("nurbs|bspline", "nurbs(pts3, degree=3, segs=32, weights=) — clamped B-spline/NURBS path."),
+    ("add|union", "a | add(b, at=) | union([m1, m2, ...]) — exact manifold CSG union."),
+    ("cut|sub|diff", "a | cut(b, at=, tag=) — exact CSG subtraction; tags cut faces 'hole' plus optional custom tag for wall_around_hole()."),
+    ("intersect", "a | intersect(b) — exact CSG intersection (empty when disjoint)."),
+    ("join", "join(a, b, ...) | a | join(b, at=) — multi-shell composite preserving materials/UVs/intents."),
+    ("component|group", "component(a, b, ...) — recursively flattens nested component-in-component geometry while keeping distinct part shading groups."),
+    ("inst", "inst(proto, at=, rot=, scale=, z0=) — shared-mesh glTF node instance preserving proto pivot, sockets, and node/material extras."),
+    ("pivot", "part | pivot(x, y, z) — sets authored local pivot preserved across inst() and .glb export."),
+    ("socket|marker", "part | socket(name, at=(0,0,0), rot=(0,0,0)) — attaches named child anchor preserved across inst() and --quantize .glb."),
+    ("extras|node_extras", "part | extras(k=v, ...) — attaches custom glTF node.extras JSON metadata."),
+    ("mat_extras", "part | mat_extras(k=v, ...) — attaches custom glTF material.extras JSON metadata."),
+    ("mirror", "part | mirror(x|y|z, union=true) — mirrors solid across axis plane."),
+    ("array|pattern_linear", "part | array(count, step, union=true) — linear pattern."),
+    ("radial|pattern_radial", "part | radial(count, r=0, axis=z, union=true) — polar pattern."),
+    ("shell", "part | shell(t, open_top=false) — hollowed solid shell (empty input stays empty)."),
+    ("solidify", "part | solidify(t, offset=-1, open_top=false) — vertex-normal offset shell."),
+    ("subsurf|subdiv", "part | subsurf(levels=1, crease=false) — Catmull-Clark subdivision."),
+    ("bevel", "part | bevel(edges, w, segs=1, angle=) — edge chamfer/fillet (vertical|top_rim|bottom_rim|outer_rim|sharp|all)."),
+    ("crease|smooth", "part | crease(angle=35, weighted=true) — dihedral split-normal smoothing groups."),
+    ("flat", "part | flat() — flat per-face normals."),
+    ("extrude", "part | extrude(faces, dist) — face normal extrusion."),
+    ("inset", "part | inset(faces, amt, depth=0) — coplanar face inset."),
+    ("deform", "part | deform(\"bend\"|\"twist\"|\"taper\"|\"curve\"|\"pull\"|\"push\"|\"inflate\"|\"pinch\"|\"flatten\"|\"lattice\", ...) — run `mmcad spec --topic deform` for full args."),
+    ("decimate|lod", "part | decimate(ratio=0.5, strict=true, preserve_creases=true, preserve_uv=true) — QEM LOD."),
+    ("remesh", "part | remesh(voxel_size=0.08) — Surface Nets manifold remesh."),
+    ("bisect", "part | bisect(normal=(0,0,1), offset=0, clear_inner=false) — exact plane cut + cap."),
+    ("load|import", "load(\"path.glb|3mf|obj|stl\", yup=) — import external mesh scaled into scene unit."),
+    ("move|translate", "part | move(x, y, z) — translate by vector."),
+    ("rot|rotate", "part | rot(rx, ry, rz) — rotate by Euler degrees."),
+    ("scale", "part | scale(sx, sy=sx, sz=sy) — scale axes."),
+    ("align", "part | align(axis, min|center|max, val) — align bbox face/center."),
+    ("on|place_on", "part | on(base, gap=0) — stack part flush on base top."),
+    ("align_z0", "part | align_z0(z=0) — move bbox min Z to z."),
+    ("mat|material", "part | mat(name, color=(r,g,b[,a]), metallic=0.1, roughness=0.5, alpha=, faces=) — sRGB PBR material."),
+    ("slot|material_slot", "part | slot(name, faces=) — deterministic glTF primitive/material slot split."),
+    ("color", "part | color(r, g, b) — quick sRGB base color."),
+    ("vcolor", "part | vcolor(r, g, b, a=1, faces=) — linear COLOR_0 vertex attribute."),
+    ("vattr", "part | vattr(\"_NAME\", val, kind=vec3|vec4|normal, faces=) — custom glTF vertex attribute."),
+    ("smooth_normals", "part | smooth_normals(attr=\"_OUTLINE_NORMAL\") — welded smooth normal attr."),
+    ("volume_normals", "part | volume_normals(center=, radius=, attr=\"_VOLUME_NORMAL\") — ellipsoid proxy normal attr."),
+    ("transfer_normals", "part | transfer_normals(proxy, blend=1, attr=, faces=) — BVH normal transfer."),
+    ("project_uv", "part | project_uv(mode=\"planar\"|\"cylindrical\"|\"box\", axis=\"z\", bounds=, uv_rect=, channel=0, faces=)"),
+    ("oct_normals|pack_oct_normals", "part | oct_normals(src=\"_OUTLINE_NORMAL\", range=\"01\"|\"snorm\") — octahedral TEXCOORD_1 pack."),
+    ("unwrap|uv", "part | unwrap(angle=45, margin=0.01) — LSCM conformal UV unwrap."),
+    ("bake|bake_texture", "part | bake(size=512) — shared PNG PBR baseColorTexture atlas bake."),
+    ("shade|paint", "part | shade(mode, color=, accent=, freq=2.2, warp=1.3, edge_accent=, moss=, metallic=, roughness=)"),
+    ("moss", "part | moss(color=, min_normal_z=0.55, blend=0.18, noise=0.16, seed=1)"),
+    ("hull", "hull(pts|mesh|count=, r=, jitter=0.28, flat_bottom=true, seed=1) — convex hull."),
+    ("on_hull", "on_hull(az, el, out=0, center=, radius=, crown_volume=0, top_lift=0) — ellipsoid anchor point."),
+    ("on_hull_normal", "on_hull_normal(az, el, center=, radius=, crown_volume=0, top_lift=0) — analytic unit normal."),
+    ("branches", "branches(length=, d=, levels=, children=, min_d=, seed=) — closed tapered branch tree."),
+    ("tips", "tips(tree) — terminal branch Frames."),
+    ("tufts", "tufts(shape=\"cone\"|\"pad\", blades=, lobes=, h=, w=, seed=) — grass/foliage tufts."),
+    ("subdivide", "part | subdivide(step) — midpoint max-edge subdivision."),
+    ("displace", "part | displace(field, amp=0.1, step=, fade=, pin_bottom=true) — noise displacement."),
+    ("scatter", "target | scatter(count=24, min_dist=0, seed=1) — Poisson-ish surface Frames."),
+    ("filter", "frames | filter(min_normal_z=, max_normal_z=, min_z=, max_z=, limit=) — filter Frames."),
+    ("snap", "prop | snap(target, at=, offset=0, upright=1, z_min=) — snap prop or points onto surface."),
+    ("place", "prop | place(frames, offset=0, upright=0, scale_var=0, union=false, seed=1) — instance/place on Frames."),
+    ("merge", "merge([parts...], union=false) — combine parts (union=false sets socket-organic intent)."),
+    ("phyllotaxis", "phyllotaxis(count, r=, h=, z0=0, dome=, seed=1) — golden-angle spiral Frames."),
+    ("vary", "vary(base, spread, index, seed=1) — deterministic per-index scalar variation."),
+    ("units|unit", "units(mm|cm|m|in) — sets scene modeling unit (default mm; .glb always exports meters)."),
+    ("intent", "intent(\"press-fit\"|\"snap-fit\"|\"thread\", with=part) — suppresses expected fit interference."),
+    ("clearance", "clearance(a, b) — signed minimum distance (>0 gap, 0 flush, <0 penetration) with witness coords."),
+    ("connected", "connected(target=\"scene\", tol=1e-3) — true if target forms one connected contact/topology graph."),
+    ("grounded", "grounded(target=\"scene\", z=0, tol=1e-3) — true if target rests flush on z plane without floating/sinking."),
+    ("wall_around_hole", "wall_around_hole(part, selector=\"\", at=) — min radial wall thickness around cylindrical bores/insert tags."),
+    ("section", "section(part, z=0) — planar Z cross-section loop count, area, and perimeter."),
+    ("def", "def name(a, b=default) = expr — lexical macro definition."),
+    ("range", "range(stop) | range(start, stop, step=1) — integer sequence for list comprehensions."),
+];
+
+/// Compact single-symbol documentation lookup (lower token cost than full/topic specs).
+pub fn spec_symbol(op: &str) -> Option<&'static str> {
+    let key = op.trim().trim_end_matches("()").to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    for &(aliases, doc) in SYMBOL_SPECS {
+        if aliases.split('|').any(|a| a == key) {
+            return Some(doc);
+        }
+    }
+    None
+}
 
 /// Progressive on-demand Tier-1 domain specs (paid 0 tokens unless requested!).
 pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
@@ -142,7 +251,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Curves, Sketch Holes, Pleated Revolve & 3D Loft:\n\
              - `bezier([(x,y,z),...], segs=24)` -> returns 3D path list for `tube()`, `sweep()`, `deform(\"curve\")`\n\
              - `nurbs([(x,y,z),...], degree=3, segs=32, weights=)` -> clamped Cox-de Boor NURBS 3D path\n\
-             - `extrude2d(outer, z0, z1, holes=[[(x,y),...], ...])` -> watertight extrusion with inner holes (no booleans)\n\
+             - `fillet2d([(x,y)|(x,y,r),...], r=0.0, closed=true, segs=8)` -> per-corner 2D fillets (closed or open polylines) with proportional edge clamping & duplicate-contour cleanup\n\
+             - `extrude2d(outer, z0, z1, holes=[[(x,y),...], ...], plane=\"xy\"|\"xz\"|\"yz\")` -> watertight extrusion with inner holes, semantic cap/side tag remapping (`top`/`bottom`, `front`/`back`, `left`/`right`), and balanced ear-clipped caps\n\
              - `revolve([(r,z),...], segs=32, elliptic=(1.0,1.0), pleats=0, depth=0.0, phase=0.0)` -> `x=r_eff*ex*cos(t)`, `y=r_eff*ey*sin(t)`, `r_eff=r*(1+depth*cos(pleats*t+phase))` (`|depth|<0.85`, pole closure at `r=0`, warns if `segs<2*pleats`)\n\
              - `loft3d(sections, segs=24, closed=false, subdiv=0, sharp_corners=false, crease_angle=35.0)` -> accepts framed 2D sections `[(Frame, [(u,v),...]), ...]` or `[((ox,oy,oz), (tx,ty,tz), [(u,v),...]), ...]` (parallel-transport aligned) OR explicit 3D closed polygon loops `[[(x,y,z),...], ...]` (minimum-twist cyclic resampling, Catmull-Rom ring subdivision when `subdiv>0`, watertight ear-clipped caps or closed loop). When `sharp_corners=true`, vertices whose exterior turning angle >= `crease_angle` deg are pinned, remaining `segs` are allocated proportionally across spans (Largest-Remainder), corners align deterministically across sections, and longitudinal sharp edges receive split normals.\n\
              - `sweep(profile2d, path3d, scale_end=1.0, twist=0.0, closed=false)` -> tapered/twisted 3D rail sweep\n\
@@ -172,13 +282,14 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         ),
         "scene" => Ok(
             "Forma-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\
-             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes or composites all public parts for `.png` (`--scene --render`) and `.svg` previews.\n\
+             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes in physical meters (`1 mm = 0.001 m`, `units(m)` = `1.0x`), rejecting non-finite `f32` values prior to serialization. `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v,...)`, and `mat_extras(k=v,...)` are preserved across `inst()` and `--quantize`; `component(...)` nests sub-assemblies accurately.\n\
              - `--view <quad|iso|front|right|top|back|left|bottom>` selects single-view or 2x2 studio PNG framing (isometric PNG matches SVG `ISOMETRIC 3/4` orientation).\n\
              - `mat(name, color=(r,g,b)|(r,g,b,a), alpha=, faces=, ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), emits `alphaMode: BLEND` when `alpha < 1`, deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters. `material_slot(name, faces=)` (alias `slot`) splits glTF `primitives[]` deterministically in `BTreeMap` order without clobbering PBR values."
         ),
         "print" | "dfm" => Ok(
             "Forma-Pipe // Units & 3D-Printing DFM Gate:\n\
              - `units(mm|cm|m|in)` — set scene length unit (default `mm`). `.3mf` and `.step` emit matching units; `.glb` scales to glTF 2.0 meters.\n\
+             - `assert <expr> [, \"label\"]` checks `clearance(a,b)` (signed gap/penetration), `connected(target=\"scene\")`, `grounded(target=\"scene\", z=0, tol=1e-3)`, and `wall_around_hole(part, selector=\"\", at=)` (exit `2` CLI / `isError: true` MCP with witness coords).\n\
              - `intent(\"press-fit\"|\"snap-fit\"|\"thread\", with=part)` — declare fit/engagement intent on a part or scene so `check`/`lint` suppresses expected pairwise interference.\n\
              - CLI: `forma check|lint` or `forma eval --print-check [--unit mm|cm|m|in] [--min-wall 0.8] [--max-overhang 45] [--bed WxDxH]` checks wall thickness, bed-contact/overhangs, floating islands, axial weak-section bottlenecks, and concave stress risers.\n\
              - MCP: `inspect(print_check=true)` runs DFM checks; `export(path, unit=...)` overrides export unit."
@@ -192,7 +303,13 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `strand` & `on_hull`: `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` builds watertight ribbons, hair locks, and tapered horns; `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` and `on_hull_normal(...)` place & orient strands flush on an ellipsoid (Z-up, `-Y` front `az=0`, `+X` right `az=+90`, `+Z` crown `el=+90`; smoothstep over `el=20..70` deg)\n\
              - Spatial Shading & GLB Texture Bake: `shade(mode='steel'|'wood'|'bronze'|'stone'|'strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, edge_accent=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + shared PNG baseColorTexture preserving per-material PBR."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: hardsurface, nature, deform, curves, uv, remesh, scene, print)")),
+        other => {
+            if let Some(sym) = spec_symbol(other) {
+                Ok(sym)
+            } else {
+                Err(format!("unknown spec topic or symbol '{other}' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"))
+            }
+        }
     }
 }
 

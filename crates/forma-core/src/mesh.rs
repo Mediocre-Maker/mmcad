@@ -8,6 +8,64 @@ use std::collections::BTreeMap;
 
 pub type LineageId = u64;
 
+/// Lightweight JSON-compatible metadata value stored in sorted flat vectors
+/// to avoid `serde_json::Value` and `BTreeMap` monomorphization bloat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtraVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<ExtraVal>),
+}
+
+pub type ExtrasMap = Vec<(String, ExtraVal)>;
+pub type SocketMap = Vec<(String, SocketAnchor)>;
+
+#[inline]
+pub fn extras_get<'a>(map: &'a ExtrasMap, key: &str) -> Option<&'a ExtraVal> {
+    map.binary_search_by(|(k, _)| k.as_str().cmp(key))
+        .ok()
+        .map(|i| &map[i].1)
+}
+
+#[inline]
+pub fn extras_insert(map: &mut ExtrasMap, key: String, val: ExtraVal) {
+    match map.binary_search_by(|(k, _)| k.as_str().cmp(key.as_str())) {
+        Ok(i) => map[i].1 = val,
+        Err(i) => map.insert(i, (key, val)),
+    }
+}
+
+#[inline]
+pub fn extras_insert_if_absent(map: &mut ExtrasMap, key: &str, val: &ExtraVal) {
+    if let Err(i) = map.binary_search_by(|(k, _)| k.as_str().cmp(key)) {
+        map.insert(i, (key.to_string(), val.clone()));
+    }
+}
+
+#[inline]
+pub fn extras_extend(map: &mut ExtrasMap, src: &[(String, ExtraVal)]) {
+    for (k, v) in src {
+        extras_insert(map, k.clone(), v.clone());
+    }
+}
+
+#[inline]
+pub fn sockets_insert(map: &mut SocketMap, name: String, sock: SocketAnchor) {
+    match map.binary_search_by(|(k, _)| k.as_str().cmp(name.as_str())) {
+        Ok(i) => map[i].1 = sock,
+        Err(i) => map.insert(i, (name, sock)),
+    }
+}
+
+#[inline]
+pub fn sockets_insert_if_absent(map: &mut SocketMap, name: &str, sock: &SocketAnchor) {
+    if let Err(i) = map.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+        map.insert(i, (name.to_string(), sock.clone()));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
@@ -16,6 +74,8 @@ pub struct Material {
     pub roughness: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shader: Option<crate::bake::SpatialShader>,
+    #[serde(skip)]
+    pub extras: ExtrasMap,
 }
 
 impl Default for Material {
@@ -26,8 +86,17 @@ impl Default for Material {
             metallic: 0.1,
             roughness: 0.55,
             shader: None,
+            extras: Vec::new(),
         }
     }
+}
+
+/// Named local socket / marker anchor carried on a mesh and emitted as a glTF child node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SocketAnchor {
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    pub extras: ExtrasMap,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +112,40 @@ pub struct CustomAttr {
     /// Per-face-corner values (`corners.len() == faces.len()`, `corners[fi].len() == faces[fi].verts.len()`).
     /// For `Vec3`/`Normal3`, `[3]` is `0.0`.
     pub corners: Vec<Vec<[f32; 4]>>,
+}
+
+pub(crate) fn empty_custom_attrs_like(
+    src: &BTreeMap<String, CustomAttr>,
+    cap: usize,
+) -> BTreeMap<String, CustomAttr> {
+    let mut out = BTreeMap::new();
+    for (k, a) in src {
+        out.insert(
+            k.clone(),
+            CustomAttr {
+                kind: a.kind,
+                corners: Vec::with_capacity(cap),
+            },
+        );
+    }
+    out
+}
+
+pub(crate) fn empty_custom_attrs_keys(
+    keys: &[(String, CustomAttrKind)],
+    cap: usize,
+) -> BTreeMap<String, CustomAttr> {
+    let mut out = BTreeMap::new();
+    for (k, kind) in keys {
+        out.insert(
+            k.clone(),
+            CustomAttr {
+                kind: *kind,
+                corners: Vec::with_capacity(cap),
+            },
+        );
+    }
+    out
 }
 
 /// Validate a glTF 2.0 custom vertex attribute semantic name (leading `_`, uppercase ASCII / digits / `_`).
@@ -164,6 +267,10 @@ pub struct Face {
     pub slot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<[f32; 4]>,
+    #[serde(default, skip_serializing)]
+    pub part_group: u16,
+    #[serde(default, skip_serializing)]
+    pub weighted_flag: u8,
 }
 
 /// Encode an optional crease-angle threshold in degrees for compact per-face storage.
@@ -200,6 +307,8 @@ impl Face {
             normals: Vec::new(),
             slot: None,
             colors: Vec::new(),
+            part_group: 0,
+            weighted_flag: 0,
         }
     }
 
@@ -259,6 +368,12 @@ pub struct PolyMesh {
     pub baked_texture: Option<crate::bake::BakedTexture>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_attrs: BTreeMap<String, CustomAttr>,
+    #[serde(skip)]
+    pub pivot: Option<Vec3>,
+    #[serde(skip)]
+    pub node_extras: ExtrasMap,
+    #[serde(skip)]
+    pub sockets: SocketMap,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sharp_edges: Vec<(usize, usize)>,
     #[serde(default, skip_serializing)]
@@ -289,6 +404,9 @@ impl PolyMesh {
             tip_frames: Vec::new(),
             baked_texture: None,
             custom_attrs: BTreeMap::new(),
+            pivot: None,
+            node_extras: Vec::new(),
+            sockets: Vec::new(),
             sharp_edges: Vec::new(),
             inverted_shell: false,
             allow_overlap: false,
@@ -774,8 +892,11 @@ impl PolyMesh {
         self.smooth_angle_deg = clamped;
         self.weighted_normals = weighted && clamped.is_some();
         let code = encode_crease_angle(clamped);
+        let wflag = if self.weighted_normals { 2 } else { 1 };
         for f in &mut self.faces {
             f.crease_encode = code;
+            f.weighted_flag = wflag;
+            f.part_group = 0;
         }
     }
 
@@ -785,6 +906,7 @@ impl PolyMesh {
         self.weighted_normals = false;
         for f in &mut self.faces {
             f.crease_encode = 1;
+            f.weighted_flag = 1;
             f.normals.clear();
         }
     }
@@ -853,10 +975,19 @@ impl PolyMesh {
                 })
             })
             .collect();
-        let face_area: Vec<f64> = if self.weighted_normals {
-            (0..nf).map(|fi| self.face_area(fi).max(1e-12)).collect()
-        } else {
-            vec![1.0; nf]
+        let face_area: Vec<f64> = {
+            let need_area = self.weighted_normals || self.faces.iter().any(|f| f.weighted_flag == 2);
+            if need_area {
+                (0..nf)
+                    .map(|fi| {
+                        let wf = self.faces[fi].weighted_flag;
+                        let is_w = wf == 2 || (wf == 0 && self.weighted_normals);
+                        if is_w { self.face_area(fi).max(1e-12) } else { 1.0 }
+                    })
+                    .collect()
+            } else {
+                vec![1.0; nf]
+            }
         };
 
         let (welded_pos, v_to_w) = self.welded_position_map(1e-8);
@@ -885,13 +1016,39 @@ impl PolyMesh {
             }
         }
 
-        for (wi, corners) in w_corners.iter().enumerate() {
-            let m = corners.len();
+        let face_cent: Vec<Vec3> = (0..nf)
+            .map(|fi| {
+                let c = self.face_centroid(fi);
+                Vec3::new(
+                    crate::det_math::canon_f64(c.x),
+                    crate::det_math::canon_f64(c.y),
+                    crate::det_math::canon_f64(c.z),
+                )
+            })
+            .collect();
+        for (wi, corners_raw) in w_corners.iter().enumerate() {
+            let m = corners_raw.len();
             if m <= 1 {
                 continue;
             }
+            // Sort incident corners purely by geometric key so part/face ordering never shifts tie-breaking.
+            let mut corners: SmallVec<[(usize, usize); 8]> = corners_raw.clone();
+            corners.sort_unstable_by(|&(fa, ca), &(fb, cb)| {
+                let na = face_n[fa];
+                let nb = face_n[fb];
+                let pa = face_cent[fa];
+                let pb = face_cent[fb];
+                na.x.to_bits()
+                    .cmp(&nb.x.to_bits())
+                    .then_with(|| na.y.to_bits().cmp(&nb.y.to_bits()))
+                    .then_with(|| na.z.to_bits().cmp(&nb.z.to_bits()))
+                    .then_with(|| pa.x.to_bits().cmp(&pb.x.to_bits()))
+                    .then_with(|| pa.y.to_bits().cmp(&pb.y.to_bits()))
+                    .then_with(|| pa.z.to_bits().cmp(&pb.z.to_bits()))
+                    .then_with(|| ca.cmp(&cb))
+            });
             let mut weights: SmallVec<[f64; 8]> = SmallVec::with_capacity(m);
-            for &(fi, ci) in corners {
+            for &(fi, ci) in &corners {
                 let fv = &self.faces[fi].verts;
                 let k = fv.len();
                 let mut w = face_area[fi];
@@ -914,7 +1071,7 @@ impl PolyMesh {
                 fan_comp.resize(m, 0);
             } else {
                 let mut inc_edges: SmallVec<[(usize, usize); 8]> = SmallVec::with_capacity(m);
-                for &(fi, ci) in corners {
+                for &(fi, ci) in &corners {
                     let fv = &self.faces[fi].verts;
                     let k = fv.len();
                     let wp = if k >= 2 { v_to_w[fv[(ci + k - 1) % k]] } else { wi };
@@ -963,6 +1120,7 @@ impl PolyMesh {
                 let (fi_a, _) = corners[idx];
                 let na = face_n[fi_a];
                 let fc_a = fan_comp[idx];
+                let pg_a = self.faces[fi_a].part_group;
                 let Some(cos_a) = face_cos[fi_a] else {
                     groups.push(SmallVec::from_slice(&[idx]));
                     continue;
@@ -974,6 +1132,9 @@ impl PolyMesh {
                             return false;
                         }
                         let (fi_b, _) = corners[b_idx];
+                        if self.faces[fi_b].part_group != pg_a {
+                            return false;
+                        }
                         let Some(cos_b) = face_cos[fi_b] else {
                             return false;
                         };
@@ -991,11 +1152,22 @@ impl PolyMesh {
                 }
             }
 
+            let mut terms: SmallVec<[Vec3; 8]> = SmallVec::new();
             for grp in &groups {
-                let mut acc = Vec3::ZERO;
+                terms.clear();
                 for &idx in grp {
                     let (fi, _) = corners[idx];
-                    acc += face_n[fi] * weights[idx];
+                    terms.push(face_n[fi] * weights[idx]);
+                }
+                terms.sort_unstable_by(|a, b| {
+                    a.y.to_bits()
+                        .cmp(&b.y.to_bits())
+                        .then_with(|| a.z.to_bits().cmp(&b.z.to_bits()))
+                        .then_with(|| a.x.to_bits().cmp(&b.x.to_bits()))
+                });
+                let mut acc = Vec3::ZERO;
+                for t in &terms {
+                    acc += *t;
                 }
                 let raw_n = if acc.len_sq() > 1e-14 {
                     acc.normalized()
@@ -1131,17 +1303,18 @@ impl PolyMesh {
         bb
     }
 
-    /// Newell's method for robust polygon normal.
+    /// Newell's method for robust polygon normal (origin-shifted for far-origin invariance).
     pub fn face_normal(&self, fi: usize) -> Vec3 {
         let fv = &self.faces[fi].verts;
         let n = fv.len();
         if n < 3 {
             return Vec3::ZERO;
         }
+        let p0 = self.verts[fv[0]];
         let mut norm = Vec3::ZERO;
         for i in 0..n {
-            let a = self.verts[fv[i]];
-            let b = self.verts[fv[(i + 1) % n]];
+            let a = self.verts[fv[i]] - p0;
+            let b = self.verts[fv[(i + 1) % n]] - p0;
             norm.x += (a.y - b.y) * (a.z + b.z);
             norm.y += (a.z - b.z) * (a.x + b.x);
             norm.z += (a.x - b.x) * (a.y + b.y);
@@ -1249,7 +1422,8 @@ impl PolyMesh {
         while poly.len() > 3 && guard > 0 {
             guard -= 1;
             let m = poly.len();
-            let mut clipped = false;
+            let mut best_idx: Option<usize> = None;
+            let mut best_q = -1.0f64;
             for i in 0..m {
                 let prev = poly[(i + m - 1) % m];
                 let curr = poly[i];
@@ -1273,13 +1447,26 @@ impl PolyMesh {
                     }
                 }
                 if !any_inside {
-                    out.push([prev, curr, next]);
-                    poly.remove(i);
-                    clipped = true;
-                    break;
+                    let perim2 = (b.0 - a.0).powi(2)
+                        + (b.1 - a.1).powi(2)
+                        + (c.0 - b.0).powi(2)
+                        + (c.1 - b.1).powi(2)
+                        + (a.0 - c.0).powi(2)
+                        + (a.1 - c.1).powi(2);
+                    let q = crate::det_math::canon_f64(cross / perim2.max(1e-30));
+                    if q > best_q {
+                        best_q = q;
+                        best_idx = Some(i);
+                    }
                 }
             }
-            if !clipped {
+            if let Some(i) = best_idx {
+                let prev = poly[(i + m - 1) % m];
+                let curr = poly[i];
+                let next = poly[(i + 1) % m];
+                out.push([prev, curr, next]);
+                poly.remove(i);
+            } else {
                 // Fallback fan if polygon is slightly non-planar
                 for i in 1..(poly.len() - 1) {
                     out.push([poly[0], poly[i], poly[i + 1]]);
@@ -1310,19 +1497,7 @@ impl PolyMesh {
             out.imported_split_edges = self.imported_split_edges;
         }
         out.next_lineage = self.next_lineage;
-        let mut custom_out: BTreeMap<String, CustomAttr> = self
-            .custom_attrs
-            .iter()
-            .map(|(k, a)| {
-                (
-                    k.clone(),
-                    CustomAttr {
-                        kind: a.kind,
-                        corners: Vec::new(),
-                    },
-                )
-            })
-            .collect();
+        let mut custom_out = empty_custom_attrs_like(&self.custom_attrs, 0);
         for (fi, f) in self.faces.iter().enumerate() {
             let has_uvs = f.uvs.len() == f.verts.len();
             let has_uvs2 = f.uvs2.len() == f.verts.len();
@@ -1379,6 +1554,12 @@ impl PolyMesh {
         for tf in &mut self.tip_frames {
             tf.translate(delta);
         }
+        if let Some(ref mut p) = self.pivot {
+            *p = *p + delta;
+        }
+        for (_, sock) in &mut self.sockets {
+            sock.position = sock.position + delta;
+        }
     }
 
     pub fn scale(&mut self, s: Vec3) {
@@ -1389,6 +1570,16 @@ impl PolyMesh {
         }
         for tf in &mut self.tip_frames {
             tf.scale_nonuniform(s);
+        }
+        if let Some(ref mut p) = self.pivot {
+            p.x *= s.x;
+            p.y *= s.y;
+            p.z *= s.z;
+        }
+        for (_, sock) in &mut self.sockets {
+            sock.position.x *= s.x;
+            sock.position.y *= s.y;
+            sock.position.z *= s.z;
         }
         // Transform stored explicit shading normals and custom normal attributes via inverse-transpose
         let inv_x = if s.x.abs() > 1e-12 { 1.0 / s.x } else { 1.0 };
@@ -1441,6 +1632,13 @@ impl PolyMesh {
         }
         for tf in &mut self.tip_frames {
             tf.rotate_deg(rx, ry, rz);
+        }
+        if let Some(ref mut p) = self.pivot {
+            *p = p.rotate_euler_xyz_deg(rx, ry, rz);
+        }
+        for (_, sock) in &mut self.sockets {
+            sock.position = sock.position.rotate_euler_xyz_deg(rx, ry, rz);
+            sock.rotation_deg = sock.rotation_deg + Vec3::new(rx, ry, rz);
         }
         let rad_x = crate::det_math::to_radians(rx);
         let rad_y = crate::det_math::to_radians(ry);
@@ -1504,12 +1702,14 @@ impl PolyMesh {
     }
 
     pub fn signed_volume(&self) -> f64 {
+        let bb = self.aabb();
+        let p0 = if bb.is_valid() { bb.center() } else { Vec3::ZERO };
         let mut vol6 = 0.0;
         for fi in 0..self.faces.len() {
             for [a, b, c] in self.triangulate_face(fi) {
-                let va = self.verts[a];
-                let vb = self.verts[b];
-                let vc = self.verts[c];
+                let va = self.verts[a] - p0;
+                let vb = self.verts[b] - p0;
+                let vc = self.verts[c] - p0;
                 vol6 += va.dot(vb.cross(vc));
             }
         }
@@ -1540,18 +1740,7 @@ impl PolyMesh {
         let (new_verts, remap) = weld_positions_table(&self.verts, tol);
         self.verts = new_verts;
         let orig_attrs = std::mem::take(&mut self.custom_attrs);
-        let mut new_attrs: BTreeMap<String, CustomAttr> = orig_attrs
-            .iter()
-            .map(|(k, a)| {
-                (
-                    k.clone(),
-                    CustomAttr {
-                        kind: a.kind,
-                        corners: Vec::with_capacity(self.faces.len()),
-                    },
-                )
-            })
-            .collect();
+        let mut new_attrs = empty_custom_attrs_like(&orig_attrs, self.faces.len());
         let mut clean_faces: Vec<Face> = Vec::with_capacity(self.faces.len());
         for (orig_fi, mut f) in self.faces.drain(..).enumerate() {
             let mut dedup: SmallVec<[usize; 4]> = SmallVec::new();
@@ -1684,6 +1873,11 @@ impl PolyMesh {
 
     /// Merge another mesh's geometry, materials, and crease settings into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
+        let self_had_faces = !self.faces.is_empty();
+        let self_max_pg = self.faces.iter().map(|f| f.part_group).max().unwrap_or(0);
+        let pg_offset = if self_had_faces { self_max_pg.saturating_add(1) } else { 0 };
+        let self_wflag = if self.weighted_normals { 2u8 } else { 1u8 };
+        let other_wflag = if other.weighted_normals { 2u8 } else { 1u8 };
         if self.faces.is_empty() && self.smooth_angle_deg.is_none() && other.smooth_angle_deg.is_some() {
             self.smooth_angle_deg = other.smooth_angle_deg;
             self.weighted_normals = other.weighted_normals;
@@ -1694,10 +1888,10 @@ impl PolyMesh {
                     if f.crease_encode == 0 {
                         f.crease_encode = code;
                     }
+                    if f.weighted_flag == 0 {
+                        f.weighted_flag = self_wflag;
+                    }
                 }
-            }
-            if other.weighted_normals {
-                self.weighted_normals = true;
             }
         }
 
@@ -1879,8 +2073,21 @@ impl PolyMesh {
             if nf.crease_encode == 0 && other_default_code != 0 {
                 nf.crease_encode = other_default_code;
             }
+            if nf.weighted_flag == 0 {
+                nf.weighted_flag = other_wflag;
+            }
+            nf.part_group = nf.part_group.saturating_add(pg_offset);
             nf.lineage = self.alloc_lineage();
             self.faces.push(nf);
+        }
+        if !self_had_faces && self.pivot.is_none() {
+            self.pivot = other.pivot;
+        }
+        for (k, v) in &other.node_extras {
+            extras_insert_if_absent(&mut self.node_extras, k, v);
+        }
+        for (k, v) in &other.sockets {
+            sockets_insert_if_absent(&mut self.sockets, k, v);
         }
         self.baked_texture = None;
         self.inverted_shell |= other.inverted_shell;

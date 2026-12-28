@@ -114,13 +114,342 @@ pub fn eval_nurbs_3d(ctrl: &[Vec3], weights: Option<&[f64]>, degree: usize, segs
 
 pub(crate) fn poly_area_2d(pts: &[(f64, f64)]) -> f64 {
     let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let (x0_ref, y0_ref) = pts[0];
     let mut a = 0.0;
     for i in 0..n {
-        let (x0, y0) = pts[i];
-        let (x1, y1) = pts[(i + 1) % n];
+        let (x0, y0) = (pts[i].0 - x0_ref, pts[i].1 - y0_ref);
+        let (x1, y1) = (pts[(i + 1) % n].0 - x0_ref, pts[(i + 1) % n].1 - y0_ref);
         a += x0 * y1 - x1 * y0;
     }
     0.5 * a
+}
+
+/// Remove consecutive near-coincident duplicate points and zero-width fold-back spikes/segments.
+pub fn clean_contour_2d(pts: &[(f64, f64)], closed: bool) -> Result<Vec<(f64, f64)>, String> {
+    if pts.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+        return Err("2D contour contains non-finite coordinates".into());
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if pts.len() < min_pts {
+        return Err(format!("2D contour requires at least {min_pts} points"));
+    }
+    let scale = poly_scale_2d(pts);
+    let tol = (1e-7 * scale).max(1e-9);
+    let dist = |a: (f64, f64), b: (f64, f64)| crate::det_math::hypot(b.0 - a.0, b.1 - a.1);
+
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if let Some(&last) = out.last() {
+            if dist(last, p) <= tol {
+                continue;
+            }
+        }
+        // Collapse zero-width backtrack spike A -> B -> A into A
+        if out.len() >= 2 && dist(out[out.len() - 2], p) <= tol {
+            out.pop();
+            continue;
+        }
+        out.push(p);
+    }
+    if closed {
+        while out.len() >= 2 && dist(*out.last().unwrap(), out[0]) <= tol {
+            out.pop();
+        }
+        // Collapse wrap-around backtrack spikes across the closing seam
+        let mut changed = true;
+        while changed && out.len() >= 3 {
+            changed = false;
+            if dist(*out.last().unwrap(), out[1]) <= tol {
+                out.remove(0);
+                changed = true;
+            } else if dist(out[out.len() - 2], out[0]) <= tol {
+                out.pop();
+                changed = true;
+            }
+        }
+    }
+    if out.len() < min_pts {
+        return Err(format!(
+            "2D contour requires at least {min_pts} distinct points after duplicate cleanup (got {})",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Apply per-corner circular 2D fillets to a closed polygon or open polyline with
+/// proportional adjacent-edge clamping so overlapping radii never invert segments.
+pub fn fillet_contour_2d(
+    pts_in: &[(f64, f64, f64)],
+    closed: bool,
+    arc_segs: usize,
+) -> Result<Vec<(f64, f64)>, String> {
+    if pts_in
+        .iter()
+        .any(|&(x, y, r)| !x.is_finite() || !y.is_finite() || !r.is_finite() || r < 0.0)
+    {
+        return Err("fillet2d requires finite (x, y, r) points with r >= 0".into());
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if pts_in.len() < min_pts {
+        return Err(format!("fillet2d requires at least {min_pts} points"));
+    }
+    let mut xy_raw: Vec<(f64, f64)> = Vec::with_capacity(pts_in.len());
+    for &(x, y, _) in pts_in {
+        xy_raw.push((x, y));
+    }
+    let scale = poly_scale_2d(&xy_raw);
+    let tol = (1e-7 * scale).max(1e-9);
+    let dist = |a: (f64, f64), b: (f64, f64)| crate::det_math::hypot(b.0 - a.0, b.1 - a.1);
+
+    let mut pts: Vec<(f64, f64, f64)> = Vec::with_capacity(pts_in.len());
+    for &(x, y, r) in pts_in {
+        if let Some(last) = pts.last_mut() {
+            if dist((last.0, last.1), (x, y)) <= tol {
+                last.2 = last.2.max(r);
+                continue;
+            }
+        }
+        if pts.len() >= 2 && dist((pts[pts.len() - 2].0, pts[pts.len() - 2].1), (x, y)) <= tol {
+            let r_prev = pts.pop().unwrap().2;
+            pts.last_mut().unwrap().2 = pts.last().unwrap().2.max(r.max(r_prev));
+            continue;
+        }
+        pts.push((x, y, r));
+    }
+    if closed {
+        while pts.len() >= 2 && dist((pts.last().unwrap().0, pts.last().unwrap().1), (pts[0].0, pts[0].1)) <= tol {
+            let r_tail = pts.pop().unwrap().2;
+            pts[0].2 = pts[0].2.max(r_tail);
+        }
+    }
+    let n = pts.len();
+    if n < min_pts {
+        return Err(format!("fillet2d requires at least {min_pts} distinct points after cleanup"));
+    }
+    if !closed && n == 2 {
+        return Ok(vec![(pts[0].0, pts[0].1), (pts[1].0, pts[1].1)]);
+    }
+
+    let n_edges = if closed { n } else { n - 1 };
+    let mut edge_len = vec![0.0f64; n_edges];
+    for e in 0..n_edges {
+        let a = pts[e];
+        let b = pts[(e + 1) % n];
+        edge_len[e] = dist((a.0, a.1), (b.0, b.1));
+    }
+
+    let mut trim = vec![0.0f64; n];
+    let mut rad = vec![0.0f64; n];
+    let mut u_prev_v = vec![(0.0f64, 0.0f64); n];
+    let mut u_next_v = vec![(0.0f64, 0.0f64); n];
+    let mut has_arc = vec![false; n];
+    let pi = std::f64::consts::PI;
+
+    for i in 0..n {
+        if !closed && (i == 0 || i + 1 == n) {
+            continue;
+        }
+        let r = pts[i].2;
+        if r <= 1e-12 {
+            continue;
+        }
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        let lp = dist((curr.0, curr.1), (prev.0, prev.1));
+        let ln = dist((curr.0, curr.1), (next.0, next.1));
+        if lp <= tol || ln <= tol {
+            continue;
+        }
+        let up = ((prev.0 - curr.0) / lp, (prev.1 - curr.1) / lp);
+        let un = ((next.0 - curr.0) / ln, (next.1 - curr.1) / ln);
+        let theta = crate::det_math::acos((up.0 * un.0 + up.1 * un.1).clamp(-1.0, 1.0));
+        if theta <= 1e-5 || (pi - theta) <= 1e-5 {
+            continue;
+        }
+        let tan_half = crate::det_math::tan(0.5 * theta);
+        if tan_half <= 1e-12 {
+            continue;
+        }
+        trim[i] = r / tan_half;
+        rad[i] = r;
+        u_prev_v[i] = up;
+        u_next_v[i] = un;
+        has_arc[i] = true;
+    }
+
+    // Proportional adjacent-edge clamping: each edge scales competing trims so t_a + t_b <= L_e.
+    let mut edge_scale = vec![1.0f64; n_edges];
+    for e in 0..n_edges {
+        let a = e;
+        let b = (e + 1) % n;
+        let sum_t = trim[a] + trim[b];
+        if sum_t > edge_len[e] && sum_t > 1e-15 {
+            edge_scale[e] = edge_len[e] / sum_t;
+        }
+    }
+
+    let segs = arc_segs.clamp(1, 128);
+    let dedup_tol = (1e-8 * scale).max(1e-10);
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(n * (segs + 1));
+    let push_pt = |out: &mut Vec<(f64, f64)>, p: (f64, f64)| {
+        if let Some(&last) = out.last() {
+            if dist(last, p) <= dedup_tol {
+                return;
+            }
+        }
+        out.push(p);
+    };
+
+    for i in 0..n {
+        if !has_arc[i] {
+            push_pt(&mut out, (pts[i].0, pts[i].1));
+            continue;
+        }
+        let e_in = if i == 0 { n - 1 } else { i - 1 };
+        let e_out = i;
+        let alpha = 1.0f64.min(edge_scale[e_in]).min(edge_scale[e_out]);
+        let ti = trim[i] * alpha;
+        let ri = rad[i] * alpha;
+        if ti <= dedup_tol || ri <= dedup_tol {
+            push_pt(&mut out, (pts[i].0, pts[i].1));
+            continue;
+        }
+        let up = u_prev_v[i];
+        let un = u_next_v[i];
+        let p = (pts[i].0, pts[i].1);
+        let t1 = (p.0 + up.0 * ti, p.1 + up.1 * ti);
+        let t2 = (p.0 + un.0 * ti, p.1 + un.1 * ti);
+        let bis = (up.0 + un.0, up.1 + un.1);
+        let bl = crate::det_math::hypot(bis.0, bis.1);
+        if bl <= 1e-12 {
+            push_pt(&mut out, p);
+            continue;
+        }
+        let c_dist = crate::det_math::hypot(ri, ti);
+        let cx = p.0 + (bis.0 / bl) * c_dist;
+        let cy = p.1 + (bis.1 / bl) * c_dist;
+        let a0 = crate::det_math::atan2(t1.1 - cy, t1.0 - cx);
+        let a1 = crate::det_math::atan2(t2.1 - cy, t2.0 - cx);
+        let mut da = a1 - a0;
+        while da > pi {
+            da -= 2.0 * pi;
+        }
+        while da < -pi {
+            da += 2.0 * pi;
+        }
+        push_pt(&mut out, t1);
+        for s in 1..segs {
+            let ang = a0 + da * (s as f64) / (segs as f64);
+            let (sa, ca) = crate::det_math::sin_cos(ang);
+            push_pt(&mut out, (cx + ri * ca, cy + ri * sa));
+        }
+        push_pt(&mut out, t2);
+    }
+
+    if closed {
+        while out.len() >= 2 && dist(*out.last().unwrap(), out[0]) <= dedup_tol {
+            out.pop();
+        }
+    }
+    Ok(out)
+}
+
+/// Extrusion sketch plane selector (`"xy"`, `"xz"`, `"yz"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SketchPlane {
+    #[default]
+    Xy,
+    Xz,
+    Yz,
+}
+
+impl SketchPlane {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "xy" | "z" => Ok(Self::Xy),
+            "xz" | "y" => Ok(Self::Xz),
+            "yz" | "x" => Ok(Self::Yz),
+            other => Err(format!("unknown extrude2d plane '{other}' (use 'xy', 'xz', or 'yz')")),
+        }
+    }
+
+    #[inline]
+    pub fn map_3d(self, u: f64, v: f64, w: f64) -> Vec3 {
+        match self {
+            Self::Xy => Vec3::new(u, v, w),
+            Self::Xz => Vec3::new(u, w, v),
+            Self::Yz => Vec3::new(w, u, v),
+        }
+    }
+
+    #[inline]
+    pub fn cap_tags(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Xy => ("bottom", "top"),
+            Self::Xz => ("front", "back"),
+            Self::Yz => ("left", "right"),
+        }
+    }
+}
+
+/// Remap an XY-authored extruded mesh onto `plane` (`xz` or `yz`) with outward winding and semantic tags.
+pub fn remap_mesh_plane(mesh: &mut PolyMesh, plane: SketchPlane) {
+    if plane == SketchPlane::Xy {
+        return;
+    }
+    for v in &mut mesh.verts {
+        *v = plane.map_3d(v.x, v.y, v.z);
+    }
+    if plane == SketchPlane::Xz {
+        mesh.flip_winding();
+    }
+    let (lo_tag, hi_tag) = plane.cap_tags();
+    for fi in 0..mesh.faces.len() {
+        let mut new_tags = SmallVec::<[String; 2]>::new();
+        for t in &mesh.faces[fi].tags {
+            match t.as_str() {
+                "bottom" => new_tags.push(lo_tag.to_string()),
+                "top" => new_tags.push(hi_tag.to_string()),
+                other => {
+                    if !new_tags.iter().any(|x| x == other) {
+                        new_tags.push(other.to_string());
+                    }
+                }
+            }
+        }
+        if new_tags.iter().any(|t| t == "side") {
+            if let Some(ct) = cardinal_tag_for_normal(mesh.face_normal(fi)) {
+                if !new_tags.iter().any(|x| x == ct) {
+                    new_tags.push(ct.to_string());
+                }
+            }
+        }
+        mesh.faces[fi].tags = new_tags;
+    }
+    mesh.ensure_outward_winding();
+}
+
+fn cardinal_tag_for_normal(n: Vec3) -> Option<&'static str> {
+    if n.z > 0.7 {
+        Some("top")
+    } else if n.z < -0.7 {
+        Some("bottom")
+    } else if n.y < -0.7 {
+        Some("front")
+    } else if n.y > 0.7 {
+        Some("back")
+    } else if n.x < -0.7 {
+        Some("left")
+    } else if n.x > 0.7 {
+        Some("right")
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -317,7 +646,8 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
     while rem.len() > 3 && guard > 0 {
         guard -= 1;
         let m = rem.len();
-        let mut clipped = false;
+        let mut best_i: Option<usize> = None;
+        let mut best_q = -1.0f64;
         for i in 0..m {
             let ip = rem[(i + m - 1) % m];
             let ic = rem[i];
@@ -325,7 +655,8 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
             let a = poly[ip];
             let b = poly[ic];
             let c = poly[inx];
-            if cross2d(a, b, c) <= eps_cross {
+            let cr = cross2d(a, b, c);
+            if cr <= eps_cross {
                 continue;
             }
             let mut has_inside = false;
@@ -334,7 +665,6 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
                     continue;
                 }
                 let pk = poly[k];
-                // Ignore bridge duplicate coordinates
                 if (pk.0 - a.0).abs() < eps_dup && (pk.1 - a.1).abs() < eps_dup {
                     continue;
                 }
@@ -350,32 +680,45 @@ fn ear_clip_2d(poly: &[(f64, f64)], indices: &[usize]) -> Vec<[usize; 3]> {
                 }
             }
             if !has_inside {
-                if indices[ip] != indices[ic] && indices[ic] != indices[inx] && indices[inx] != indices[ip] {
-                    tris.push([indices[ip], indices[ic], indices[inx]]);
+                let perim2 = (b.0 - a.0).powi(2)
+                    + (b.1 - a.1).powi(2)
+                    + (c.0 - b.0).powi(2)
+                    + (c.1 - b.1).powi(2)
+                    + (a.0 - c.0).powi(2)
+                    + (a.1 - c.1).powi(2);
+                let q = crate::det_math::canon_f64(cr / perim2.max(1e-30));
+                if q > best_q {
+                    best_q = q;
+                    best_i = Some(i);
                 }
-                rem.remove(i);
-                clipped = true;
-                break;
             }
         }
-        if !clipped {
-            // Degenerate/collinear fallback: clip best positive-area corner
-            let mut best_i = 0usize;
-            let mut best_a = -1e30;
-            for i in 0..m {
-                let a = cross2d(poly[rem[(i + m - 1) % m]], poly[rem[i]], poly[rem[(i + 1) % m]]);
-                if a > best_a {
-                    best_a = a;
-                    best_i = i;
-                }
-            }
-            let ip = rem[(best_i + m - 1) % m];
-            let ic = rem[best_i];
-            let inx = rem[(best_i + 1) % m];
+        if let Some(i) = best_i {
+            let ip = rem[(i + m - 1) % m];
+            let ic = rem[i];
+            let inx = rem[(i + 1) % m];
             if indices[ip] != indices[ic] && indices[ic] != indices[inx] && indices[inx] != indices[ip] {
                 tris.push([indices[ip], indices[ic], indices[inx]]);
             }
-            rem.remove(best_i);
+            rem.remove(i);
+        } else {
+            // Degenerate/collinear fallback: clip best positive-area corner
+            let mut fb_i = 0usize;
+            let mut fb_a = -1e30;
+            for i in 0..m {
+                let a = cross2d(poly[rem[(i + m - 1) % m]], poly[rem[i]], poly[rem[(i + 1) % m]]);
+                if a > fb_a {
+                    fb_a = a;
+                    fb_i = i;
+                }
+            }
+            let ip = rem[(fb_i + m - 1) % m];
+            let ic = rem[fb_i];
+            let inx = rem[(fb_i + 1) % m];
+            if indices[ip] != indices[ic] && indices[ic] != indices[inx] && indices[inx] != indices[ip] {
+                tris.push([indices[ip], indices[ic], indices[inx]]);
+            }
+            rem.remove(fb_i);
         }
     }
     if rem.len() == 3 {
@@ -486,25 +829,21 @@ pub(crate) fn triangulate_planar_loops_with_holes(
     let scale = poly_scale_2d(outer);
     let eps_cross = 1e-11 * scale * scale;
 
-    // Sort holes descending by rightmost X vertex
-    let mut hole_order: Vec<(usize, usize, f64)> = holes
-        .iter()
-        .enumerate()
-        .map(|(hi, h)| {
-            let (best_j, best_x) = h
-                .iter()
-                .enumerate()
-                .max_by(|a, b| {
-                    a.1 .0
-                        .total_cmp(&b.1 .0)
-                        .then_with(|| a.1 .1.total_cmp(&b.1 .1))
-                        .then_with(|| a.0.cmp(&b.0))
-                })
-                .map(|(j, p)| (j, p.0))
-                .unwrap();
-            (hi, best_j, best_x)
-        })
-        .collect();
+    let mut hole_order: Vec<(usize, usize, f64)> = Vec::with_capacity(holes.len());
+    for (hi, h) in holes.iter().enumerate() {
+        let mut best_j = 0usize;
+        let mut best_x = f64::NEG_INFINITY;
+        let mut best_y = f64::NEG_INFINITY;
+        for (j, p) in h.iter().enumerate() {
+            let ord = p.0.total_cmp(&best_x).then_with(|| p.1.total_cmp(&best_y));
+            if ord.is_gt() || (ord.is_eq() && j > best_j) {
+                best_j = j;
+                best_x = p.0;
+                best_y = p.1;
+            }
+        }
+        hole_order.push((hi, best_j, best_x));
+    }
     for i in 1..hole_order.len() {
         let mut j = i;
         while j > 0 {
@@ -590,65 +929,69 @@ pub(crate) fn triangulate_planar_loops_with_holes(
         stitched_ids = new_ids;
     }
 
-    ear_clip_2d(&stitched_pts, &stitched_ids)
+    let mut local_tris = ear_clip_2d(&stitched_pts, &(0..stitched_pts.len()).collect::<Vec<_>>());
+    // Remap triangles to unique canonical 2D loop vertex IDs so Lawson flipping eliminates bridge slivers.
+    let mut uniq_pts: Vec<(f64, f64)> = Vec::with_capacity(outer.len() + holes.iter().map(|h| h.len()).sum::<usize>());
+    let mut uniq_ids: Vec<usize> = Vec::with_capacity(uniq_pts.capacity());
+    let mut map_id: Vec<usize> = Vec::with_capacity(stitched_ids.len());
+    for (pt, &oid) in stitched_pts.iter().zip(stitched_ids.iter()) {
+        if let Some(pos) = uniq_ids.iter().position(|&x| x == oid) {
+            map_id.push(pos);
+        } else {
+            let pos = uniq_ids.len();
+            uniq_pts.push(*pt);
+            uniq_ids.push(oid);
+            map_id.push(pos);
+        }
+    }
+    let mut canon_tris: Vec<[usize; 3]> = local_tris
+        .drain(..)
+        .filter_map(|[a, b, c]| {
+            let (ua, ub, uc) = (map_id[a], map_id[b], map_id[c]);
+            if ua != ub && ub != uc && uc != ua {
+                Some([ua, ub, uc])
+            } else {
+                None
+            }
+        })
+        .collect();
+    lawson_flip_2d(&uniq_pts, &mut canon_tris, scale);
+    canon_tris
+        .into_iter()
+        .map(|[a, b, c]| [uniq_ids[a], uniq_ids[b], uniq_ids[c]])
+        .collect()
 }
 
-/// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
-/// Uses mutual-visibility hole bridging (sorted by rightmost hole vertex) + ear-clipping triangulation.
-pub fn make_extrude_2d_with_holes(
+/// Extrude a 2D polygon with optional inner holes along the normal of `plane` (`xy`, `xz`, or `yz`).
+pub fn make_extrude_2d_on_plane(
     outer_in: &[(f64, f64)],
     holes_in: &[Vec<(f64, f64)>],
-    z0: f64,
-    z1: f64,
+    w0: f64,
+    w1: f64,
+    plane: SketchPlane,
     op_id: u32,
 ) -> Result<PolyMesh, String> {
-    if outer_in.len() < 3 {
-        return Err("extrude2d requires at least 3 outer polygon points".into());
-    }
-    if outer_in.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-        return Err("extrude2d outer polygon contains non-finite coordinates".into());
-    }
     if holes_in.len() > 32 {
         return Err("extrude2d exceeds maximum of 32 holes".into());
     }
-    if !z0.is_finite() || !z1.is_finite() {
-        return Err("extrude2d z0 and z1 must be finite".into());
+    if !w0.is_finite() || !w1.is_finite() {
+        return Err("extrude2d extrusion bounds must be finite".into());
     }
-    let (z_lo, z_hi) = if z0 <= z1 { (z0, z1) } else { (z1, z0) };
-    if (z_hi - z_lo).abs() <= 1e-9 {
+    let (w_lo, w_hi) = if w0 <= w1 { (w0, w1) } else { (w1, w0) };
+    if (w_hi - w_lo).abs() <= 1e-9 {
         return Err("extrude2d height must be non-zero".into());
     }
 
-    let check_loop = |pts: &[(f64, f64)], label: &str| -> Result<(), String> {
-        let n = pts.len();
-        for i in 0..n {
-            let (x0, y0) = pts[i];
-            let (x1, y1) = pts[(i + 1) % n];
-            if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
-                return Err(format!(
-                    "extrude2d {label} polygon contains duplicate consecutive or closing points"
-                ));
-            }
-        }
-        Ok(())
-    };
-    check_loop(outer_in, "outer")?;
-
-    let mut outer = outer_in.to_vec();
+    let mut outer = clean_contour_2d(outer_in, true)
+        .map_err(|e| format!("extrude2d outer {e}"))?;
     if poly_area_2d(&outer) < 0.0 {
         outer.reverse(); // CCW
     }
 
     let mut holes: Vec<Vec<(f64, f64)>> = Vec::with_capacity(holes_in.len());
     for h in holes_in {
-        if h.len() < 3 {
-            return Err("each hole polygon must have >= 3 points".into());
-        }
-        if h.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-            return Err("extrude2d hole polygon contains non-finite coordinates".into());
-        }
-        check_loop(h, "hole")?;
-        let mut hv = h.clone();
+        let mut hv = clean_contour_2d(h, true)
+            .map_err(|e| format!("extrude2d hole {e}"))?;
         if poly_area_2d(&hv) > 0.0 {
             hv.reverse(); // CW for inner holes
         }
@@ -657,51 +1000,74 @@ pub fn make_extrude_2d_with_holes(
 
     validate_extrude2d_contours(&outer, &holes)?;
 
-    // Add all bottom and top vertices directly to PolyMesh
     let mut m = PolyMesh::new();
-    let mut bot_loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
-    let mut top_loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
+    let mut lo_loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
+    let mut hi_loops: Vec<Vec<usize>> = Vec::with_capacity(1 + holes.len());
 
     let mut add_loop = |pts: &[(f64, f64)]| -> (Vec<usize>, Vec<usize>) {
         let mut bl = Vec::with_capacity(pts.len());
         let mut tl = Vec::with_capacity(pts.len());
-        for &(x, y) in pts {
-            bl.push(m.add_vert(Vec3::new(x, y, z_lo)));
-            tl.push(m.add_vert(Vec3::new(x, y, z_hi)));
+        for &(u, v) in pts {
+            bl.push(m.add_vert(plane.map_3d(u, v, w_lo)));
+            tl.push(m.add_vert(plane.map_3d(u, v, w_hi)));
         }
         (bl, tl)
     };
     let (ob, ot) = add_loop(&outer);
-    bot_loops.push(ob);
-    top_loops.push(ot);
+    lo_loops.push(ob);
+    hi_loops.push(ot);
     for h in &holes {
         let (hb, ht) = add_loop(h);
-        bot_loops.push(hb);
-        top_loops.push(ht);
+        lo_loops.push(hb);
+        hi_loops.push(ht);
     }
 
-    // Build side walls: outer (CCW -> outward) and inner holes (CW -> inward toward hole cavity!)
-    for (li, (bl, tl)) in bot_loops.iter().zip(top_loops.iter()).enumerate() {
+    // Build side walls; XZ permutation (u, w, v) has det=-1 so reverse quad winding.
+    let flip_xz = plane == SketchPlane::Xz;
+    for (li, (bl, tl)) in lo_loops.iter().zip(hi_loops.iter()).enumerate() {
         let k = bl.len();
-        let tag = if li == 0 { "side" } else { "hole" };
         for i in 0..k {
             let ni = (i + 1) % k;
-            m.add_face(smallvec![bl[i], bl[ni], tl[ni], tl[i]], op_id, Some(tag));
+            let quad = if flip_xz {
+                smallvec![bl[i], tl[i], tl[ni], bl[ni]]
+            } else {
+                smallvec![bl[i], bl[ni], tl[ni], tl[i]]
+            };
+            let fi = m.add_face(quad, op_id, Some(if li == 0 { "side" } else { "hole" }));
+            if li == 0 && plane != SketchPlane::Xy {
+                if let Some(ct) = cardinal_tag_for_normal(m.face_normal(fi)) {
+                    m.faces[fi].add_tag(ct);
+                }
+            }
         }
     }
 
-    // Triangulate top cap (CCW -> +Z) and bottom cap (CW -> -Z)
-    let top_tris = triangulate_planar_loops_with_holes(&outer, &top_loops[0], &holes, &top_loops[1..]);
-    let bot_tris = triangulate_planar_loops_with_holes(&outer, &bot_loops[0], &holes, &bot_loops[1..]);
-    for [a, b, c] in top_tris {
-        m.add_face(smallvec![a, b, c], op_id, Some("top"));
+    // Triangulate low and high caps with semantic plane tags and outward right-handed winding.
+    let (lo_tag, hi_tag) = plane.cap_tags();
+    let hi_tris = triangulate_planar_loops_with_holes(&outer, &hi_loops[0], &holes, &hi_loops[1..]);
+    let lo_tris = triangulate_planar_loops_with_holes(&outer, &lo_loops[0], &holes, &lo_loops[1..]);
+    for [a, b, c] in hi_tris {
+        let tri = if flip_xz { smallvec![a, c, b] } else { smallvec![a, b, c] };
+        m.add_face(tri, op_id, Some(hi_tag));
     }
-    for [a, b, c] in bot_tris {
-        m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
+    for [a, b, c] in lo_tris {
+        let tri = if flip_xz { smallvec![a, b, c] } else { smallvec![a, c, b] };
+        m.add_face(tri, op_id, Some(lo_tag));
     }
 
     m.ensure_outward_winding();
     Ok(m)
+}
+
+/// Extrude a 2D polygon with arbitrary inner holes along Z in `[z0, z1]` into a 100% watertight solid!
+pub fn make_extrude_2d_with_holes(
+    outer_in: &[(f64, f64)],
+    holes_in: &[Vec<(f64, f64)>],
+    z0: f64,
+    z1: f64,
+    op_id: u32,
+) -> Result<PolyMesh, String> {
+    make_extrude_2d_on_plane(outer_in, holes_in, z0, z1, SketchPlane::Xy, op_id)
 }
 
 /// Advanced 3D rail sweep supporting linear taper (`scale_end`) and progressive twist (`twist_deg`).
@@ -1465,23 +1831,16 @@ pub fn make_bevel_extrude_2d(
     }
     let h_edge = 0.5 * params.edge_thickness;
 
-    let n_in = pts_2d.len();
-    let mut area2 = 0.0;
-    for i in 0..n_in {
-        let (x0, y0) = pts_2d[i];
-        let (x1, y1) = pts_2d[(i + 1) % n_in];
-        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
-            return Err("bevel_extrude polygon contains duplicate consecutive or closing points".into());
-        }
-        area2 += x0 * y1 - x1 * y0;
-    }
+    let cleaned_poly = clean_contour_2d(pts_2d, true)
+        .map_err(|e| format!("bevel_extrude {e}"))?;
+    let area2 = poly_area_2d(&cleaned_poly) * 2.0;
     if !area2.is_finite() || area2.abs() <= 1e-12 {
         return Err("bevel_extrude requires a non-degenerate 2D polygon with positive area".into());
     }
     let orig_poly: Vec<(f64, f64)> = if area2 < 0.0 {
-        pts_2d.iter().rev().copied().collect()
+        cleaned_poly.into_iter().rev().collect()
     } else {
-        pts_2d.to_vec()
+        cleaned_poly
     };
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -2449,10 +2808,14 @@ pub enum Loft3dSectionInput {
 
 fn newell_normal_3d(pts: &[Vec3]) -> Vec3 {
     let n = pts.len();
+    if n < 3 {
+        return Vec3::ZERO;
+    }
+    let p0 = pts[0];
     let mut norm = Vec3::ZERO;
     for i in 0..n {
-        let a = pts[i];
-        let b = pts[(i + 1) % n];
+        let a = pts[i] - p0;
+        let b = pts[(i + 1) % n] - p0;
         norm.x += (a.y - b.y) * (a.z + b.z);
         norm.y += (a.z - b.z) * (a.x + b.x);
         norm.z += (a.x - b.x) * (a.y + b.y);
@@ -2614,13 +2977,13 @@ fn catmull_rom_ring_subdiv(rings: Vec<Vec<Vec3>>, closed: bool, subdiv: usize) -
         } else if idx < 0 {
             let mut r = Vec::with_capacity(segs);
             for j in 0..segs {
-                r.push(rings[0][j] * 2.0 - rings[1][j]);
+                r.push(rings[0][j] + (rings[0][j] - rings[1][j]));
             }
             r
         } else if idx >= n_rings as isize {
             let mut r = Vec::with_capacity(segs);
             for j in 0..segs {
-                r.push(rings[n_rings - 1][j] * 2.0 - rings[n_rings - 2][j]);
+                r.push(rings[n_rings - 1][j] + (rings[n_rings - 1][j] - rings[n_rings - 2][j]));
             }
             r
         } else {
@@ -2656,7 +3019,7 @@ fn catmull_rom_ring_subdiv(rings: Vec<Vec<Vec3>>, closed: bool, subdiv: usize) -
                     if d.abs() <= 1e-12 {
                         a
                     } else {
-                        a * ((tb - t) / d) + b * ((t - ta) / d)
+                        a + (b - a) * ((t - ta) / d)
                     }
                 };
                 let mut ring = Vec::with_capacity(segs);
@@ -3007,6 +3370,70 @@ pub fn make_loft3d_ex(
     }
     let segs_clamped = segs.clamp(3, 128);
     let subdiv = subdiv.min(16);
+
+    // Shift all 3D coordinates by their centroid so far-origin (>100m) lofting keeps full f64 precision.
+    let mut loft_sum = Vec3::ZERO;
+    let mut loft_cnt = 0usize;
+    for sec in sections {
+        match sec {
+            Loft3dSectionInput::Loop3d(pts) => {
+                for &p in pts {
+                    if p.is_finite() {
+                        loft_sum += p;
+                        loft_cnt += 1;
+                    }
+                }
+            }
+            Loft3dSectionInput::Framed2d { frame, .. } => {
+                if frame.origin.is_finite() {
+                    loft_sum += frame.origin;
+                    loft_cnt += 1;
+                }
+            }
+            Loft3dSectionInput::Tangent2d { origin, .. } => {
+                if origin.is_finite() {
+                    loft_sum += *origin;
+                    loft_cnt += 1;
+                }
+            }
+        }
+    }
+    let loft_origin = if loft_cnt > 0 {
+        loft_sum / (loft_cnt as f64)
+    } else {
+        Vec3::ZERO
+    };
+    let shifted_sections: Vec<Loft3dSectionInput> = sections
+        .iter()
+        .map(|s| match s {
+            Loft3dSectionInput::Loop3d(pts) => {
+                Loft3dSectionInput::Loop3d(pts.iter().map(|&p| p - loft_origin).collect())
+            }
+            Loft3dSectionInput::Framed2d {
+                frame,
+                explicit_roll,
+                profile,
+            } => {
+                let mut fr = *frame;
+                fr.origin = fr.origin - loft_origin;
+                Loft3dSectionInput::Framed2d {
+                    frame: fr,
+                    explicit_roll: *explicit_roll,
+                    profile: profile.clone(),
+                }
+            }
+            Loft3dSectionInput::Tangent2d {
+                origin,
+                tangent,
+                profile,
+            } => Loft3dSectionInput::Tangent2d {
+                origin: *origin - loft_origin,
+                tangent: *tangent,
+                profile: profile.clone(),
+            },
+        })
+        .collect();
+    let sections = shifted_sections.as_slice();
 
     let is_3d_mode = matches!(sections[0], Loft3dSectionInput::Loop3d(_));
     let mut rings_3d: Vec<Vec<Vec3>> = Vec::with_capacity(sections.len());
@@ -3463,6 +3890,11 @@ pub fn make_loft3d_ex(
         }
         m.sharp_edges.sort_unstable();
         m.sharp_edges.dedup();
+    }
+    if loft_origin.len_sq() > 0.0 {
+        for v in &mut m.verts {
+            *v = crate::nature::canon_vec3(*v + loft_origin);
+        }
     }
     Ok(m)
 }

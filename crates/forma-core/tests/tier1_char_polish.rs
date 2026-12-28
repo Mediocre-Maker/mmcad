@@ -606,6 +606,7 @@ fn test_project_uv_oct_normals_texcoord1_survival_and_material_slot() {
             metallic: 0.8,
             roughness: 0.3,
             shader: None,
+            extras: Vec::new(),
         },
         None,
     );

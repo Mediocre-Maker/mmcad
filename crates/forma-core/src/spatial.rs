@@ -626,3 +626,964 @@ pub fn place_on_mesh(mesh: &mut PolyMesh, base: &PolyMesh, gap: f64) {
         mesh.translate(Vec3::new(0.0, 0.0, (bb_base.max.z + gap) - bb_m.min.z));
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct SignedClearanceReport {
+    pub signed_distance: f64,
+    pub intersecting: bool,
+    pub penetrating: bool,
+    pub witness: [f64; 3],
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectedReport {
+    pub connected: bool,
+    pub components: usize,
+    pub min_gap: f64,
+    pub witness: [f64; 3],
+    pub closest_a: [f64; 3],
+    pub closest_b: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct GroundedReport {
+    pub grounded: bool,
+    pub z_plane: f64,
+    pub min_z: f64,
+    pub delta_z: f64,
+    pub witness: [f64; 3],
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HoleWallReport {
+    pub min_wall: f64,
+    pub holes_checked: usize,
+    pub witness: [f64; 3],
+    pub outer_hit: [f64; 3],
+}
+
+#[inline]
+fn point_to_tris_min_dist(bvh: &AabbBvh, tris: &[FastTri], p: Vec3) -> f64 {
+    let mut best_d2 = f64::INFINITY;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    if bvh.nodes.is_empty() {
+        return f64::INFINITY;
+    }
+    stack.push(0);
+    while let Some(ni) = stack.pop() {
+        let node = &bvh.nodes[ni as usize];
+        let pt_bb = Aabb { min: p, max: p };
+        if aabb_dist_sq(&node.aabb, &pt_bb) >= best_d2 {
+            continue;
+        }
+        if node.count > 0 {
+            let start = node.left as usize;
+            let end = start + node.count as usize;
+            for idx in start..end {
+                let ti = bvh.indices[idx] as usize;
+                let t = &tris[ti];
+                let q = closest_pt_on_tri(p, t.v[0], t.v[1], t.v[2]);
+                let d2 = (p - q).len_sq();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                }
+            }
+        } else {
+            let dl = aabb_dist_sq(&bvh.nodes[node.left as usize].aabb, &pt_bb);
+            let dr = aabb_dist_sq(&bvh.nodes[node.right as usize].aabb, &pt_bb);
+            if dl < dr {
+                if dr < best_d2 {
+                    stack.push(node.right);
+                }
+                if dl < best_d2 {
+                    stack.push(node.left);
+                }
+            } else {
+                if dl < best_d2 {
+                    stack.push(node.left);
+                }
+                if dr < best_d2 {
+                    stack.push(node.right);
+                }
+            }
+        }
+    }
+    best_d2.sqrt()
+}
+
+fn build_fast_tri_bvh(tris: &[FastTri]) -> AabbBvh {
+    let aabbs: Vec<Aabb> = tris.iter().map(|t| t.aabb).collect();
+    AabbBvh::build(&aabbs)
+}
+
+fn ray_tri_hit(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<(f64, Vec3)> {
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() < 1e-12 {
+        return None;
+    }
+    let f = 1.0 / a;
+    let s = origin - v0;
+    let u = f * s.dot(h);
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
+        return None;
+    }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < -1e-6 || u + v > 1.0 + 1e-6 {
+        return None;
+    }
+    let t = f * e2.dot(q);
+    if t <= 1e-7 {
+        return None;
+    }
+    let n = e1.cross(e2).normalized();
+    Some((t, n))
+}
+
+fn ray_cast_bvh(
+    bvh: &AabbBvh,
+    tris: &[FastTri],
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f64,
+    min_dot: f64,
+    skip_face: &[bool],
+    tri_face: &[usize],
+) -> Option<(f64, Vec3)> {
+    if bvh.nodes.is_empty() {
+        return None;
+    }
+    let inv_d = Vec3::new(
+        if dir.x.abs() > 1e-15 { 1.0 / dir.x } else { f64::INFINITY },
+        if dir.y.abs() > 1e-15 { 1.0 / dir.y } else { f64::INFINITY },
+        if dir.z.abs() > 1e-15 { 1.0 / dir.z } else { f64::INFINITY },
+    );
+    let mut best_t = max_t;
+    let mut hit_pt = Vec3::ZERO;
+    let mut found = false;
+    let mut stack: Vec<u32> = Vec::with_capacity(64);
+    stack.push(0);
+    while let Some(ni) = stack.pop() {
+        let node = &bvh.nodes[ni as usize];
+        let bb = &node.aabb;
+        let mut tmin = 0.0f64;
+        let mut tmax = best_t;
+        for ax in 0..3 {
+            let (o, d, inv, mn, mx) = match ax {
+                0 => (origin.x, dir.x, inv_d.x, bb.min.x, bb.max.x),
+                1 => (origin.y, dir.y, inv_d.y, bb.min.y, bb.max.y),
+                _ => (origin.z, dir.z, inv_d.z, bb.min.z, bb.max.z),
+            };
+            if d.abs() <= 1e-15 {
+                if o < mn - 1e-9 || o > mx + 1e-9 {
+                    tmin = f64::INFINITY;
+                    break;
+                }
+            } else {
+                let t1 = (mn - o) * inv;
+                let t2 = (mx - o) * inv;
+                let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+                tmin = tmin.max(lo);
+                tmax = tmax.min(hi);
+                if tmin > tmax + 1e-9 {
+                    tmin = f64::INFINITY;
+                    break;
+                }
+            }
+        }
+        if !tmin.is_finite() {
+            continue;
+        }
+        if node.count > 0 {
+            let start = node.left as usize;
+            let end = start + node.count as usize;
+            for idx in start..end {
+                let ti = bvh.indices[idx] as usize;
+                let fi = tri_face[ti];
+                if skip_face.get(fi).copied().unwrap_or(false) {
+                    continue;
+                }
+                let t = &tris[ti];
+                if let Some((dist, n)) = ray_tri_hit(origin, dir, t.v[0], t.v[1], t.v[2]) {
+                    if dist < best_t && n.dot(dir) > min_dot {
+                        best_t = dist;
+                        hit_pt = origin + dir * dist;
+                        found = true;
+                    }
+                }
+            }
+        } else {
+            stack.push(node.right);
+            stack.push(node.left);
+        }
+    }
+    if found { Some((best_t, hit_pt)) } else { None }
+}
+
+/// Signed clearance returning positive surface gap, `0.0` for flush contact, and negative
+/// maximum penetration depth when two solids strictly interpenetrate.
+pub fn signed_clearance(a: &PolyMesh, b: &PolyMesh) -> SignedClearanceReport {
+    let base = clearance(a, b);
+    if !base.intersecting {
+        let pa = Vec3::from_array(base.closest_a);
+        let pb = Vec3::from_array(base.closest_b);
+        return SignedClearanceReport {
+            signed_distance: base.min_distance,
+            intersecting: false,
+            penetrating: false,
+            witness: ((pa + pb) * 0.5).to_array(),
+            closest_a: base.closest_a,
+            closest_b: base.closest_b,
+        };
+    }
+    let bba = a.aabb();
+    let bbb = b.aabb();
+    let scale = bba.size().max(bbb.size()).len().max(1e-6);
+    let pen_tol = (1e-6 * scale).max(1e-8);
+    if !crate::dfm::meshes_strictly_interpenetrate(a, b, pen_tol) {
+        return SignedClearanceReport {
+            signed_distance: 0.0,
+            intersecting: true,
+            penetrating: false,
+            witness: base.closest_a,
+            closest_a: base.closest_a,
+            closest_b: base.closest_b,
+        };
+    }
+
+    let tris_a = mesh_tris(a);
+    let tris_b = mesh_tris(b);
+    let bvh_a = build_fast_tri_bvh(&tris_a);
+    let bvh_b = build_fast_tri_bvh(&tris_b);
+    let mut best_depth = 0.0f64;
+    let mut witness = Vec3::from_array(base.closest_a);
+
+    let mut check_samples = |src: &PolyMesh, other_tris: &[FastTri], other_bvh: &AabbBvh, other_bb: &Aabb| {
+        let mut try_pt = |p: Vec3| {
+            if other_bb.overlaps(&Aabb { min: p, max: p }, 0.0) && point_inside_tris(other_tris, p) {
+                let d = point_to_tris_min_dist(other_bvh, other_tris, p);
+                if d.is_finite() && d > best_depth {
+                    best_depth = d;
+                    witness = p;
+                }
+            }
+        };
+        for &v in &src.verts {
+            try_pt(v);
+        }
+        for fi in 0..src.faces.len() {
+            let fv = &src.faces[fi].verts;
+            if fv.len() >= 3 {
+                try_pt(src.face_centroid(fi));
+                for k in 0..fv.len() {
+                    let p0 = src.verts[fv[k]];
+                    let p1 = src.verts[fv[(k + 1) % fv.len()]];
+                    try_pt((p0 + p1) * 0.5);
+                }
+            }
+        }
+    };
+    check_samples(a, &tris_b, &bvh_b, &bbb);
+    check_samples(b, &tris_a, &bvh_a, &bba);
+
+    // Fallback: overlap-region center if purely thin-edge crossing left no vertex inside.
+    if best_depth <= 1e-12 {
+        let omin = bba.min.max(bbb.min);
+        let omax = bba.max.min(bbb.max);
+        let ext = (omax - omin).max(Vec3::ZERO);
+        best_depth = ext.x.min(ext.y).min(ext.z).max(pen_tol);
+        witness = (omin + omax) * 0.5;
+    }
+
+    SignedClearanceReport {
+        signed_distance: -best_depth,
+        intersecting: true,
+        penetrating: true,
+        witness: witness.to_array(),
+        closest_a: base.closest_a,
+        closest_b: base.closest_b,
+    }
+}
+
+/// Extract physical solid/open shells from a slice of meshes, skipping closed enclosed void cavities.
+fn extract_physical_shells(meshes: &[PolyMesh]) -> Vec<(PolyMesh, Aabb, Vec3)> {
+    let mut out = Vec::new();
+    for mesh in meshes {
+        if mesh.faces.is_empty() || mesh.verts.is_empty() {
+            continue;
+        }
+        let (nc, face_comp) = crate::invariants::face_components(mesh);
+        if nc <= 1 {
+            let bb = mesh.aabb();
+            if bb.is_valid() {
+                out.push((mesh.clone(), bb, bb.center()));
+            }
+            continue;
+        }
+        let mut comp_faces: Vec<Vec<usize>> = vec![Vec::new(); nc];
+        let mut comp_bbs = vec![Aabb::empty(); nc];
+        let mut comp_vol6 = vec![0.0f64; nc];
+        let mut comp_anchor: Vec<Option<Vec3>> = vec![None; nc];
+        for fi in 0..mesh.faces.len() {
+            let cid = face_comp[fi] as usize;
+            comp_faces[cid].push(fi);
+            for &vi in &mesh.faces[fi].verts {
+                comp_bbs[cid].include(mesh.verts[vi]);
+            }
+            if let Some(&v0_idx) = mesh.faces[fi].verts.first() {
+                let c_ref = *comp_anchor[cid].get_or_insert(mesh.verts[v0_idx]);
+                for [a, b, c] in mesh.triangulate_face(fi) {
+                    comp_vol6[cid] += (mesh.verts[a] - c_ref)
+                        .dot((mesh.verts[b] - c_ref).cross(mesh.verts[c] - c_ref));
+                }
+            }
+        }
+        for cid in 0..nc {
+            let bb = comp_bbs[cid];
+            if !bb.is_valid() || comp_faces[cid].is_empty() {
+                continue;
+            }
+            // Skip enclosed negative-volume void cavities inside a positive-volume outer shell.
+            if comp_vol6[cid] < 0.0 {
+                let enclosed = (0..nc).any(|o| {
+                    o != cid
+                        && comp_vol6[o] > -comp_vol6[cid]
+                        && comp_bbs[o].min.x <= bb.min.x + 1e-6
+                        && comp_bbs[o].max.x >= bb.max.x - 1e-6
+                        && comp_bbs[o].min.y <= bb.min.y + 1e-6
+                        && comp_bbs[o].max.y >= bb.max.y - 1e-6
+                        && comp_bbs[o].min.z <= bb.min.z + 1e-6
+                        && comp_bbs[o].max.z >= bb.max.z - 1e-6
+                });
+                if enclosed {
+                    continue;
+                }
+            }
+            let mut sub = PolyMesh::new();
+            let mut vmap = vec![usize::MAX; mesh.verts.len()];
+            let mut cent_sum = Vec3::ZERO;
+            let mut cent_cnt = 0usize;
+            for &fi in &comp_faces[cid] {
+                let f = &mesh.faces[fi];
+                let mut fvs = smallvec::SmallVec::<[usize; 4]>::with_capacity(f.verts.len());
+                for &vi in &f.verts {
+                    if vmap[vi] == usize::MAX {
+                        let p = mesh.verts[vi];
+                        vmap[vi] = sub.add_vert(p);
+                        cent_sum += p;
+                        cent_cnt += 1;
+                    }
+                    fvs.push(vmap[vi]);
+                }
+                sub.add_face_with_tags(fvs, f.op_id, Some(f.lineage), &f.tags);
+            }
+            let cent = if cent_cnt > 0 { cent_sum / (cent_cnt as f64) } else { bb.center() };
+            out.push((sub, bb, cent));
+        }
+    }
+    out
+}
+
+/// Verify that all physical shells across `meshes` form a single connected contact/overlap graph.
+pub fn check_connected(meshes: &[PolyMesh], tol: f64) -> Result<ConnectedReport, String> {
+    if !tol.is_finite() || tol < 0.0 {
+        return Err("connected: tol must be finite and >= 0".into());
+    }
+    let shells = extract_physical_shells(meshes);
+    let m = shells.len();
+    if m == 0 {
+        return Err("connected: target has no geometry".into());
+    }
+    if m == 1 {
+        return Ok(ConnectedReport {
+            connected: true,
+            components: 1,
+            min_gap: 0.0,
+            witness: shells[0].2.to_array(),
+            closest_a: shells[0].2.to_array(),
+            closest_b: shells[0].2.to_array(),
+        });
+    }
+
+    let mut parent: Vec<u32> = (0..m as u32).collect();
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if !shells[i].1.overlaps(&shells[j].1, tol) {
+                continue;
+            }
+            if clearance(&shells[i].0, &shells[j].0).min_distance <= tol {
+                crate::invariants::dsu_union(&mut parent, i as u32, j as u32);
+            }
+        }
+    }
+
+    let mut roots: Vec<u32> = (0..m).map(|i| crate::invariants::dsu_find(&mut parent, i as u32)).collect();
+    let mut uniq_roots = roots.clone();
+    uniq_roots.sort_unstable();
+    uniq_roots.dedup();
+    let n_comp = uniq_roots.len();
+    if n_comp <= 1 {
+        return Ok(ConnectedReport {
+            connected: true,
+            components: 1,
+            min_gap: 0.0,
+            witness: shells[0].2.to_array(),
+            closest_a: shells[0].2.to_array(),
+            closest_b: shells[0].2.to_array(),
+        });
+    }
+
+    // Find closest gap between distinct clusters and report witness point on the detached cluster.
+    let mut best_gap = f64::INFINITY;
+    let mut best_a = shells[0].2.to_array();
+    let mut best_b = shells[1].2.to_array();
+    let mut witness = shells[1].2.to_array();
+    let first_root = roots[0];
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if roots[i] != roots[j] {
+                let rep = clearance(&shells[i].0, &shells[j].0);
+                if rep.min_distance < best_gap {
+                    best_gap = rep.min_distance;
+                    best_a = rep.closest_a;
+                    best_b = rep.closest_b;
+                    let detached = if roots[i] != first_root { i } else { j };
+                    witness = shells[detached].2.to_array();
+                }
+            }
+        }
+    }
+    let _ = &mut roots;
+    Ok(ConnectedReport {
+        connected: false,
+        components: n_comp,
+        min_gap: best_gap,
+        witness,
+        closest_a: best_a,
+        closest_b: best_b,
+    })
+}
+
+/// Verify that `meshes` sit flush on `Z = z_plane` within `tol` with no sinking or floating parts.
+pub fn check_grounded(meshes: &[PolyMesh], z_plane: f64, tol: f64) -> Result<GroundedReport, String> {
+    if !z_plane.is_finite() || !tol.is_finite() || tol < 0.0 {
+        return Err("grounded: z and tol must be finite with tol >= 0".into());
+    }
+    let shells = extract_physical_shells(meshes);
+    if shells.is_empty() {
+        return Err("grounded: target has no geometry".into());
+    }
+
+    let lowest_pt = |mesh: &PolyMesh| -> Vec3 {
+        let mut best = mesh.verts[0];
+        for &v in &mesh.verts {
+            if v.z < best.z
+                || (v.z == best.z && (v.x < best.x || (v.x == best.x && v.y < best.y)))
+            {
+                best = v;
+            }
+        }
+        best
+    };
+
+    let m = shells.len();
+    let mut global_min_z = f64::INFINITY;
+    let mut global_low = Vec3::ZERO;
+    let mut sunk_idx: Option<(usize, f64, Vec3)> = None;
+    let mut seated = vec![false; m];
+
+    for (i, (sh, bb, _)) in shells.iter().enumerate() {
+        let lp = lowest_pt(sh);
+        if bb.min.z < global_min_z {
+            global_min_z = bb.min.z;
+            global_low = lp;
+        }
+        if bb.min.z < z_plane - tol {
+            let dz = bb.min.z - z_plane;
+            if sunk_idx.as_ref().map_or(true, |x| dz < x.1) {
+                sunk_idx = Some((i, dz, lp));
+            }
+        } else if (bb.min.z - z_plane).abs() <= tol {
+            seated[i] = true;
+        }
+    }
+
+    if let Some((_, dz, lp)) = sunk_idx {
+        return Ok(GroundedReport {
+            grounded: false,
+            z_plane,
+            min_z: global_min_z,
+            delta_z: dz,
+            witness: lp.to_array(),
+            reason: format!("sunk below z={z_plane:.3} by {:.4}", -dz),
+        });
+    }
+
+    if !seated.iter().any(|&s| s) {
+        return Ok(GroundedReport {
+            grounded: false,
+            z_plane,
+            min_z: global_min_z,
+            delta_z: global_min_z - z_plane,
+            witness: global_low.to_array(),
+            reason: format!("floats above z={z_plane:.3} by {:.4}", global_min_z - z_plane),
+        });
+    }
+
+    // Transitively propagate seating through 3D contact/overlap.
+    let contact_tol = tol.max(1e-5);
+    loop {
+        let mut changed = false;
+        for i in 0..m {
+            if seated[i] {
+                continue;
+            }
+            for j in 0..m {
+                if !seated[j] || !shells[i].1.overlaps(&shells[j].1, contact_tol) {
+                    continue;
+                }
+                if clearance(&shells[i].0, &shells[j].0).min_distance <= contact_tol {
+                    seated[i] = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut worst_float: Option<(f64, Vec3)> = None;
+    for (i, (sh, bb, _)) in shells.iter().enumerate() {
+        if !seated[i] {
+            let dz = bb.min.z - z_plane;
+            let lp = lowest_pt(sh);
+            if worst_float.as_ref().map_or(true, |x| dz > x.0) {
+                worst_float = Some((dz, lp));
+            }
+        }
+    }
+    if let Some((dz, lp)) = worst_float {
+        return Ok(GroundedReport {
+            grounded: false,
+            z_plane,
+            min_z: global_min_z,
+            delta_z: dz,
+            witness: lp.to_array(),
+            reason: format!("unsupported shell floats above z={z_plane:.3} by {:.4}", dz),
+        });
+    }
+
+    Ok(GroundedReport {
+        grounded: true,
+        z_plane,
+        min_z: global_min_z,
+        delta_z: global_min_z - z_plane,
+        witness: global_low.to_array(),
+        reason: "ok".into(),
+    })
+}
+
+/// Smallest-eigenvalue unit eigenvector of a symmetric 3x3 matrix via cyclic Jacobi rotations.
+fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> Vec3 {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for _ in 0..24 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            p = 0;
+            q = 2;
+            max_off = a[0][2].abs();
+        }
+        if a[1][2].abs() > max_off {
+            p = 1;
+            q = 2;
+            max_off = a[1][2].abs();
+        }
+        if max_off < 1e-15 {
+            break;
+        }
+        let tau = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+            let vrp = v[r][p];
+            let vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+    let mut best = 0usize;
+    if a[1][1] < a[best][best] {
+        best = 1;
+    }
+    if a[2][2] < a[best][best] {
+        best = 2;
+    }
+    Vec3::new(v[0][best], v[1][best], v[2][best]).normalized()
+}
+
+/// Measure minimum radial wall thickness around cylindrical bores / heat-set insert holes.
+pub fn wall_around_hole(
+    mesh: &PolyMesh,
+    selector: Option<&str>,
+    near_pt: Option<Vec3>,
+) -> Result<HoleWallReport, String> {
+    let nf = mesh.faces.len();
+    if nf == 0 || mesh.verts.is_empty() {
+        return Err("wall_around_hole: part has no geometry".into());
+    }
+    let bb = mesh.aabb();
+    let scale = bb.size().len().max(1e-6);
+    let weld_tol = (1e-6 * scale).max(1e-9);
+    let (_, v_to_w) = mesh.welded_position_map(weld_tol);
+
+    let f_norm: Vec<Vec3> = (0..nf).map(|fi| mesh.face_normal(fi)).collect();
+    let f_cent: Vec<Vec3> = (0..nf).map(|fi| mesh.face_centroid(fi)).collect();
+    let f_area: Vec<f64> = (0..nf).map(|fi| mesh.face_area(fi)).collect();
+
+    // Build welded undirected edge -> incident face list to detect concave dihedral edges.
+    let mut he: Vec<(u64, usize)> = Vec::with_capacity(nf * 4);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let k = f.verts.len();
+        for i in 0..k {
+            let wu = v_to_w[f.verts[i]];
+            let wv = v_to_w[f.verts[(i + 1) % k]];
+            if wu == wv {
+                continue;
+            }
+            let ek = if wu < wv {
+                ((wu as u64) << 32) | (wv as u64)
+            } else {
+                ((wv as u64) << 32) | (wu as u64)
+            };
+            he.push((ek, fi));
+        }
+    }
+    crate::det_math::sort_u64_usize(&mut he);
+
+    let mut is_concave_face = vec![false; nf];
+    let mut concave_adj: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    let mut coplanar_adj: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    let mut idx = 0usize;
+    while idx < he.len() {
+        let ek = he[idx].0;
+        let mut end = idx + 1;
+        while end < he.len() && he[end].0 == ek {
+            end += 1;
+        }
+        if end - idx == 2 {
+            let f0 = he[idx].1;
+            let f1 = he[idx + 1].1;
+            let p0 = mesh.verts[mesh.faces[f0].verts[0]];
+            let ndot = f_norm[f0].dot(f_norm[f1]);
+            let dot_c = (f_cent[f1] - p0).dot(f_norm[f0]);
+            if dot_c > 1e-5 * scale && ndot < 0.9999 {
+                is_concave_face[f0] = true;
+                is_concave_face[f1] = true;
+                concave_adj[f0].push(f1);
+                concave_adj[f1].push(f0);
+            } else if ndot >= 0.9999 {
+                coplanar_adj[f0].push(f1);
+                coplanar_adj[f1].push(f0);
+            }
+        }
+        idx = end;
+    }
+
+    let sel_norm = selector
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_auto = sel_norm.is_empty()
+        || matches!(sel_norm.as_str(), "all" | "*" | "hole" | "holes" | "bore" | "bores" | "inner");
+    let mut cand_face = vec![false; nf];
+    if is_auto {
+        for fi in 0..nf {
+            if is_concave_face[fi] {
+                let has_tag = mesh.faces[fi]
+                    .tags
+                    .iter()
+                    .any(|t| t == "hole" || t == "bore");
+                if has_tag || sel_norm.is_empty() || sel_norm == "all" || sel_norm == "*" {
+                    cand_face[fi] = true;
+                }
+            }
+        }
+        // If explicit hole/bore tags weren't present, fall back to concave lateral faces.
+        if !cand_face.iter().any(|&b| b) {
+            for fi in 0..nf {
+                if is_concave_face[fi] {
+                    cand_face[fi] = true;
+                }
+            }
+        }
+    } else {
+        let parsed = crate::selector::FaceSelector::parse_simple(selector.unwrap_or(""))?;
+        for fi in parsed.select(mesh) {
+            if fi < nf {
+                cand_face[fi] = true;
+            }
+        }
+    }
+
+    // Group candidate faces into connected hole components (crossing both concave dihedral
+    // seams and coplanar diagonals inside triangulated cylinder quads).
+    let mut visited = vec![false; nf];
+    let mut hole_groups: Vec<Vec<usize>> = Vec::new();
+    for start in 0..nf {
+        if !cand_face[start] || visited[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut grp = Vec::new();
+        visited[start] = true;
+        while let Some(cur) = stack.pop() {
+            grp.push(cur);
+            for &nb in concave_adj[cur].iter().chain(coplanar_adj[cur].iter()) {
+                if cand_face[nb] && !visited[nb] {
+                    visited[nb] = true;
+                    stack.push(nb);
+                }
+            }
+        }
+        if grp.len() >= 3 {
+            hole_groups.push(grp);
+        }
+    }
+
+    if hole_groups.is_empty() {
+        let label = selector.unwrap_or("hole");
+        return Err(format!("wall_around_hole: no hole/bore faces matched selector '{label}'"));
+    }
+
+    // Fit bore axis per group and filter flat blind-hole caps (|n . axis| > 0.5).
+    struct BoreInfo {
+        faces: Vec<usize>,
+        axis: Vec3,
+        center: Vec3,
+        t_min: f64,
+        t_max: f64,
+    }
+    let fit_axis = |faces: &[usize]| -> (Vec3, Vec3, f64) {
+        let mut cov = [[0.0f64; 3]; 3];
+        let mut cent_sum = Vec3::ZERO;
+        let mut w_sum = 0.0f64;
+        for &fi in faces {
+            let n = f_norm[fi];
+            let w = f_area[fi].max(1e-12);
+            let na = [n.x, n.y, n.z];
+            for r in 0..3 {
+                for c in 0..3 {
+                    cov[r][c] += w * na[r] * na[c];
+                }
+            }
+            cent_sum += f_cent[fi] * w;
+            w_sum += w;
+        }
+        (smallest_eigenvector_3x3(cov), cent_sum, w_sum)
+    };
+    let mut bores: Vec<BoreInfo> = Vec::new();
+    for raw_faces in &hole_groups {
+        let (axis, _, _) = fit_axis(raw_faces);
+        let mut lat = Vec::new();
+        for &fi in raw_faces {
+            if f_norm[fi].dot(axis).abs() < 0.5 {
+                lat.push(fi);
+            }
+        }
+        if lat.len() < 3 {
+            continue;
+        }
+        // Re-fit axis on lateral faces only (eliminating blind-pocket floor bias).
+        let (axis2, cent_sum, w_sum) = fit_axis(&lat);
+        let mut c0 = if w_sum > 1e-15 { cent_sum / w_sum } else { f_cent[lat[0]] };
+        // Fit 2D circle center in the plane perpendicular to axis2 via Kasa least squares.
+        let u_ax = if axis2.x.abs() < 0.9 {
+            axis2.cross(Vec3::X).normalized()
+        } else {
+            axis2.cross(Vec3::Y).normalized()
+        };
+        let v_ax = axis2.cross(u_ax).normalized();
+        let mut suu = 0.0;
+        let mut suv = 0.0;
+        let mut svv = 0.0;
+        let mut sbu = 0.0;
+        let mut sbv = 0.0;
+        let mut pts_2d = Vec::new();
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+        for &fi in &lat {
+            for &vi in &mesh.faces[fi].verts {
+                let d = mesh.verts[vi] - c0;
+                let t = d.dot(axis2);
+                t_min = t_min.min(t);
+                t_max = t_max.max(t);
+                pts_2d.push((d.dot(u_ax), d.dot(v_ax)));
+            }
+        }
+        if !pts_2d.is_empty() {
+            let mut mean_u = 0.0;
+            let mut mean_v = 0.0;
+            for &(u, v) in &pts_2d {
+                mean_u += u;
+                mean_v += v;
+            }
+            mean_u /= pts_2d.len() as f64;
+            mean_v /= pts_2d.len() as f64;
+            for &(u0, v0) in &pts_2d {
+                let u = u0 - mean_u;
+                let v = v0 - mean_v;
+                let b = 0.5 * (u * u + v * v);
+                suu += u * u;
+                suv += u * v;
+                svv += v * v;
+                sbu += b * u;
+                sbv += b * v;
+            }
+            let det = suu * svv - suv * suv;
+            if det.abs() > 1e-12 {
+                let cu = (sbu * svv - sbv * suv) / det + mean_u;
+                let cv = (suu * sbv - suv * sbu) / det + mean_v;
+                c0 = c0 + u_ax * cu + v_ax * cv;
+            }
+        }
+        bores.push(BoreInfo {
+            faces: lat,
+            axis: axis2,
+            center: c0,
+            t_min,
+            t_max,
+        });
+    }
+    if bores.is_empty() {
+        return Err("wall_around_hole: matched faces did not form a cylindrical bore".into());
+    }
+    if let Some(target_p) = near_pt {
+        let mut best_i = 0usize;
+        let mut best_d = f64::INFINITY;
+        for (bi, b) in bores.iter().enumerate() {
+            let d = (b.center - target_p).len_sq();
+            if d < best_d {
+                best_d = d;
+                best_i = bi;
+            }
+        }
+        let chosen = bores.swap_remove(best_i);
+        bores = vec![chosen];
+    }
+
+    // Build triangle BVH once across the entire part.
+    let mut tris: Vec<FastTri> = Vec::with_capacity(nf * 2);
+    let mut tri_face: Vec<usize> = Vec::with_capacity(nf * 2);
+    for fi in 0..nf {
+        for [a, b, c] in mesh.triangulate_face(fi) {
+            let va = mesh.verts[a];
+            let vb = mesh.verts[b];
+            let vc = mesh.verts[c];
+            tris.push(FastTri {
+                v: [va, vb, vc],
+                aabb: Aabb {
+                    min: va.min(vb).min(vc),
+                    max: va.max(vb).max(vc),
+                },
+            });
+            tri_face.push(fi);
+        }
+    }
+    let bvh = build_fast_tri_bvh(&tris);
+    let max_t = scale * 2.0;
+
+    let mut best_wall = f64::INFINITY;
+    let mut best_witness = Vec3::ZERO;
+    let mut best_hit = Vec3::ZERO;
+    let mut checked = 0usize;
+
+    for bore in &bores {
+        let mut skip_face = vec![false; nf];
+        for &fi in &bore.faces {
+            skip_face[fi] = true;
+        }
+        let span = (bore.t_max - bore.t_min).max(0.0);
+        let inset = (1e-3 * span).min(1e-2 * scale);
+        let t_mid = 0.5 * (bore.t_min + bore.t_max);
+        let mut sample_pts: Vec<(Vec3, Vec3)> = Vec::new();
+        for &fi in &bore.faces {
+            let fc = f_cent[fi];
+            let rel_c = fc - bore.center;
+            let rad_c = rel_c - bore.axis * rel_c.dot(bore.axis);
+            if rad_c.len_sq() > 1e-16 {
+                sample_pts.push((fc, rad_c.normalized()));
+            }
+            for &vi in &mesh.faces[fi].verts {
+                let p = mesh.verts[vi];
+                let rel = p - bore.center;
+                let t_ax = rel.dot(bore.axis);
+                // Clamp axial coordinate slightly inside the bore so rays never graze top/bottom caps.
+                let t_clamped = if span > 2.0 * inset {
+                    t_ax.clamp(bore.t_min + inset, bore.t_max - inset)
+                } else {
+                    t_mid
+                };
+                let p_in = p + bore.axis * (t_clamped - t_ax);
+                let rad = rel - bore.axis * t_ax;
+                if rad.len_sq() > 1e-16 {
+                    sample_pts.push((p_in, rad.normalized()));
+                }
+            }
+        }
+        let mut bore_best = f64::INFINITY;
+        for (orig, dir) in sample_pts {
+            if let Some((dist, hit_p)) = ray_cast_bvh(&bvh, &tris, orig, dir, max_t, 1e-3, &skip_face, &tri_face) {
+                if dist < bore_best {
+                    bore_best = dist;
+                }
+                if dist < best_wall {
+                    best_wall = dist;
+                    best_witness = orig;
+                    best_hit = hit_p;
+                }
+            }
+        }
+        if bore_best.is_finite() {
+            checked += 1;
+        }
+    }
+
+    if !best_wall.is_finite() {
+        return Err("wall_around_hole: could not measure radial wall from bore to outer surface".into());
+    }
+    Ok(HoleWallReport {
+        min_wall: best_wall,
+        holes_checked: checked,
+        witness: best_witness.to_array(),
+        outer_hit: best_hit.to_array(),
+    })
+}

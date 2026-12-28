@@ -1906,11 +1906,7 @@ fn catmull_clark_step(mesh: &PolyMesh, crease_cos: Option<f64>, op_id: u32) -> P
     out.intents = mesh.intents.clone();
     out.tip_frames = mesh.tip_frames.clone();
     out.copy_flags_from(mesh);
-    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = mesh
-        .custom_attrs
-        .iter()
-        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-        .collect();
+    let mut out_attrs = crate::mesh::empty_custom_attrs_like(&mesh.custom_attrs, 0);
     out.verts.reserve(n_verts + n_faces + n_edges);
     out.faces.reserve(n_faces * 4);
 
@@ -2142,6 +2138,9 @@ pub fn shell_solid(
 ) -> Result<PolyMesh, String> {
     if !thickness.is_finite() || thickness <= 1e-9 {
         return Err("shell thickness must be positive".into());
+    }
+    if mesh.faces.is_empty() || mesh.verts.is_empty() {
+        return Ok(PolyMesh::new());
     }
     let bb = mesh.aabb();
     let sz = bb.size();
@@ -2519,10 +2518,7 @@ pub fn decimate_mesh_with_opts(
         out.copy_flags_from(mesh);
         out.intents = mesh.intents.clone();
         out.tip_frames = mesh.tip_frames.clone();
-        let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
-            .iter()
-            .map(|(k, kind)| (k.clone(), crate::mesh::CustomAttr { kind: *kind, corners: Vec::new() }))
-            .collect();
+        let mut out_attrs = crate::mesh::empty_custom_attrs_keys(&attr_keys, 0);
         let mut remap: Vec<Option<usize>> = vec![None; verts.len()];
         for (ti, wt) in tris.iter().enumerate() {
             if !alive_tri[ti] { continue; }

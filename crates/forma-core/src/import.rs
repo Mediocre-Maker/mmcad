@@ -581,7 +581,6 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
     }
 
     let mut out = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut mat_map: HashMap<usize, u16> = HashMap::new();
     #[cfg(not(target_arch = "wasm32"))]
     let is_forma_gen = gltf
@@ -605,6 +604,8 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
         let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
         let flip_winding = mat4_det3(&world_m) < 0.0;
+        // Scope vertex welding per leaf mesh instance so touching components never fuse.
+        let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
         for prim in prims {
             // Mode defaults to 4 (TRIANGLES)
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
@@ -689,7 +690,14 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
                     let slot = out.materials.len() as u16;
-                    out.materials.push(Material { name, color: col, metallic, roughness, shader: None });
+                    out.materials.push(Material {
+                        name,
+                        color: col,
+                        metallic,
+                        roughness,
+                        shader: None,
+                        extras: Vec::new(),
+                    });
                     mat_map.insert(mi, slot);
                     Some(slot)
                 });
@@ -1589,7 +1597,6 @@ fn emit_3mf_object(
     zip_bytes: &[u8],
     models: &mut HashMap<String, ThreeMfModel>,
     out: &mut PolyMesh,
-    weld: &mut HashMap<(i64, i64, i64), usize>,
 ) -> Result<(), String> {
     if depth > 64 {
         return Err("3MF component recursion exceeds depth limit".into());
@@ -1607,6 +1614,8 @@ fn emit_3mf_object(
 
     if !tris.is_empty() {
         let flip_winding = mat4_det3(&world_m) < 0.0;
+        // Scope vertex welding per leaf component mesh so touching siblings stay separate shells.
+        let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
         let mut local_v = Vec::with_capacity(verts.len());
         for &v in &verts {
             let p = mat4_transform_pt(&world_m, v) * unit_scale;
@@ -1648,7 +1657,6 @@ fn emit_3mf_object(
             zip_bytes,
             models,
             out,
-            weld,
         )?;
     }
     Ok(())
@@ -1671,10 +1679,27 @@ pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), 
     };
 
     let mut out = PolyMesh::new();
-    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
 
     if build_items.is_empty() {
+        // Only emit unreferenced root objects so nested component-in-component trees are not double-counted.
+        let mut referenced: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        if let Some(root_model) = models.get(&root_key) {
+            for obj in root_model.objects.values() {
+                for comp in &obj.components {
+                    let ck = comp
+                        .path
+                        .as_deref()
+                        .map(|p| normalize_zip_path(p).to_ascii_lowercase())
+                        .unwrap_or_else(|| root_key.clone());
+                    referenced.insert((ck, comp.object_id.clone()));
+                }
+            }
+        }
         for oid in &object_order {
+            if referenced.contains(&(root_key.clone(), oid.clone())) {
+                continue;
+            }
             emit_3mf_object(
                 &root_key,
                 oid,
@@ -1685,7 +1710,6 @@ pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), 
                 bytes,
                 &mut models,
                 &mut out,
-                &mut weld,
             )?;
         }
     } else {
@@ -1706,7 +1730,6 @@ pub fn read_3mf_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), 
                 bytes,
                 &mut models,
                 &mut out,
-                &mut weld,
             )?;
         }
     }

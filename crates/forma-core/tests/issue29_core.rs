@@ -254,7 +254,7 @@ fn test_sub_mm_bbox_relative_selectors_and_axis_case() {
 fn test_join_preserves_materials_uvs_crease_and_intents() {
     let mut a = make_box(2.0, 2.0, 2.0, 1);
     a.assign_material(
-        Material { name: "steel".into(), color: [0.5, 0.6, 0.7, 1.0], metallic: 0.9, roughness: 0.25, shader: None },
+        Material { name: "steel".into(), color: [0.5, 0.6, 0.7, 1.0], metallic: 0.9, roughness: 0.25, shader: None, extras: Vec::new() },
         None,
     );
     a.set_crease_angle(Some(35.0), true);
@@ -266,7 +266,7 @@ fn test_join_preserves_materials_uvs_crease_and_intents() {
     let mut b = make_sphere(1.2, 16, 10, 2);
     b.translate(Vec3::new(0.8, 0.0, 0.0)); // deliberately overlapping
     b.assign_material(
-        Material { name: "brass".into(), color: [0.85, 0.65, 0.2, 1.0], metallic: 0.95, roughness: 0.2, shader: None },
+        Material { name: "brass".into(), color: [0.85, 0.65, 0.2, 1.0], metallic: 0.95, roughness: 0.2, shader: None, extras: Vec::new() },
         None,
     );
     b.set_flat_normals();
@@ -306,24 +306,32 @@ fn test_anisotropic_and_mirrored_instance_glb_baking() {
         translation: Vec3::new(0.0, 0.0, 0.0),
         rotation_deg: Vec3::ZERO,
         scale: Vec3::new(1.0, 1.0, 1.0),
+        node_extras: Vec::new(),
+        extra_sockets: Vec::new(),
     }).unwrap();
     sc.set_instance("u2", InstanceSpec {
         proto: Arc::clone(&proto_arc),
         translation: Vec3::new(10.0, 0.0, 0.0),
         rotation_deg: Vec3::new(0.0, 0.0, 30.0),
         scale: Vec3::new(2.0, 2.0, 2.0),
+        node_extras: Vec::new(),
+        extra_sockets: Vec::new(),
     }).unwrap();
     sc.set_instance("aniso", InstanceSpec {
         proto: Arc::clone(&proto_arc),
         translation: Vec3::new(25.0, 0.0, 0.0),
         rotation_deg: Vec3::ZERO,
         scale: Vec3::new(3.0, 0.35, 1.0),
+        node_extras: Vec::new(),
+        extra_sockets: Vec::new(),
     }).unwrap();
     sc.set_instance("mirror", InstanceSpec {
         proto: Arc::clone(&proto_arc),
         translation: Vec3::new(40.0, 0.0, 0.0),
         rotation_deg: Vec3::ZERO,
         scale: Vec3::new(-1.0, 1.0, 1.0),
+        node_extras: Vec::new(),
+        extra_sockets: Vec::new(),
     }).unwrap();
 
     let (bytes, _) = sc.export_scene_glb_with_opts(true, LengthUnit::Mm, false).unwrap();

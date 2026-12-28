@@ -39,6 +39,8 @@ pub struct InstanceSpec {
     pub translation: Vec3,
     pub rotation_deg: Vec3,
     pub scale: Vec3,
+    pub node_extras: crate::mesh::ExtrasMap,
+    pub extra_sockets: crate::mesh::SocketMap,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +55,7 @@ struct PartEntry {
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PartEntry>>,
+    part_order: Vec<String>,
     consumed_in_bool: Vec<String>,
     scene_intents: Vec<String>,
     op_counter: u32,
@@ -65,6 +68,8 @@ pub struct Observation {
     pub elapsed_ms: f64,
     #[serde(default)]
     pub unit: LengthUnit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_part: Option<String>,
     pub parts: BTreeMap<String, MeshInvariants>,
     pub diff: String,
     pub warnings: Vec<String>,
@@ -74,6 +79,7 @@ pub struct Observation {
 #[derive(Debug, Clone)]
 pub struct Scene {
     parts: BTreeMap<String, Arc<PartEntry>>,
+    part_order: Vec<String>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
@@ -102,6 +108,7 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             parts: BTreeMap::new(),
+            part_order: Vec::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -180,10 +187,10 @@ impl Scene {
     }
 
     pub fn active_assembly_parts(&self) -> Vec<(&str, &PolyMesh)> {
-        self.parts
+        self.part_order
             .iter()
-            .filter(|(n, _)| !n.starts_with('_') && !self.consumed_in_bool.iter().any(|c| c == *n))
-            .map(|(n, e)| (n.as_str(), e.mesh.as_ref()))
+            .filter(|n| !n.starts_with('_') && !self.consumed_in_bool.iter().any(|c| c == *n))
+            .filter_map(|n| self.parts.get(n).map(|e| (n.as_str(), e.mesh.as_ref())))
             .collect()
     }
 
@@ -203,19 +210,27 @@ impl Scene {
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk,
     /// with an optional explicit `yup` override for `.glb` imports.
     pub fn load_asset_mesh_with_opts(&self, path_or_key: &str, yup: Option<bool>) -> Result<PolyMesh, String> {
-        if let Some((_, bytes)) = self.assets.iter().find(|(k, _)| k == path_or_key) {
+        let (mut mesh, detected_unit) = if let Some((_, bytes)) = self.assets.iter().find(|(k, _)| k == path_or_key) {
             let ext = Path::new(path_or_key)
                 .extension()
                 .and_then(|s| s.to_str())
                 .unwrap_or("glb");
-            return crate::import::import_mesh_bytes_with_opts(bytes, ext, yup);
+            crate::import::import_mesh_bytes_with_meta(bytes, ext, yup)?
+        } else {
+            if !self.allow_fs_import {
+                return Err(format!(
+                    "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+                ));
+            }
+            crate::import::import_mesh_with_meta(Path::new(path_or_key), yup)?
+        };
+        if let Some(src_unit) = detected_unit {
+            let factor = src_unit.to_mm() / self.unit.to_mm();
+            if factor.is_finite() && (factor - 1.0).abs() > 1e-12 {
+                mesh.scale(Vec3::splat(factor));
+            }
         }
-        if !self.allow_fs_import {
-            return Err(format!(
-                "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
-            ));
-        }
-        crate::import::import_mesh_with_opts(Path::new(path_or_key), yup)
+        Ok(mesh)
     }
 
     /// Load a mesh from attached in-memory assets or (if `allow_fs_import`) from disk.
@@ -349,24 +364,39 @@ impl Scene {
         quantize: bool,
     ) -> Result<(Vec<u8>, Vec<String>), SceneError> {
         let nodes: Vec<crate::export::SceneGlbNode<'_>> = self
-            .parts
+            .part_order
             .iter()
+            .filter_map(|name| self.parts.get(name).map(|entry| (name, entry)))
             .map(|(name, entry)| {
                 if let Some(ref spec) = entry.instance {
                     crate::export::SceneGlbNode {
                         name: name.as_str(),
-                        mesh: &spec.proto,
+                        mesh: spec.proto.as_ref(),
+                        mesh_id: Arc::as_ptr(&spec.proto) as usize,
                         translation: spec.translation.to_array(),
                         rotation_deg: spec.rotation_deg.to_array(),
                         scale: spec.scale.to_array(),
+                        node_extras: if spec.node_extras.is_empty() {
+                            None
+                        } else {
+                            Some(&spec.node_extras)
+                        },
+                        extra_sockets: if spec.extra_sockets.is_empty() {
+                            None
+                        } else {
+                            Some(&spec.extra_sockets)
+                        },
                     }
                 } else {
                     crate::export::SceneGlbNode {
                         name: name.as_str(),
-                        mesh: &entry.mesh,
+                        mesh: entry.mesh.as_ref(),
+                        mesh_id: Arc::as_ptr(&entry.mesh) as usize,
                         translation: [0.0, 0.0, 0.0],
                         rotation_deg: [0.0, 0.0, 0.0],
                         scale: [1.0, 1.0, 1.0],
+                        node_extras: None,
+                        extra_sockets: None,
                     }
                 }
             })
@@ -397,7 +427,11 @@ impl Scene {
     }
 
     pub fn part_names(&self) -> Vec<String> {
-        self.parts.keys().cloned().collect()
+        self.part_order
+            .iter()
+            .filter(|n| self.parts.contains_key(*n))
+            .cloned()
+            .collect()
     }
 
     fn part_list_str(&self) -> String {
@@ -418,6 +452,7 @@ impl Scene {
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
+            part_order: self.part_order.clone(),
             consumed_in_bool: self.consumed_in_bool.clone(),
             scene_intents: self.scene_intents.clone(),
             op_counter: self.op_counter,
@@ -438,6 +473,7 @@ impl Scene {
             name.to_string(),
             SceneSnapshot {
                 parts: self.parts.clone(),
+                part_order: self.part_order.clone(),
                 consumed_in_bool: self.consumed_in_bool.clone(),
                 scene_intents: self.scene_intents.clone(),
                 op_counter: self.op_counter,
@@ -454,6 +490,7 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownCheckpoint(name.to_string()))?;
         self.push_undo();
         self.parts = snap.parts;
+        self.part_order = snap.part_order;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
         self.op_counter = snap.op_counter;
@@ -464,6 +501,7 @@ impl Scene {
     pub fn undo(&mut self) -> Result<(), SceneError> {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
+        self.part_order = snap.part_order;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
         self.op_counter = snap.op_counter;
@@ -501,13 +539,25 @@ impl Scene {
             return Err(SceneError::OpFailed("inst transform must be finite".into()));
         }
         let mut world = (*spec.proto).clone();
+        crate::mesh::extras_extend(&mut world.node_extras, &spec.node_extras);
+        for (k, v) in &spec.extra_sockets {
+            crate::mesh::sockets_insert(&mut world.sockets, k.clone(), v.clone());
+        }
+        let piv = world.pivot.unwrap_or(Vec3::ZERO);
+        let has_piv = world.pivot.is_some() && piv.len_sq() > 1e-24;
+        if has_piv {
+            world.translate(-piv);
+        }
         if (s.x - 1.0).abs() > 1e-12 || (s.y - 1.0).abs() > 1e-12 || (s.z - 1.0).abs() > 1e-12 {
             world.scale(s);
         }
         if spec.rotation_deg.len_sq() > 1e-12 {
             world.rotate_deg(spec.rotation_deg.x, spec.rotation_deg.y, spec.rotation_deg.z);
         }
-        if spec.translation.len_sq() > 1e-12 {
+        if has_piv {
+            world.translate(piv + spec.translation);
+            world.pivot = Some(piv + spec.translation);
+        } else if spec.translation.len_sq() > 1e-12 {
             world.translate(spec.translation);
         }
         self.set_part_with_instance(name.to_string(), world, Some(spec))
@@ -532,6 +582,7 @@ impl Scene {
             if o != target {
                 if !keep_others {
                     self.parts.remove(o);
+                    self.part_order.retain(|s| s != o);
                     self.consumed_in_bool.retain(|s| s != o);
                 } else {
                     self.mark_part_consumed(o);
@@ -638,6 +689,9 @@ impl Scene {
         }
         self.consumed_in_bool.retain(|s| s != &name);
         self.last_modified = Some(name.clone());
+        if !self.parts.contains_key(&name) {
+            self.part_order.push(name.clone());
+        }
         self.parts.insert(
             name,
             Arc::new(PartEntry {
@@ -657,6 +711,7 @@ impl Scene {
 
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
         self.consumed_in_bool.retain(|s| s != name);
+        self.part_order.retain(|s| s != name);
         self.parts
             .remove(name)
             .map(|_| ())
@@ -787,6 +842,7 @@ impl Scene {
         if target != other {
             if !keep_other {
                 self.parts.remove(other);
+                self.part_order.retain(|s| s != other);
                 self.consumed_in_bool.retain(|s| s != other);
             } else {
                 self.mark_part_consumed(other);
@@ -916,17 +972,83 @@ impl Scene {
         Ok(out)
     }
 
-    /// Merge all named parts in the scene into one PolyMesh (used by multi-part printability checks).
+    /// Merge all named parts in the scene into one PolyMesh in deterministic script creation order.
     pub fn all_parts_merged(&self) -> Result<PolyMesh, SceneError> {
-        if self.parts.is_empty() {
+        let mut iter = self.part_order.iter().filter_map(|n| self.parts.get(n));
+        let Some(first) = iter.next() else {
             return Err(SceneError::EmptyScene);
-        }
-        let mut iter = self.parts.values();
-        let mut out = (*iter.next().unwrap().mesh).clone();
+        };
+        let mut out = (*first.mesh).clone();
         for p in iter {
             out.append_mesh(&p.mesh);
         }
         Ok(out)
+    }
+
+    pub fn export_part_bytes_with_opts(
+        &self,
+        ext: &str,
+        part_opt: Option<&str>,
+        unit: LengthUnit,
+        quantize: bool,
+    ) -> Result<(Vec<u8>, MeshInvariants), SceneError> {
+        let norm_ext = ext.trim_start_matches('.').to_ascii_lowercase();
+        if norm_ext == "glb" {
+            let target_name = part_opt.or_else(|| self.last_part_name());
+            if let Some(name) = target_name {
+                if let Some(entry) = self.parts.get(name) {
+                    if entry.instance.is_some()
+                        || entry.mesh.pivot.is_some()
+                        || !entry.mesh.node_extras.is_empty()
+                        || !entry.mesh.sockets.is_empty()
+                    {
+                        let node = if let Some(ref spec) = entry.instance {
+                            crate::export::SceneGlbNode {
+                                name,
+                                mesh: spec.proto.as_ref(),
+                                mesh_id: Arc::as_ptr(&spec.proto) as usize,
+                                translation: spec.translation.to_array(),
+                                rotation_deg: spec.rotation_deg.to_array(),
+                                scale: spec.scale.to_array(),
+                                node_extras: if spec.node_extras.is_empty() {
+                                    None
+                                } else {
+                                    Some(&spec.node_extras)
+                                },
+                                extra_sockets: if spec.extra_sockets.is_empty() {
+                                    None
+                                } else {
+                                    Some(&spec.extra_sockets)
+                                },
+                            }
+                        } else {
+                            crate::export::SceneGlbNode {
+                                name,
+                                mesh: entry.mesh.as_ref(),
+                                mesh_id: Arc::as_ptr(&entry.mesh) as usize,
+                                translation: [0.0, 0.0, 0.0],
+                                rotation_deg: [0.0, 0.0, 0.0],
+                                scale: [1.0, 1.0, 1.0],
+                                node_extras: None,
+                                extra_sockets: None,
+                            }
+                        };
+                        let (bytes, _) = crate::export::write_scene_instanced_glb_bytes_with_opts(
+                            &[node],
+                            true,
+                            unit,
+                            quantize,
+                        )
+                        .map_err(SceneError::OpFailed)?;
+                        return Ok((bytes, MeshInvariants::compute(&entry.mesh)));
+                    }
+                }
+            }
+        }
+        let mesh = self.merged_mesh(part_opt)?;
+        let bytes = crate::export::export_mesh_bytes_with_opts(&mesh, &norm_ext, unit, quantize)
+            .map_err(SceneError::OpFailed)?;
+        Ok((bytes, MeshInvariants::compute(&mesh)))
     }
 
     pub fn export_with_opts(
@@ -936,9 +1058,14 @@ impl Scene {
         unit: LengthUnit,
         quantize: bool,
     ) -> Result<MeshInvariants, SceneError> {
-        let mesh = self.merged_mesh(part_opt)?;
-        crate::export::export_mesh_with_opts(&mesh, path, unit, quantize).map_err(SceneError::OpFailed)?;
-        Ok(MeshInvariants::compute(&mesh))
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let (bytes, inv) = self.export_part_bytes_with_opts(&ext, part_opt, unit, quantize)?;
+        std::fs::write(path, bytes).map_err(|e| SceneError::OpFailed(e.to_string()))?;
+        Ok(inv)
     }
 
     pub fn export_with_unit(&self, path: &Path, part_opt: Option<&str>, unit: LengthUnit) -> Result<MeshInvariants, SceneError> {
@@ -1041,7 +1168,9 @@ impl Scene {
         }
 
         for mat_warn in crate::export::collect_scene_material_warnings(
-            self.parts.values().map(|entry| entry.mesh.as_ref()),
+            self.part_order
+                .iter()
+                .filter_map(|n| self.parts.get(n).map(|entry| entry.mesh.as_ref())),
         ) {
             if !warnings.iter().any(|w| w == &mat_warn) {
                 warnings.push(mat_warn);
@@ -1082,6 +1211,7 @@ impl Scene {
             ok: all_manifold,
             elapsed_ms,
             unit: self.unit,
+            last_part: self.last_part_name().map(str::to_string),
             parts: invs,
             diff,
             warnings,

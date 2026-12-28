@@ -68,7 +68,49 @@ function buildToolsSchema(specPipe) {
   ];
 }
 
-async function handleToolCall(session, name, args) {
+function previewVariantSlug(spec) {
+  const trimmed = String(spec).trim();
+  const entries = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i <= trimmed.length; i++) {
+    const ch = i < trimmed.length ? trimmed[i] : ";";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    else if (ch === ";" && depth === 0) {
+      const part = trimmed.slice(start, i).trim();
+      start = i + 1;
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq < 0) return null;
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      if (!k || !v) return null;
+      let s = `${k}-`;
+      let lastUs = false;
+      for (const c of v) {
+        if (/[a-zA-Z0-9.\-_]/.test(c)) {
+          s += c;
+          lastUs = c === "_";
+        } else if (!lastUs) {
+          s += "_";
+          lastUs = true;
+        }
+      }
+      while (s.endsWith("_")) s = s.slice(0, -1);
+      entries.push(s);
+    }
+  }
+  return entries.length > 0 ? entries.join("_") : null;
+}
+
+async function handleToolCall(engine, session, name, args) {
   try {
     if (name === "eval") {
       if (typeof args?.code !== "string") {
@@ -96,10 +138,22 @@ async function handleToolCall(session, name, args) {
           vspecs.push(vspec);
         }
         const outDir = typeof args.out_dir === "string" ? args.out_dir : null;
-        if (outDir) await mkdir(outDir, { recursive: true });
+        if (outDir) {
+          const seen = new Map();
+          for (const vspec of vspecs) {
+            const slug = previewVariantSlug(vspec);
+            if (!slug) continue;
+            const p = join(outDir, `part__${slug}.glb`);
+            const key = p.replace(/\\/g, "/").toLowerCase();
+            if (seen.has(key)) {
+              return [true, `ERR: case-insensitive output path collision: '${seen.get(key)}' and '${p}'`];
+            }
+            seen.set(key, p);
+          }
+          await mkdir(outDir, { recursive: true });
+        }
         const isScene = Boolean(args.scene);
         const lines = [];
-        const usedSlugs = new Map();
         let passed = 0;
         let failed = 0;
         let hasOk = false;
@@ -112,15 +166,14 @@ async function handleToolCall(session, name, args) {
               let outNote = "";
               if (outDir) {
                 const slug = obs.slug || vspec.replace(/[^a-zA-Z0-9._-]+/g, "_");
-                const cnt = (usedSlugs.get(slug) || 0) + 1;
-                usedSlugs.set(slug, cnt);
-                const p = join(outDir, cnt === 1 ? `part__${slug}.glb` : `part__${slug}_${cnt}.glb`);
+                const p = join(outDir, `part__${slug}.glb`);
                 const bytes = session.exportBytes("glb", { scene: isScene });
                 await writeFile(p, bytes);
                 outNote = ` out=${p}`;
               }
               const names = Object.keys(obs.parts || {});
-              const inv = names.length > 0 ? obs.parts[names[names.length - 1]] : null;
+              const lastName = obs.last_part || (names.length > 0 ? names[names.length - 1] : null);
+              const inv = lastName ? obs.parts[lastName] : null;
               passed++;
               if (inv) {
                 const openS = Array.isArray(inv.open_at)
@@ -152,6 +205,9 @@ async function handleToolCall(session, name, args) {
       return [false, text];
     }
     if (name === "inspect") {
+      if (typeof args?.topic === "string" && args.topic.trim()) {
+        return [false, engine.spec({ topic: args.topic.trim() })];
+      }
       if (args?.print_check) {
         const part = typeof args.part === "string" ? args.part : "";
         const minWall = typeof args.min_wall === "number" ? args.min_wall : 0.8;
@@ -275,7 +331,7 @@ async function runServer() {
     } else if (method === "tools/call") {
       const name = req.params?.name ?? "";
       const args = req.params?.arguments ?? {};
-      const [isError, text] = await handleToolCall(session, name, args);
+      const [isError, text] = await handleToolCall(engine, session, name, args);
       send({
         jsonrpc: "2.0",
         id,

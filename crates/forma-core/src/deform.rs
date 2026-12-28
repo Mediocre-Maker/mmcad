@@ -25,10 +25,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
     let target_len = (axis_len / (steps as f64)).max(1e-4);
 
     let src_attrs = &mesh.custom_attrs;
-    let mut cur_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = src_attrs
-        .iter()
-        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-        .collect();
+    let mut cur_attrs = crate::mesh::empty_custom_attrs_like(src_attrs, 0);
     // Triangulate first so midpoint splits never create T-junctions across shared edges
     let mut cur = PolyMesh::new();
     cur.verts = mesh.verts.clone();
@@ -104,11 +101,7 @@ pub fn subdivide_for_deform(mesh: &PolyMesh, axis: char, steps: usize, op_id: u3
         next.copy_flags_from(&cur);
         next.intents = cur.intents.clone();
         next.tip_frames = cur.tip_frames.clone();
-        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
-            .custom_attrs
-            .iter()
-            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-            .collect();
+        let mut next_attrs = crate::mesh::empty_custom_attrs_like(&cur.custom_attrs, 0);
         let mut mid_cache = crate::det_math::EdgeUsizeMap::new();
         let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(a, b);
@@ -442,7 +435,7 @@ pub fn solidify_mesh(
         (thickness, offset)
     };
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("solidify: empty mesh".into());
+        return Ok(PolyMesh::new());
     }
 
     let bb = mesh.aabb();
@@ -710,12 +703,15 @@ pub fn solidify_mesh(
 fn component_signed_vols(mesh: &PolyMesh) -> (usize, Vec<u32>, Vec<f64>) {
     let (nc, face_comp) = crate::invariants::face_components(mesh);
     let mut vols = vec![0.0f64; nc];
+    let mut anchors: Vec<Option<Vec3>> = vec![None; nc];
     for fi in 0..mesh.faces.len() {
         let cid = face_comp[fi] as usize;
+        let Some(&v0_idx) = mesh.faces[fi].verts.first() else { continue };
+        let c_ref = *anchors[cid].get_or_insert(mesh.verts[v0_idx]);
         for [a, b, c] in mesh.triangulate_face(fi) {
-            let va = mesh.verts[a];
-            let vb = mesh.verts[b];
-            let vc = mesh.verts[c];
+            let va = mesh.verts[a] - c_ref;
+            let vb = mesh.verts[b] - c_ref;
+            let vc = mesh.verts[c] - c_ref;
             vols[cid] += va.dot(vb.cross(vc));
         }
     }
@@ -731,12 +727,15 @@ fn flag_deform_inversion(out: &mut PolyMesh, nc: usize, face_comp: &[u32], vol_b
         return;
     }
     let mut vol_after = vec![0.0f64; nc];
+    let mut anchors: Vec<Option<Vec3>> = vec![None; nc];
     for fi in 0..out.faces.len() {
         let cid = face_comp[fi] as usize;
+        let Some(&v0_idx) = out.faces[fi].verts.first() else { continue };
+        let c_ref = *anchors[cid].get_or_insert(out.verts[v0_idx]);
         for [a, b, c] in out.triangulate_face(fi) {
-            let va = out.verts[a];
-            let vb = out.verts[b];
-            let vc = out.verts[c];
+            let va = out.verts[a] - c_ref;
+            let vb = out.verts[b] - c_ref;
+            let vc = out.verts[c] - c_ref;
             vol_after[cid] += va.dot(vb.cross(vc));
         }
     }
@@ -1055,11 +1054,7 @@ fn subdivide_symmetric_steps(mesh: &PolyMesh, steps: usize, op_id: u32) -> PolyM
         next.intents = cur.intents.clone();
         next.tip_frames = cur.tip_frames.clone();
         next.copy_flags_from(&cur);
-        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
-            .custom_attrs
-            .iter()
-            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-            .collect();
+        let mut next_attrs = crate::mesh::empty_custom_attrs_like(&cur.custom_attrs, 0);
 
         let mut get_mid = |a: usize, b: usize, verts: &mut Vec<Vec3>| -> usize {
             let k = edge_key(a, b);

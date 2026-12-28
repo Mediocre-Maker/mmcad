@@ -294,6 +294,7 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
             metallic: 0.9,
             roughness: 0.25,
             shader: None,
+            extras: Vec::new(),
         },
         None,
     );
@@ -497,7 +498,7 @@ fn test_issue_1_strict_patterns_zero_vol_and_scale_invariant_csg() {
 
 #[test]
 fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
-    use forma_core::export::{export_mesh_bytes, write_glb_bytes};
+    use forma_core::export::{export_mesh_bytes, export_mesh_bytes_with_unit, write_glb_bytes_with_unit, LengthUnit};
     use forma_core::import::{read_glb_bytes, read_glb_bytes_with_opts, read_obj_bytes};
 
     // 1. Asymmetric box at asymmetric offset: Forma Z-up -> GLB Y-up -> Forma Z-up exact round-trip
@@ -505,7 +506,16 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     orig.translate(Vec3::new(0.5, -1.0, 3.0));
     let orig_bb = orig.aabb();
 
-    let glb_yup = export_mesh_bytes(&orig, "glb").unwrap();
+    // Default unit-less export_mesh_bytes scales mm -> glTF 2.0 physical meters (1 mm = 0.001 m).
+    let glb_mm_default = export_mesh_bytes(&orig, "glb").unwrap();
+    let jlen_mm = u32::from_le_bytes([glb_mm_default[12], glb_mm_default[13], glb_mm_default[14], glb_mm_default[15]]) as usize;
+    let gltf_mm: serde_json::Value = serde_json::from_slice(&glb_mm_default[20..20 + jlen_mm]).unwrap();
+    let mm_dy = gltf_mm["accessors"][0]["max"][1].as_f64().unwrap() - gltf_mm["accessors"][0]["min"][1].as_f64().unwrap();
+    let mm_dz = gltf_mm["accessors"][0]["max"][2].as_f64().unwrap() - gltf_mm["accessors"][0]["min"][2].as_f64().unwrap();
+    assert!((mm_dy - 0.001).abs() < 1e-6, "default GLB must scale mm->m (0.001), got {mm_dy}");
+    assert!((mm_dz - 0.002).abs() < 1e-6, "default GLB must scale mm->m (0.002), got {mm_dz}");
+
+    let glb_yup = export_mesh_bytes_with_unit(&orig, "glb", LengthUnit::M).unwrap();
     // Verify GLB header JSON stamps forma_yup:true and stores Y-up coordinates (height 1.0 along glTF Y)
     let jlen = u32::from_le_bytes([glb_yup[12], glb_yup[13], glb_yup[14], glb_yup[15]]) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&glb_yup[20..20 + jlen]).unwrap();
@@ -526,7 +536,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     assert!((rt_bb.max - orig_bb.max).len() < 1e-4, "max mismatch: {:?} vs {:?}", rt_bb.max, orig_bb.max);
 
     // 2. Explicit yup=false export stamps forma_yup:false and round-trips without rotating
-    let glb_zup = write_glb_bytes(&orig, false).unwrap();
+    let glb_zup = write_glb_bytes_with_unit(&orig, false, LengthUnit::M).unwrap();
     let rt_zup = read_glb_bytes(&glb_zup).unwrap();
     assert!((rt_zup.aabb().min - orig_bb.min).len() < 1e-4);
     assert!((rt_zup.aabb().max - orig_bb.max).len() < 1e-4);
@@ -534,7 +544,7 @@ fn test_glb_yup_roundtrip_legacy_compat_and_import_fixes() {
     // Legacy forma-core 0.2 GLB (without extras.forma_yup) stays Z-up by default
     let mut legacy_json = gltf.clone();
     legacy_json["asset"] = serde_json::json!({"version": "2.0", "generator": "forma-core 0.2"});
-    let glb_raw_z = write_glb_bytes(&orig, false).unwrap();
+    let glb_raw_z = write_glb_bytes_with_unit(&orig, false, LengthUnit::M).unwrap();
     let ljlen = u32::from_le_bytes([glb_raw_z[12], glb_raw_z[13], glb_raw_z[14], glb_raw_z[15]]) as usize;
     let bin_part = &glb_raw_z[20 + ljlen..];
     let mut legacy_gltf: serde_json::Value = serde_json::from_slice(&glb_raw_z[20..20 + ljlen]).unwrap();
@@ -887,6 +897,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             metallic: 0.25,
             roughness: 0.6,
             shader: None,
+            extras: Vec::new(),
         },
         None,
     );
@@ -928,6 +939,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
         metallic: 0.8,
         roughness: 0.3,
         shader: None,
+        extras: Vec::new(),
     };
     let mut b1 = forma_core::primitives::make_box(2.0, 2.0, 2.0, 1);
     b1.assign_material(shared_mat.clone(), None);
@@ -955,6 +967,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             metallic: 0.0,
             roughness: 0.4,
             shader: None,
+            extras: Vec::new(),
         },
         None,
     );
@@ -967,6 +980,7 @@ fn test_wave1_srgb_linear_glb_and_scene_material_dedup_disambiguation() {
             metallic: 0.0,
             roughness: 0.4,
             shader: None,
+            extras: Vec::new(),
         },
         None,
     );

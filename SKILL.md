@@ -30,7 +30,8 @@ Exposed tools (4 tools, 789 `o200k` tokens total):
 ### Option B — CLI (single-shot Unix pipes)
 Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
 ```bash
-forma spec                                       # Print ~355-token language reference
+forma spec                                       # Print concise language reference
+forma spec gear                                  # Single-symbol compact operator lookup
 forma spec --gbnf                                # Print GBNF grammar for constrained decoding
 forma eval --strict \
   --out part.glb \
@@ -71,7 +72,8 @@ EOF
 | `torus(R, r)` | Major radius `R`, tube radius `r` |
 | `pipe(ro, ri, h)` | Hollow cylindrical tube |
 | `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` | Watertight involute spur gear (`bore` diameter, pitch-circle `backlash` thinning, centered in Z) |
-| `extrude2d([(x,y), ...], z0, z1, bevel=)` | Extrude closed 2D polygon (optional `bevel='diamond'\|'hex'\|'wedge'\|'chisel'`) |
+| `extrude2d([(x,y), ...], z0, z1, holes=, plane="xy"\|"xz"\|"yz", bevel=)` | Extrude 2D polygon with holes, semantic cap tags (`top`/`bottom`, `front`/`back`, `left`/`right`), and balanced triangulation (optional `bevel='diamond'\|'hex'\|'wedge'\|'chisel'`) |
+| `fillet2d([(x,y)\|(x,y,r), ...], r=0, closed=true, segs=8)` | Per-corner 2D fillets (closed or open polylines) with proportional edge clamping & duplicate-contour cleanup |
 | `bevel_extrude(pts, z0, z1, mode='diamond', angle=36)` | Watertight 3D ridge/hex/wedge/chisel bevel extrusion (`dir=` for cutting edge) |
 | `revolve([(r,z), ...], segs=32, elliptic=(1,1), pleats=0, depth=0, phase=0)` | Lathe profile around Z with optional X/Y ellipse scaling & radial pleats (`|depth|<0.85`, auto-closes at `r=0`, warns if `segs<2*pleats`) |
 | `loft([(z, [(x,y), ...]), ...], segs=24)` | Multi-section smooth loft (`segs` 8..128; warns if clamped) |
@@ -86,7 +88,11 @@ EOF
 | `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `forma-server`) |
 
 ### Operations & Selectors
-- **Booleans:** `add(b, at=)`, `cut(b, at=)`, `intersect(b)` — `at=[...]` runs fast batch CSG.
+- **Booleans:** `add(b, at=)`, `cut(b, at=, tag=)` (tags removed surfaces `"hole"` + custom tag), `intersect(b)` — `at=[...]` runs fast batch CSG.
+- **Assertions & Scene Graph:**
+  - `assert <expr> [, "label"]` — native parametric checks with operators `== != < <= > >=` (exit code `2` CLI / `isError: true` MCP with witness coords `(x, y, z)`)
+  - `clearance(a, b)` (signed gap/flush/penetration), `connected(target="scene")`, `grounded(target="scene", z=0, tol=1e-3)`, `wall_around_hole(part, selector="", at=)`
+  - `pivot(x, y, z)`, `socket(name, at=, rot=)` / `marker(...)`, `extras(k=v, ...)`, `mat_extras(k=v, ...)` preserved across `inst()` and `--quantize` `.glb` (always physical meters: `1 mm = 0.001 m`, `units(m)` = `1.0x`); `component(...)` nests sub-assemblies accurately
 - **Features:**
   - `bevel(edges, w, segs=1, angle=)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (`angle` in `10..=80` deg).
   - `crease(angle=35, weighted=true)` | `smooth(angle=35)` | `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB.

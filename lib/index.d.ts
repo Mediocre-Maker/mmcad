@@ -4,6 +4,7 @@ export interface FormaObservation {
   ok: boolean;
   elapsed_ms: number;
   unit?: LengthUnit;
+  last_part?: string;
   text: string;
   parts: Record<string, unknown>;
 }
@@ -91,6 +92,8 @@ export interface ExportOptions extends EvalOptions {
 export interface SpecOptions {
   dialect?: "pipe" | "compact";
   gbnf?: boolean;
+  topic?: string;
+  symbol?: string;
 }
 
 export class FormaSession {

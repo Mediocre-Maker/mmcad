@@ -333,7 +333,7 @@ fn handle_process(body: &[u8]) -> HttpResponse {
         "svg" => forma_core::render::render_blueprint_svg_string(&mesh, "PROCESSED ITEM").map(|s| s.into_bytes()),
         other => match out_unit {
             Some(u) => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, u),
-            None => forma_core::export::export_mesh_bytes(&mesh, other),
+            None => forma_core::export::export_mesh_bytes_with_unit(&mesh, other, forma_core::LengthUnit::Mm),
         },
     };
     match out_bytes {

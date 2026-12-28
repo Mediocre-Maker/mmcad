@@ -103,12 +103,6 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                 if arr.is_empty() {
                     return (true, "ERR: 'variants' must not be empty".into());
                 }
-                let out_dir = args.get("out_dir").and_then(|v| v.as_str()).map(PathBuf::from);
-                if let Some(ref dir) = out_dir {
-                    if let Err(e) = std::fs::create_dir_all(dir) {
-                        return (true, format!("ERR: cannot create out_dir '{}': {e}", dir.display()));
-                    }
-                }
                 let mut parsed = Vec::with_capacity(arr.len());
                 for item in arr {
                     let spec = if let Some(s) = item.as_str() {
@@ -126,12 +120,30 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                         Err(e) => return (true, format!("ERR: {e}")),
                     }
                 }
+                let out_dir = args.get("out_dir").and_then(|v| v.as_str()).map(PathBuf::from);
+                if let Some(ref dir) = out_dir {
+                    let mut seen: Vec<(String, String)> = Vec::with_capacity(parsed.len());
+                    for pv in &parsed {
+                        let p = dir.join(format!("part__{}.glb", pv.slug));
+                        let key = p.to_string_lossy().replace('\\', "/").to_lowercase();
+                        let disp = p.display().to_string();
+                        if let Some((_, prev)) = seen.iter().find(|(k, _)| k == &key) {
+                            return (
+                                true,
+                                format!("ERR: case-insensitive output path collision: '{prev}' and '{disp}'"),
+                            );
+                        }
+                        seen.push((key, disp));
+                    }
+                    if let Err(e) = std::fs::create_dir_all(dir) {
+                        return (true, format!("ERR: cannot create out_dir '{}': {e}", dir.display()));
+                    }
+                }
                 let is_scene = args.get("scene").and_then(|v| v.as_bool()).unwrap_or(false);
                 let mut lines = Vec::with_capacity(parsed.len() + 1);
                 let mut passed = 0usize;
                 let mut failed = 0usize;
                 let mut last_ok: Option<Scene> = None;
-                let mut used_slugs: Vec<(String, usize)> = Vec::new();
                 let t0 = std::time::Instant::now();
                 for pv in &parsed {
                     let mut sc = scene.clone();
@@ -140,19 +152,7 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
                         Ok(obs) => {
                             let mut out_note = String::new();
                             if let Some(ref dir) = out_dir {
-                                let cnt = if let Some(e) = used_slugs.iter_mut().find(|(s, _)| s == &pv.slug) {
-                                    e.1 += 1;
-                                    e.1
-                                } else {
-                                    used_slugs.push((pv.slug.clone(), 1));
-                                    1
-                                };
-                                let fname = if cnt == 1 {
-                                    format!("part__{}.glb", pv.slug)
-                                } else {
-                                    format!("part__{}_{cnt}.glb", pv.slug)
-                                };
-                                let path = dir.join(fname);
+                                let path = dir.join(format!("part__{}.glb", pv.slug));
                                 let exp_res = if is_scene {
                                     sc.export_scene_glb_with_warnings(true, sc.unit)
                                         .and_then(|(b, _)| std::fs::write(&path, b).map_err(|e| forma_core::SceneError::OpFailed(e.to_string())))

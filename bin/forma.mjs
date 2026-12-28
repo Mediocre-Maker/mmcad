@@ -18,7 +18,7 @@ function printHelp() {
       `  forma-3d eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--variant 'k=v;...']... [--out-dir DIR] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
       `  forma-3d render [--size 512] [--view NAME] [--scene] --out preview.png [file|-]\n` +
       `  forma-3d draw [--scene] --out blueprint.svg [file|-]\n` +
-      `  forma-3d spec [--dialect pipe|compact] [--gbnf]\n` +
+      `  forma-3d spec [<op>] [--topic NAME] [--dialect pipe|compact] [--gbnf]\n` +
       `  forma-3d mcp\n` +
       `  forma-3d --version\n`
   );
@@ -30,6 +30,84 @@ async function readStdin() {
     chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
   }
   return Buffer.concat(chunks).toString("utf-8");
+}
+
+function normPathCi(p) {
+  const raw = String(p).replace(/\\/g, "/");
+  const segs = [];
+  for (const seg of raw.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (segs.length > 0 && segs[segs.length - 1] !== "..") {
+        segs.pop();
+        continue;
+      }
+    }
+    segs.push(seg);
+  }
+  const prefix = raw.startsWith("/") ? "/" : "";
+  return (prefix + segs.join("/")).toLowerCase();
+}
+
+function checkPathCollisionsCi(paths) {
+  const seen = new Map();
+  for (const p of paths) {
+    const key = normPathCi(p);
+    if (seen.has(key)) {
+      return `case-insensitive output path collision: '${seen.get(key)}' and '${p}'`;
+    }
+    seen.set(key, p);
+  }
+  return null;
+}
+
+function parseAtCoords(msg) {
+  const m = /at=\(([^,\)]+),([^,\)]+),([^\)]+)\)/.exec(msg);
+  if (!m) return null;
+  const pts = [Number(m[1]), Number(m[2]), Number(m[3])];
+  return pts.every(Number.isFinite) ? pts : null;
+}
+
+function previewVariantSlug(spec) {
+  const trimmed = String(spec).trim();
+  const entries = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i <= trimmed.length; i++) {
+    const ch = i < trimmed.length ? trimmed[i] : ";";
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    else if (ch === ";" && depth === 0) {
+      const part = trimmed.slice(start, i).trim();
+      start = i + 1;
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq < 0) return null;
+      const k = part.slice(0, eq).trim();
+      const v = part.slice(eq + 1).trim();
+      if (!k || !v) return null;
+      let s = `${k}-`;
+      let lastUs = false;
+      for (const c of v) {
+        if (/[a-zA-Z0-9.\-_]/.test(c)) {
+          s += c;
+          lastUs = c === "_";
+        } else if (!lastUs) {
+          s += "_";
+          lastUs = true;
+        }
+      }
+      while (s.endsWith("_")) s = s.slice(0, -1);
+      entries.push(s);
+    }
+  }
+  return entries.length > 0 ? entries.join("_") : null;
 }
 
 async function main() {
@@ -55,14 +133,25 @@ async function main() {
   if (cmd === "spec") {
     let dialect = "pipe";
     let gbnf = false;
+    let topic = null;
+    let symbol = null;
     for (let i = 1; i < args.length; i++) {
       if ((args[i] === "--dialect" || args[i] === "-d") && i + 1 < args.length) {
         dialect = args[++i];
+      } else if ((args[i] === "--topic" || args[i] === "-t") && i + 1 < args.length) {
+        topic = args[++i];
       } else if (args[i] === "--gbnf") {
         gbnf = true;
+      } else if (!args[i].startsWith("-") && !symbol && !topic) {
+        symbol = args[i];
       }
     }
-    process.stdout.write(engine.spec({ dialect, gbnf }) + "\n");
+    try {
+      process.stdout.write(engine.spec({ dialect, gbnf, topic, symbol }) + "\n");
+    } catch (err) {
+      process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
     return;
   }
 
@@ -162,6 +251,17 @@ async function main() {
   }
 
   const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
+  if (variants.length === 0) {
+    const colErr = checkPathCollisionsCi([outPath, renderPath, drawPath].filter(Boolean));
+    if (colErr) {
+      if (asJson) {
+        process.stdout.write(JSON.stringify({ ok: false, exit_code: 1, error: colErr }) + "\n");
+      } else {
+        process.stderr.write(`ERR: ${colErr}\n`);
+      }
+      process.exit(1);
+    }
+  }
   if (variants.length > 0) {
     if (dialect !== "pipe") {
       process.stderr.write("ERR: --variant is only supported for the 'pipe' dialect\n");
@@ -171,9 +271,25 @@ async function main() {
       process.stderr.write("ERR: multiple --variant flags require --out-dir <dir> instead of single --out <file>\n");
       process.exit(1);
     }
-    if (outDir) await mkdir(outDir, { recursive: true });
     const stem = inFile && inFile !== "-" ? basename(inFile, extname(inFile)) : "part";
     const ext = outPath ? extname(outPath).replace(/^\./, "").toLowerCase() || "glb" : "glb";
+    if (outDir) {
+      const planned = [];
+      for (const vspec of variants) {
+        const slug = previewVariantSlug(vspec);
+        if (slug) planned.push(join(outDir, `${stem}__${slug}.${ext}`));
+      }
+      const colErr = checkPathCollisionsCi(planned);
+      if (colErr) {
+        if (asJson) {
+          process.stdout.write(JSON.stringify({ ok: false, exit_code: 1, error: colErr }) + "\n");
+        } else {
+          process.stderr.write(`ERR: ${colErr}\n`);
+        }
+        process.exit(1);
+      }
+    }
+    if (outDir) await mkdir(outDir, { recursive: true });
     const parseOpenAt = (msg) => {
       const m = /open_at=\[([^,\]]+),([^,\]]+),([^\]]+)\]/.exec(msg);
       if (!m) return null;
@@ -182,7 +298,6 @@ async function main() {
     };
     const rows = [];
     const lines = [];
-    const usedSlugs = new Map();
     let passed = 0;
     let failed = 0;
     let overallCode = 0;
@@ -211,10 +326,7 @@ async function main() {
         const slug = obs.slug || vspec.replace(/[^a-zA-Z0-9._-]+/g, "_");
         let outFile = null;
         if (outDir) {
-          const cnt = (usedSlugs.get(slug) || 0) + 1;
-          usedSlugs.set(slug, cnt);
-          const fname = cnt === 1 ? `${stem}__${slug}.${ext}` : `${stem}__${slug}_${cnt}.${ext}`;
-          outFile = join(outDir, fname);
+          outFile = join(outDir, `${stem}__${slug}.${ext}`);
         } else if (outPath) {
           outFile = outPath;
         }
@@ -222,7 +334,7 @@ async function main() {
           const bytes = s.exportBytes(ext, { size: renderSize, scene: exportScene, view: renderView, quantize });
           await writeFile(outFile, bytes);
         }
-        const lastName = names[names.length - 1];
+        const lastName = obs.last_part || names[names.length - 1];
         const inv = obs.parts[lastName];
         passed++;
         const openAt = inv && Array.isArray(inv.open_at) ? inv.open_at : null;
@@ -239,12 +351,22 @@ async function main() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const lower = msg.toLowerCase();
-        const isInv = lower.includes("invariant violation on ") || lower.includes("authoring trap [");
+        const isAssert = lower.includes("assertion failed");
+        const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");
         const code = isInv ? 2 : 1;
         if (code === 1 || overallCode === 0) overallCode = code;
         failed++;
         const openAt = parseOpenAt(msg);
-        rows.push({ variant: vspec, ok: false, exit_code: code, ...(openAt ? { open_at: openAt } : {}), error: msg });
+        const at = isAssert ? parseAtCoords(msg) : null;
+        rows.push({
+          variant: vspec,
+          ok: false,
+          exit_code: code,
+          ...(isAssert ? { code: "assertion_failed" } : {}),
+          ...(openAt ? { open_at: openAt } : {}),
+          ...(at ? { at } : {}),
+          error: msg,
+        });
         lines.push(`- ${vspec}: FAIL(${code}) ${msg}`);
       } finally {
         s.free();
@@ -322,12 +444,25 @@ async function main() {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    const lower = msg.toLowerCase();
+    const isAssert = lower.includes("assertion failed");
+    const isInv = isAssert || lower.includes("invariant violation on ");
+    const code = isInv ? 2 : 1;
+    const at = isAssert ? parseAtCoords(msg) : null;
     if (asJson) {
-      process.stdout.write(JSON.stringify({ ok: false, error: msg }) + "\n");
+      process.stdout.write(
+        JSON.stringify({
+          ok: false,
+          exit_code: code,
+          ...(isAssert ? { code: "assertion_failed" } : {}),
+          ...(at ? { at } : {}),
+          error: msg,
+        }) + "\n"
+      );
     } else {
       process.stderr.write(`ERR: ${msg}\n`);
     }
-    process.exit(1);
+    process.exit(code);
   } finally {
     session.free();
   }

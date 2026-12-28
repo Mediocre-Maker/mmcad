@@ -391,18 +391,26 @@ fn has_uncontained_negative_component(
         let enclosed = if comp_vol6[c] < 0.0 {
             if let Some(p) = comp_sample[c] {
                 let cbb = comp_bb[c];
-                (0..components).any(|o| {
-                    o != c
-                        && !comp_leak[o]
-                        && comp_vol6[o] > -comp_vol6[c]
-                        && comp_bb[o].min.x <= cbb.min.x + 1e-6
+                let mut depth = 0i32;
+                for o in 0..components {
+                    if o == c || comp_leak[o] {
+                        continue;
+                    }
+                    if comp_vol6[o].abs() <= comp_vol6[c].abs() {
+                        continue;
+                    }
+                    if comp_bb[o].min.x <= cbb.min.x + 1e-6
                         && comp_bb[o].max.x >= cbb.max.x - 1e-6
                         && comp_bb[o].min.y <= cbb.min.y + 1e-6
                         && comp_bb[o].max.y >= cbb.max.y - 1e-6
                         && comp_bb[o].min.z <= cbb.min.z + 1e-6
                         && comp_bb[o].max.z >= cbb.max.z - 1e-6
                         && point_inside_component(mesh, parent, o as u32, p)
-                })
+                    {
+                        depth += if comp_vol6[o] > 0.0 { 1 } else { -1 };
+                    }
+                }
+                depth == 1
             } else {
                 false
             }
@@ -478,6 +486,7 @@ impl MeshInvariants {
                 let mut vol6 = 0.0f64;
                 let mut surface_area = 0.0f64;
                 let mut degenerate_faces = 0usize;
+                let fallback_origin = if bb.is_valid() { bb.center() } else { Vec3::ZERO };
                 for (fi, f) in mesh.faces.iter().enumerate() {
                     let fv = &f.verts;
                     let n = fv.len();
@@ -485,7 +494,11 @@ impl MeshInvariants {
                         tris += n - 2;
                         let mut av = Vec3::ZERO;
                         for [a, b, c] in mesh.triangulate_face(fi) {
-                            let (v0, v1, v2) = (mesh.verts[a], mesh.verts[b], mesh.verts[c]);
+                            let (v0, v1, v2) = (
+                                mesh.verts[a] - fallback_origin,
+                                mesh.verts[b] - fallback_origin,
+                                mesh.verts[c] - fallback_origin,
+                            );
                             av = av + (v1 - v0).cross(v2 - v0);
                             vol6 += v0.dot(v1.cross(v2));
                         }
@@ -655,6 +668,8 @@ impl MeshInvariants {
         let mut tris = 0usize;
         let mut vol6 = 0.0f64;
         let mut surface_area = 0.0f64;
+        let mut comp_anchor: Vec<Option<Vec3>> = vec![None; components];
+        let global_anchor = if bb.is_valid() { bb.center() } else { Vec3::ZERO };
         for (fi, f) in mesh.faces.iter().enumerate() {
             let fv = &f.verts;
             let n = fv.len();
@@ -666,32 +681,55 @@ impl MeshInvariants {
             if n >= 3 && fv.iter().all(|&vi| vi < verts) {
                 tris += n - 2;
                 let v0 = mesh.verts[fv[0]];
+                let c_ref = if components > 0 {
+                    *comp_anchor[c].get_or_insert(v0)
+                } else {
+                    global_anchor
+                };
                 let mut area_vec = Vec3::ZERO;
                 let mut f_vol6 = 0.0f64;
                 if n == 3 {
                     let v1 = mesh.verts[fv[1]];
                     let v2 = mesh.verts[fv[2]];
                     area_vec = (v1 - v0).cross(v2 - v0);
-                    f_vol6 = v0.dot(v1.cross(v2));
+                    let r0 = v0 - c_ref;
+                    let r1 = v1 - c_ref;
+                    let r2 = v2 - c_ref;
+                    f_vol6 = r0.dot(r1.cross(r2));
+                    vol6 += (v0 - global_anchor).dot((v1 - global_anchor).cross(v2 - global_anchor));
                 } else if n == 4 {
                     let v1 = mesh.verts[fv[1]];
                     let v2 = mesh.verts[fv[2]];
                     let v3 = mesh.verts[fv[3]];
                     area_vec = (v1 - v0).cross(v2 - v0) + (v2 - v0).cross(v3 - v0);
+                    let r0 = v0 - c_ref;
+                    let r1 = v1 - c_ref;
+                    let r2 = v2 - c_ref;
+                    let r3 = v3 - c_ref;
+                    let g0 = v0 - global_anchor;
+                    let g1 = v1 - global_anchor;
+                    let g2 = v2 - global_anchor;
+                    let g3 = v3 - global_anchor;
                     if (v0 - v2).len_sq() <= (v1 - v3).len_sq() {
-                        f_vol6 = v0.dot(v1.cross(v2)) + v0.dot(v2.cross(v3));
+                        f_vol6 = r0.dot(r1.cross(r2)) + r0.dot(r2.cross(r3));
+                        vol6 += g0.dot(g1.cross(g2)) + g0.dot(g2.cross(g3));
                     } else {
-                        f_vol6 = v1.dot(v2.cross(v3)) + v1.dot(v3.cross(v0));
+                        f_vol6 = r1.dot(r2.cross(r3)) + r1.dot(r3.cross(r0));
+                        vol6 += g1.dot(g2.cross(g3)) + g1.dot(g3.cross(g0));
                     }
                 } else {
                     for k in 1..(n - 1) {
                         area_vec = area_vec + (mesh.verts[fv[k]] - v0).cross(mesh.verts[fv[k + 1]] - v0);
                     }
                     for [a, b, cv] in mesh.triangulate_face(fi) {
-                        f_vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[cv]));
+                        let r0 = mesh.verts[a] - c_ref;
+                        let r1 = mesh.verts[b] - c_ref;
+                        let r2 = mesh.verts[cv] - c_ref;
+                        f_vol6 += r0.dot(r1.cross(r2));
+                        vol6 += (mesh.verts[a] - global_anchor)
+                            .dot((mesh.verts[b] - global_anchor).cross(mesh.verts[cv] - global_anchor));
                     }
                 }
-                vol6 += f_vol6;
                 let f_area = 0.5 * area_vec.len();
                 surface_area += f_area;
                 if f_area < area_tol {
@@ -705,6 +743,8 @@ impl MeshInvariants {
                     for &vi in fv {
                         comp_bb[c].include(mesh.verts[vi]);
                     }
+                } else if components == 1 {
+                    comp_vol6[0] += f_vol6;
                 }
             } else {
                 degenerate_faces += 1;
@@ -729,8 +769,19 @@ impl MeshInvariants {
             }
         }
         if components == 1 {
-            comp_vol6[0] = vol6;
+            vol6 = comp_vol6[0];
         } else if components > 1 {
+            // Sum per-component centroid-shifted volumes so widely separated components stay exact.
+            let mut has_leak = false;
+            for c in 0..components {
+                if comp_leak[c] {
+                    has_leak = true;
+                    break;
+                }
+            }
+            if !has_leak {
+                vol6 = comp_vol6.iter().sum();
+            }
             if !shared_verts.is_empty() {
                 crate::det_math::sort_u64_slice(&mut shared_verts);
                 shared_verts.dedup();

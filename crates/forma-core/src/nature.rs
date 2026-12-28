@@ -566,11 +566,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
     cur.copy_flags_from(mesh);
     cur.intents = mesh.intents.clone();
     cur.tip_frames = mesh.tip_frames.clone();
-    let mut cur_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = mesh
-        .custom_attrs
-        .iter()
-        .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-        .collect();
+    let mut cur_attrs = crate::mesh::empty_custom_attrs_like(&mesh.custom_attrs, 0);
 
     for (fi, f) in mesh.faces.iter().enumerate() {
         let has_uvs = f.uvs.len() == f.verts.len();
@@ -653,11 +649,7 @@ pub fn subdivide_max_edge(mesh: &PolyMesh, step: f64, op_id: u32) -> Result<Poly
         next.copy_flags_from(&cur);
         next.intents = cur.intents.clone();
         next.tip_frames = cur.tip_frames.clone();
-        let mut next_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = cur
-            .custom_attrs
-            .iter()
-            .map(|(k, a)| (k.clone(), crate::mesh::CustomAttr { kind: a.kind, corners: Vec::new() }))
-            .collect();
+        let mut next_attrs = crate::mesh::empty_custom_attrs_like(&cur.custom_attrs, 0);
 
         for (fi, f) in cur.faces.iter().enumerate() {
             if f.verts.len() != 3 {

@@ -107,6 +107,28 @@ pub extern "C" fn forma_spec(dialect: u32, gbnf: u32) -> u32 {
     STATE.with(|st| st.borrow_mut().set_ok_str(text))
 }
 
+/// Look up a single symbol or topic spec string.
+#[no_mangle]
+pub extern "C" fn forma_spec_lookup(ptr: *const u8, len: usize, prefer_symbol: u32) -> u32 {
+    let query = match unsafe { read_utf8(ptr, len) } {
+        Ok(s) => s,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let res = if prefer_symbol != 0 {
+        if let Some(sym) = forma_lang::spec_symbol(&query) {
+            Ok(sym)
+        } else {
+            forma_lang::spec_topic(&query)
+        }
+    } else {
+        forma_lang::spec_topic(&query)
+    };
+    STATE.with(|st| match res {
+        Ok(s) => st.borrow_mut().set_ok_str(s),
+        Err(e) => st.borrow_mut().set_err(e),
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn forma_session_new() -> u32 {
     STATE.with(|st| {
@@ -358,21 +380,28 @@ pub extern "C" fn forma_session_export_opts(
                 },
             }
         } else {
-            let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-                Ok(m) => m,
-                Err(e) => return s.set_err(e.to_string()),
-            };
             match ext.as_str() {
                 "png" => {
+                    let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+                        Ok(m) => m,
+                        Err(e) => return s.set_err(e.to_string()),
+                    };
                     let sz = if size == 0 { 512 } else { size as usize };
                     forma_core::render::render_view_png_bytes(&mesh, sz, view)
                 }
                 "svg" => {
+                    let mesh = match scene.merged_mesh(part_opt.as_deref()) {
+                        Ok(m) => m,
+                        Err(e) => return s.set_err(e.to_string()),
+                    };
                     let title = part_opt.as_deref().unwrap_or("FORMA PART");
                     forma_core::render::render_blueprint_svg_string(&mesh, title)
                         .map(|svg| svg.into_bytes())
                 }
-                other => forma_core::export::export_mesh_bytes_with_opts(&mesh, other, scene.unit, quantize_flag),
+                other => scene
+                    .export_part_bytes_with_opts(other, part_opt.as_deref(), scene.unit, quantize_flag)
+                    .map(|(b, _)| b)
+                    .map_err(|e| e.to_string()),
             }
         };
         match bytes_res {

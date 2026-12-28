@@ -426,6 +426,7 @@ pub fn apply_spatial_shader(
         metallic: m,
         roughness: r,
         shader: Some(shader),
+        extras: Vec::new(),
     };
 
     if tag_filter.is_none() {

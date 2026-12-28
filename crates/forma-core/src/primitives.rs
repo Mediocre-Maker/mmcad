@@ -495,55 +495,16 @@ pub fn make_arc_tube(
     make_tube(&pts, tube_r, ring_segs, false, op_id)
 }
 
-/// Extrude a 2D simple polygon along Z from z0 to z1.
+/// Extrude a 2D simple polygon along Z from z0 to z1 (auto-cleans near-coincident duplicate points).
 pub fn make_extrude_2d(pts_2d: &[(f64, f64)], z0: f64, z1: f64, op_id: u32) -> Result<PolyMesh, String> {
-    if pts_2d.len() < 3 {
-        return Err("extrude_2d requires at least 3 2D points".into());
-    }
-    if pts_2d.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
-        return Err("extrude_2d polygon contains non-finite coordinates".into());
-    }
-    if !z0.is_finite() || !z1.is_finite() || (z1 - z0).abs() <= 1e-9 {
-        return Err(format!("extrude_2d requires |z1 - z0| > 0 (got z0={z0}, z1={z1})"));
-    }
-    // Reject consecutive or closing duplicate points and check non-degenerate signed area
-    let mut area2 = 0.0;
-    let n = pts_2d.len();
-    for i in 0..n {
-        let (x0, y0) = pts_2d[i];
-        let (x1, y1) = pts_2d[(i + 1) % n];
-        if crate::det_math::hypot(x1 - x0, y1 - y0) <= 1e-9 {
-            return Err("extrude_2d polygon contains duplicate consecutive or closing points".into());
-        }
-        area2 += x0 * y1 - x1 * y0;
-    }
-    if !area2.is_finite() || area2.abs() <= 1e-12 {
-        return Err("extrude_2d requires non-degenerate 2D polygon with positive area".into());
-    }
-    let pts: Vec<(f64, f64)> = if area2 < 0.0 {
-        pts_2d.iter().rev().copied().collect()
-    } else {
-        pts_2d.to_vec()
-    };
-    crate::curves::validate_extrude2d_contours(&pts, &[])?;
-
-    let mut m = PolyMesh::new();
-    let mut bot = Vec::with_capacity(n);
-    let mut top = Vec::with_capacity(n);
-    for &(x, y) in &pts {
-        bot.push(m.add_vert(Vec3::new(x, y, z0)));
-        top.push(m.add_vert(Vec3::new(x, y, z1)));
-    }
-    for i in 0..n {
-        let j = (i + 1) % n;
-        m.add_face(smallvec![bot[i], bot[j], top[j], top[i]], op_id, Some("side"));
-    }
-    let bot_rev: smallvec::SmallVec<[usize; 4]> = bot.iter().rev().copied().collect();
-    m.add_face(bot_rev, op_id, Some("bottom"));
-    let top_f: smallvec::SmallVec<[usize; 4]> = top.iter().copied().collect();
-    m.add_face(top_f, op_id, Some("top"));
-    m.ensure_outward_winding();
-    Ok(m)
+    crate::curves::make_extrude_2d_on_plane(
+        pts_2d,
+        &[],
+        z0,
+        z1,
+        crate::curves::SketchPlane::Xy,
+        op_id,
+    )
 }
 
 /// Hollow cylinder / pipe aligned with Z, centered at origin (`z in [-h/2, +h/2]`).
@@ -1071,7 +1032,7 @@ pub fn make_gear(
     }
 
     // Build symmetric radial levels (r, half_angle) for one tooth from root r_f to tip r_a
-    const INV_SEGS: usize = 7;
+    const INV_SEGS: usize = 4;
     let mut levels: Vec<(f64, f64)> = Vec::with_capacity(INV_SEGS + 2);
     if has_radial_flank {
         levels.push((r_f, psi_b));
@@ -1093,8 +1054,7 @@ pub fn make_gear(
             levels.push((r, psi_b - (crate::det_math::tan(phi) - phi)));
         }
     }
-    let k_top = levels.len() - 1;
-    let root_segs = ((theta_gap / 0.16).ceil() as usize).clamp(3, 6);
+    let root_segs = if theta_gap <= 0.14 { 1 } else { 2 };
     let hz = 0.5 * height;
 
     let mut m = PolyMesh::new();
@@ -1102,64 +1062,29 @@ pub fn make_gear(
     let total_outer = teeth * pts_per_tooth;
     let mut out_bot: Vec<usize> = Vec::with_capacity(total_outer);
     let mut out_top: Vec<usize> = Vec::with_capacity(total_outer);
-    // Inner root-circle ring (L_0, U_0, R_1..R_{root_segs-1} per tooth) in strictly increasing angle
-    let mut ring_bot: Vec<usize> = Vec::with_capacity(teeth * (root_segs + 1));
-    let mut ring_top: Vec<usize> = Vec::with_capacity(teeth * (root_segs + 1));
-    let mut ring_angles: Vec<f64> = Vec::with_capacity(teeth * (root_segs + 1));
-    // Per-tooth index lookup for flank quads: (lower_bot, lower_top, tip_bot, tip_top, upper_bot, upper_top)
-    let mut tooth_lv: Vec<(Vec<usize>, Vec<usize>, usize, usize, Vec<usize>, Vec<usize>)> =
-        Vec::with_capacity(teeth);
 
-    let push_pair = |m: &mut PolyMesh, r: f64, ang: f64, ob: &mut Vec<usize>, ot: &mut Vec<usize>| -> (usize, usize) {
+    let push_pair = |m: &mut PolyMesh, r: f64, ang: f64, ob: &mut Vec<usize>, ot: &mut Vec<usize>| {
         let (s, c) = crate::det_math::sin_cos(ang);
         let x = r * c;
         let y = r * s;
-        let bi = m.add_vert(Vec3::new(x, y, -hz));
-        let ti = m.add_vert(Vec3::new(x, y, hz));
-        ob.push(bi);
-        ot.push(ti);
-        (bi, ti)
+        ob.push(m.add_vert(Vec3::new(x, y, -hz)));
+        ot.push(m.add_vert(Vec3::new(x, y, hz)));
     };
 
     for ti in 0..teeth {
         let th = pitch_ang * (ti as f64);
-        let mut lb = Vec::with_capacity(levels.len());
-        let mut lt = Vec::with_capacity(levels.len());
-        for (li, &(r, psi)) in levels.iter().enumerate() {
-            let ang = th - psi;
-            let (bi, tpi) = push_pair(&mut m, r, ang, &mut out_bot, &mut out_top);
-            lb.push(bi);
-            lt.push(tpi);
-            if li == 0 {
-                ring_bot.push(bi);
-                ring_top.push(tpi);
-                ring_angles.push(ang);
-            }
+        for &(r, psi) in &levels {
+            push_pair(&mut m, r, th - psi, &mut out_bot, &mut out_top);
         }
-        let (tip_b, tip_t) = push_pair(&mut m, r_a, th, &mut out_bot, &mut out_top);
-        let mut ub = vec![0usize; levels.len()];
-        let mut ut = vec![0usize; levels.len()];
-        for li in (0..levels.len()).rev() {
-            let (r, psi) = levels[li];
-            let ang = th + psi;
-            let (bi, tpi) = push_pair(&mut m, r, ang, &mut out_bot, &mut out_top);
-            ub[li] = bi;
-            ut[li] = tpi;
-            if li == 0 {
-                ring_bot.push(bi);
-                ring_top.push(tpi);
-                ring_angles.push(ang);
-            }
+        push_pair(&mut m, r_a, th, &mut out_bot, &mut out_top);
+        for &(r, psi) in levels.iter().rev() {
+            push_pair(&mut m, r, th + psi, &mut out_bot, &mut out_top);
         }
         let a0 = th + psi_root;
         for rs in 1..root_segs {
             let ang = a0 + theta_gap * (rs as f64) / (root_segs as f64);
-            let (bi, tpi) = push_pair(&mut m, r_f, ang, &mut out_bot, &mut out_top);
-            ring_bot.push(bi);
-            ring_top.push(tpi);
-            ring_angles.push(ang);
+            push_pair(&mut m, r_f, ang, &mut out_bot, &mut out_top);
         }
-        tooth_lv.push((lb, lt, tip_b, tip_t, ub, ut));
     }
 
     // 1. Outer perimeter side walls
@@ -1173,54 +1098,61 @@ pub fn make_gear(
         );
     }
 
-    // 2. Tooth top (+Z) and bottom (-Z) cap strips above root circle r_f
-    for (lb, lt, tip_b, tip_t, ub, ut) in &tooth_lv {
-        for k in 1..=k_top {
-            m.add_face(smallvec![lt[k - 1], lt[k], ut[k], ut[k - 1]], op_id, Some("top"));
-            m.add_face(smallvec![ub[k - 1], ub[k], lb[k], lb[k - 1]], op_id, Some("bottom"));
-        }
-        m.add_face(smallvec![lt[k_top], *tip_t, ut[k_top]], op_id, Some("top"));
-        m.add_face(smallvec![ub[k_top], *tip_b, lb[k_top]], op_id, Some("bottom"));
-    }
-
-    // 3. Hub / bore core inside root circle r_f
-    let n_ring = ring_top.len();
+    // 2. Full balanced top (+Z) and bottom (-Z) cap triangulation over outer tooth contour + optional bore
+    let out_2d: Vec<(f64, f64)> = out_top
+        .iter()
+        .map(|&vi| (m.verts[vi].x, m.verts[vi].y))
+        .collect();
     if has_bore {
-        let mut bore_bot = Vec::with_capacity(n_ring);
-        let mut bore_top = Vec::with_capacity(n_ring);
-        for &ang in &ring_angles {
+        // Use a balanced uniform bore segment count instead of inflating bore quads to n_out.
+        let bore_segs = 24usize.min(total_outer.max(12));
+        let mut bore_bot = Vec::with_capacity(bore_segs);
+        let mut bore_top = Vec::with_capacity(bore_segs);
+        let mut bore_2d: Vec<(f64, f64)> = Vec::with_capacity(bore_segs);
+        for bi in 0..bore_segs {
+            // Clockwise orientation for inner hole loop
+            let ang = -2.0 * std::f64::consts::PI * (bi as f64) / (bore_segs as f64);
             let (s, c) = crate::det_math::sin_cos(ang);
-            bore_bot.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, -hz)));
-            bore_top.push(m.add_vert(Vec3::new(r_bore * c, r_bore * s, hz)));
+            let x = r_bore * c;
+            let y = r_bore * s;
+            bore_bot.push(m.add_vert(Vec3::new(x, y, -hz)));
+            bore_top.push(m.add_vert(Vec3::new(x, y, hz)));
+            bore_2d.push((x, y));
         }
-        for i in 0..n_ring {
-            let ni = (i + 1) % n_ring;
-            // Inner bore wall (inward normal toward Z axis)
+        for i in 0..bore_segs {
+            let ni = (i + 1) % bore_segs;
             m.add_face(
-                smallvec![bore_bot[ni], bore_bot[i], bore_top[i], bore_top[ni]],
+                smallvec![bore_bot[i], bore_bot[ni], bore_top[ni], bore_top[i]],
                 op_id,
                 Some("bore"),
             );
-            // Top annulus (+Z)
-            m.add_face(
-                smallvec![bore_top[i], ring_top[i], ring_top[ni], bore_top[ni]],
-                op_id,
-                Some("top"),
-            );
-            // Bottom annulus (-Z)
-            m.add_face(
-                smallvec![bore_bot[ni], ring_bot[ni], ring_bot[i], bore_bot[i]],
-                op_id,
-                Some("bottom"),
-            );
+        }
+        let top_tris = crate::curves::triangulate_planar_loops_with_holes(
+            &out_2d,
+            &out_top,
+            std::slice::from_ref(&bore_2d),
+            std::slice::from_ref(&bore_top),
+        );
+        let bot_tris = crate::curves::triangulate_planar_loops_with_holes(
+            &out_2d,
+            &out_bot,
+            std::slice::from_ref(&bore_2d),
+            std::slice::from_ref(&bore_bot),
+        );
+        for [a, b, c] in top_tris {
+            m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        }
+        for [a, b, c] in bot_tris {
+            m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
         }
     } else {
-        let c_bot = m.add_vert(Vec3::new(0.0, 0.0, -hz));
-        let c_top = m.add_vert(Vec3::new(0.0, 0.0, hz));
-        for i in 0..n_ring {
-            let ni = (i + 1) % n_ring;
-            m.add_face(smallvec![c_top, ring_top[i], ring_top[ni]], op_id, Some("top"));
-            m.add_face(smallvec![c_bot, ring_bot[ni], ring_bot[i]], op_id, Some("bottom"));
+        let top_tris = crate::curves::triangulate_planar_loops_with_holes(&out_2d, &out_top, &[], &[]);
+        let bot_tris = crate::curves::triangulate_planar_loops_with_holes(&out_2d, &out_bot, &[], &[]);
+        for [a, b, c] in top_tris {
+            m.add_face(smallvec![a, b, c], op_id, Some("top"));
+        }
+        for [a, b, c] in bot_tris {
+            m.add_face(smallvec![a, c, b], op_id, Some("bottom"));
         }
     }
 
@@ -1229,7 +1161,8 @@ pub fn make_gear(
 }
 
 pub use crate::curves::{
-    make_bevel_extrude_2d, make_loft3d, make_loft3d_ex, make_strand, make_strand_with_band,
-    on_hull_normal, on_hull_point, BevelExtrudeMode, BevelExtrudeParams, HullParams,
-    Loft3dSectionInput, StrandParams,
+    clean_contour_2d, fillet_contour_2d, make_bevel_extrude_2d, make_extrude_2d_on_plane,
+    make_loft3d, make_loft3d_ex, make_strand, make_strand_with_band, on_hull_normal,
+    on_hull_point, BevelExtrudeMode, BevelExtrudeParams, HullParams, Loft3dSectionInput,
+    SketchPlane, StrandParams,
 };

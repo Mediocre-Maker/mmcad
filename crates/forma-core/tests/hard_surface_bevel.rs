@@ -294,6 +294,7 @@ fn test_backward_compat_untextured_default_cad_glb() {
         metallic: 0.2,
         roughness: 0.4,
         shader: None,
+        extras: Vec::new(),
     });
     let glb = write_glb_bytes_with_unit(&b, true, LengthUnit::Mm).unwrap();
     let (gltf, _bin) = parse_glb(&glb);

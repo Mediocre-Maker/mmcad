@@ -27,6 +27,12 @@ enum Tok {
     Comma,
     Eq,
     Pipe,
+    EqEq,
+    Ne,
+    Ge,
+    Gt,
+    Le,
+    Lt,
     Plus,
     Minus,
     Star,
@@ -76,10 +82,23 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             line += 1;
             i += 1;
             if depth == 0 {
-                if matches!(out.last(), Some((Tok::Pipe | Tok::Eq, _))) {
+                if matches!(
+                    out.last(),
+                    Some((
+                        Tok::Pipe
+                            | Tok::Eq
+                            | Tok::EqEq
+                            | Tok::Ne
+                            | Tok::Ge
+                            | Tok::Gt
+                            | Tok::Le
+                            | Tok::Lt,
+                        _
+                    ))
+                ) {
                     continue;
                 }
-                // Peek ahead: if next non-space/comment char is '|', skip newline (multi-line pipeline!)
+                // Peek ahead: if next non-space/comment char is '|' or comparison op, skip newline
                 let mut k = i;
                 while k < chars.len() {
                     if chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\r' || chars[k] == '\n' {
@@ -92,7 +111,13 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                         break;
                     }
                 }
-                if k < chars.len() && chars[k] == '|' {
+                if k < chars.len()
+                    && (chars[k] == '|'
+                        || chars[k] == '<'
+                        || chars[k] == '>'
+                        || (k + 1 < chars.len()
+                            && matches!((chars[k], chars[k + 1]), ('=', '=') | ('!', '='))))
+                {
                     continue;
                 }
                 out.push((Tok::Newline, line));
@@ -105,7 +130,41 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             '[' => { depth += 1; out.push((Tok::LBracket, line)); i += 1; }
             ']' => { depth = (depth - 1).max(0); out.push((Tok::RBracket, line)); i += 1; }
             ',' => { out.push((Tok::Comma, line)); i += 1; }
-            '=' => { out.push((Tok::Eq, line)); i += 1; }
+            '=' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::EqEq, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Eq, line));
+                    i += 1;
+                }
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Ne, line));
+                    i += 2;
+                } else {
+                    return Err(format!("line {line}: unexpected character '!' (use '!=')"));
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Ge, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Gt, line));
+                    i += 1;
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    out.push((Tok::Le, line));
+                    i += 2;
+                } else {
+                    out.push((Tok::Lt, line));
+                    i += 1;
+                }
+            }
             '|' => { out.push((Tok::Pipe, line)); i += 1; }
             '+' => { out.push((Tok::Plus, line)); i += 1; }
             '-' => { out.push((Tok::Minus, line)); i += 1; }
@@ -169,6 +228,8 @@ struct InstVal {
     rotation_deg: Vec3,
     scale: Vec3,
     baked: Arc<PolyMesh>,
+    node_extras: forma_core::mesh::ExtrasMap,
+    extra_sockets: forma_core::mesh::SocketMap,
 }
 
 #[derive(Debug, Clone)]
@@ -307,18 +368,34 @@ impl Val {
         }
     }
     fn as_mesh_list(&self, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+        let mut out = Vec::new();
+        self.collect_meshes_rec(&mut out, ctx)?;
+        if out.is_empty() {
+            return Err(format!("{ctx}: solid list must not be empty"));
+        }
+        Ok(out)
+    }
+    fn collect_meshes_rec(&self, out: &mut Vec<PolyMesh>, ctx: &str) -> Result<(), String> {
         match self {
+            Val::Mesh(m) => {
+                if out.len() >= MAX_BATCH_POINTS {
+                    return Err(format!("{ctx}: solid list count exceeds limit ({MAX_BATCH_POINTS})"));
+                }
+                out.push((**m).clone());
+                Ok(())
+            }
+            Val::Inst(iv) => {
+                if out.len() >= MAX_BATCH_POINTS {
+                    return Err(format!("{ctx}: solid list count exceeds limit ({MAX_BATCH_POINTS})"));
+                }
+                out.push((*iv.baked).clone());
+                Ok(())
+            }
             Val::List(items) => {
-                if items.is_empty() {
-                    return Err(format!("{ctx}: solid list must not be empty"));
+                for it in items {
+                    it.collect_meshes_rec(out, ctx)?;
                 }
-                if items.len() > MAX_BATCH_POINTS {
-                    return Err(format!(
-                        "{ctx}: solid list count {} exceeds limit ({MAX_BATCH_POINTS})",
-                        items.len()
-                    ));
-                }
-                items.iter().map(|it| it.as_mesh(ctx)).collect()
+                Ok(())
             }
             _ => Err(format!("{ctx}: expected list of meshes")),
         }
@@ -347,7 +424,7 @@ struct MacroDef {
 fn is_reserved_ident(s: &str) -> bool {
     matches!(
         s,
-        "def" | "for" | "in" | "true" | "True" | "false" | "False" | "none" | "None" | "pi" | "PI"
+        "def" | "assert" | "for" | "in" | "true" | "True" | "false" | "False" | "none" | "None" | "pi" | "PI"
     )
 }
 
@@ -440,6 +517,13 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
+        "connected" => &["target", "parts", "tol"],
+        "grounded" => &["target", "parts", "z", "z_plane", "tol"],
+        "wall_around_hole" => &["part", "selector", "hole", "tag", "at"],
+        "fillet2d" | "fillet_2d" => &["points", "pts", "r", "radius", "closed", "segs", "segments"],
+        "component" | "group" => &["parts", "items"],
+        "pivot" => &["at", "x", "y", "z"],
+        "socket" | "marker" => &["part", "name", "at", "pos", "rot", "rotate"],
         "section" => &["part", "z"],
         "units" | "unit" => &["unit", "name"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
@@ -453,9 +537,9 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "arc_tube" => &["center", "at", "rx", "r_x", "rz", "r_z", "start", "start_deg", "a0", "end", "end_deg", "a1", "r", "tube_r", "radius", "segs", "segments", "arc_segs", "rot", "rotate", "z0"],
         "tube" => &["points", "pts", "r", "radius", "segs", "segments", "closed", "rot", "rotate", "at", "center", "z0"],
         "extrude2d" => &[
-            "points", "pts", "z0", "z1", "holes",
+            "points", "pts", "z0", "z1", "y0", "y1", "x0", "x1", "h", "height", "center", "plane", "holes",
             "bevel", "mode", "angle", "slope", "dir", "spread", "edge", "edge_thickness", "crease",
-            "rot", "rotate", "at", "center",
+            "rot", "rotate", "at",
         ],
         "bevel_extrude" | "ridge_extrude" => &[
             "points", "pts", "z0", "z1", "mode", "bevel", "angle", "slope",
@@ -528,7 +612,14 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
 
 fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
     Some(match op_name {
-        "add" | "union" | "cut" | "sub" | "diff" | "intersect" => &["other", "at"],
+        "add" | "union" | "intersect" => &["other", "at"],
+        "cut" | "sub" | "diff" => &["other", "at", "tag"],
+        "fillet2d" | "fillet_2d" => &["r", "radius", "closed", "segs", "segments"],
+        "connected" => &["tol"],
+        "grounded" => &["z", "z_plane", "tol"],
+        "wall_around_hole" => &["selector", "hole", "tag", "at"],
+        "pivot" => &["at", "x", "y", "z"],
+        "socket" | "marker" => &["name", "at", "pos", "rot", "rotate"],
         "bevel" => &["edges", "w", "width", "r", "radius", "segs", "segments", "angle", "slope"],
         "shell" => &["t", "thickness", "wall", "open_top"],
         "extrude" => &["faces", "dist", "d"],
@@ -602,6 +693,8 @@ struct Parser<'a> {
     macros: HashMap<String, MacroDef>,
     consumed_ptrs: Vec<usize>,
     pending_overrides: Vec<String>,
+    last_witness: Option<([f64; 3], String)>,
+    last_cmp: Option<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -760,12 +853,37 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    fn resolve_predicate_meshes(&self, target_opt: Option<&Val>, ctx: &str) -> Result<Vec<PolyMesh>, String> {
+        match target_opt {
+            None => {
+                let active = self.scene.active_assembly_parts();
+                if active.is_empty() {
+                    return Err(format!("{ctx}: scene has no active parts"));
+                }
+                Ok(active.into_iter().map(|(_, m)| m.clone()).collect())
+            }
+            Some(Val::Str(s)) if s.trim().eq_ignore_ascii_case("scene") || s.trim().is_empty() => {
+                let active = self.scene.active_assembly_parts();
+                if active.is_empty() {
+                    return Err(format!("{ctx}: scene has no active parts"));
+                }
+                Ok(active.into_iter().map(|(_, m)| m.clone()).collect())
+            }
+            Some(Val::Mesh(m)) => Ok(vec![(**m).clone()]),
+            Some(Val::Inst(iv)) => Ok(vec![(*iv.baked).clone()]),
+            Some(v @ Val::List(_)) => v.as_mesh_list(ctx),
+            Some(_) => Err(format!("{ctx}: target must be a mesh, list of meshes, or 'scene'")),
+        }
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn eval_span(&mut self, start: usize, end: usize) -> Result<Val, String> {
         let saved_pos = self.pos;
         let saved_end = self.end;
         self.pos = start;
         self.end = end;
-        let res = self.parse_pipe();
+        let res = self.parse_expr();
         let final_pos = self.pos;
         let err_line = self.line();
         self.pos = saved_pos;
@@ -826,7 +944,12 @@ impl<'a> Parser<'a> {
                 if let Val::List(items) = val {
                     let cnt = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
                     let any_used = items.iter().any(|x| {
-                        matches!(x, Val::Mesh(a) if self.consumed_ptrs.contains(&(Arc::as_ptr(a) as usize)))
+                        matches!(
+                            x,
+                            Val::Mesh(a)
+                                if self.consumed_ptrs.contains(&(Arc::as_ptr(a) as usize))
+                                    || self.scene.part_name_for_arc(a).is_some()
+                        )
                     });
                     if cnt > 0 && !any_used {
                         dropped.push((name.as_str(), cnt));
@@ -1004,6 +1127,9 @@ impl<'a> Parser<'a> {
             if name == "def" {
                 return self.parse_def();
             }
+            if name == "assert" && !(self.pos + 1 < self.end && matches!(self.toks[self.pos + 1].0, Tok::Eq)) {
+                return self.parse_assert();
+            }
             if self.pos + 1 < self.end && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
                 let stmt_line = self.line();
                 if is_reserved_ident(&name) {
@@ -1056,7 +1182,7 @@ impl<'a> Parser<'a> {
                 while matches!(self.peek(), Tok::Newline) {
                     self.bump();
                 }
-                let val = self.parse_pipe()?;
+                let val = self.parse_expr()?;
                 if name.starts_with('_') {
                     // Local `_`-prefixed binding: keep in evaluation scope only, excluded from scene.parts
                     let val = match val {
@@ -1093,6 +1219,8 @@ impl<'a> Parser<'a> {
                             translation: iv.translation,
                             rotation_deg: iv.rotation_deg,
                             scale: iv.scale,
+                            node_extras: iv.node_extras,
+                            extra_sockets: iv.extra_sockets,
                         };
                         self.scene
                             .set_instance(&name, spec)
@@ -1109,6 +1237,8 @@ impl<'a> Parser<'a> {
                                     translation: iv.translation,
                                     rotation_deg: iv.rotation_deg,
                                     scale: iv.scale,
+                                    node_extras: iv.node_extras,
+                                    extra_sockets: iv.extra_sockets,
                                 };
                                 self.scene
                                     .set_instance(&child_name, spec)
@@ -1126,7 +1256,7 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
         }
-        let val = self.parse_pipe()?;
+        let val = self.parse_expr()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
         match val {
             Val::Mesh(m) => {
@@ -1146,6 +1276,8 @@ impl<'a> Parser<'a> {
                                 translation: iv.translation,
                                 rotation_deg: iv.rotation_deg,
                                 scale: iv.scale,
+                                node_extras: iv.node_extras,
+                                extra_sockets: iv.extra_sockets,
                             },
                         )
                         .map_err(|e| e.to_string())?;
@@ -1163,6 +1295,161 @@ impl<'a> Parser<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    fn parse_assert(&mut self) -> Result<(), String> {
+        let line = self.line();
+        self.bump(); // 'assert'
+        self.last_witness = None;
+        self.last_cmp = None;
+        let mut label: Option<String> = None;
+
+        // Disambiguate `assert(expr [, label | msg=label | label=label])` vs `assert expr [, label]`
+        let mut paren_form = false;
+        if matches!(self.peek(), Tok::LParen) {
+            let mut k = self.pos;
+            let mut d = 0i32;
+            while k < self.end {
+                match self.toks[k].0 {
+                    Tok::LParen | Tok::LBracket => d += 1,
+                    Tok::RParen => {
+                        d -= 1;
+                        if d == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    Tok::RBracket => d -= 1,
+                    _ => {}
+                }
+                k += 1;
+            }
+            if d == 0 && (k >= self.end || matches!(self.toks[k].0, Tok::Newline | Tok::Eof)) {
+                paren_form = true;
+            }
+        }
+
+        let val = if paren_form {
+            self.bump(); // '('
+            let v = self.parse_expr()?;
+            if matches!(self.peek(), Tok::Comma) {
+                self.bump();
+                if matches!(self.peek(), Tok::Ident(ref s) if s == "msg" || s == "label")
+                    && self.pos + 1 < self.end
+                    && matches!(self.toks[self.pos + 1].0, Tok::Eq)
+                {
+                    self.bump();
+                    self.bump();
+                }
+                let lv = self.parse_expr()?;
+                label = Some(lv.as_str(&format!("line {line}: assert"))?.to_string());
+                if matches!(self.peek(), Tok::Comma) {
+                    self.bump();
+                }
+            }
+            self.expect(&Tok::RParen)?;
+            v
+        } else {
+            let v = self.parse_expr()?;
+            if matches!(self.peek(), Tok::Comma) {
+                self.bump();
+                let lv = self.parse_expr()?;
+                label = Some(lv.as_str(&format!("line {line}: assert"))?.to_string());
+            }
+            v
+        };
+
+        let passed = match val {
+            Val::Bool(b) => b,
+            Val::Num(n) => n.is_finite() && n != 0.0,
+            _ => return Err(format!("line {line}: assert expects boolean or numeric condition")),
+        };
+        if !passed {
+            let lbl = label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" '{s}'"))
+                .unwrap_or_default();
+            let (at, wit_detail) = match self.last_witness.take() {
+                Some((p, d)) => (p, d),
+                None => ([0.0, 0.0, 0.0], String::new()),
+            };
+            let cmp_detail = self.last_cmp.take().unwrap_or_default();
+            let detail = match (cmp_detail.is_empty(), wit_detail.is_empty()) {
+                (false, false) => format!("{cmp_detail}; {wit_detail}"),
+                (false, true) => cmp_detail,
+                (true, false) => wit_detail,
+                (true, true) => "condition evaluated to false".to_string(),
+            };
+            return Err(format!(
+                "assertion failed (line {line}{lbl}): {detail} at=({:.3}, {:.3}, {:.3})",
+                at[0], at[1], at[2]
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    fn parse_expr(&mut self) -> Result<Val, String> {
+        let lhs = self.parse_pipe()?;
+        let op = match self.peek() {
+            Tok::EqEq | Tok::Ne | Tok::Ge | Tok::Gt | Tok::Le | Tok::Lt => self.bump(),
+            _ => return Ok(lhs),
+        };
+        let lhs_witness = self.last_witness.clone();
+        let rhs = self.parse_pipe()?;
+        if self.last_witness.is_none() {
+            self.last_witness = lhs_witness;
+        }
+        let op_s = match op {
+            Tok::EqEq => "==",
+            Tok::Ne => "!=",
+            Tok::Ge => ">=",
+            Tok::Gt => ">",
+            Tok::Le => "<=",
+            Tok::Lt => "<",
+            _ => unreachable!(),
+        };
+        let res = match (&lhs, &rhs) {
+            (Val::Num(a), Val::Num(b)) => {
+                let ok = match op {
+                    Tok::EqEq => (a - b).abs() <= 1e-9,
+                    Tok::Ne => (a - b).abs() > 1e-9,
+                    Tok::Ge => *a >= *b - 1e-12,
+                    Tok::Gt => *a > *b,
+                    Tok::Le => *a <= *b + 1e-12,
+                    Tok::Lt => *a < *b,
+                    _ => unreachable!(),
+                };
+                self.last_cmp = Some(format!("lhs={a:.4} {op_s} rhs={b:.4}"));
+                ok
+            }
+            (Val::Bool(a), Val::Bool(b)) => match op {
+                Tok::EqEq => {
+                    self.last_cmp = Some(format!("lhs={a} == rhs={b}"));
+                    a == b
+                }
+                Tok::Ne => {
+                    self.last_cmp = Some(format!("lhs={a} != rhs={b}"));
+                    a != b
+                }
+                _ => return Err(format!("line {}: operator '{op_s}' is not valid for bools", self.line())),
+            },
+            (Val::Str(a), Val::Str(b)) => match op {
+                Tok::EqEq => {
+                    self.last_cmp = Some(format!("lhs='{a}' == rhs='{b}'"));
+                    a == b
+                }
+                Tok::Ne => {
+                    self.last_cmp = Some(format!("lhs='{a}' != rhs='{b}'"));
+                    a != b
+                }
+                _ => return Err(format!("line {}: operator '{op_s}' is not valid for strings", self.line())),
+            },
+            _ => return Err(format!("line {}: incompatible operands for '{op_s}'", self.line())),
+        };
+        Ok(Val::Bool(res))
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
@@ -1377,7 +1664,7 @@ impl<'a> Parser<'a> {
                     self.bump();
                     return Ok(Val::List(Vec::new()));
                 }
-                let first = self.parse_pipe()?;
+                let first = self.parse_expr()?;
                 if matches!(self.peek(), Tok::Comma) {
                     let mut items = vec![first];
                     while matches!(self.peek(), Tok::Comma) {
@@ -1385,7 +1672,7 @@ impl<'a> Parser<'a> {
                         if matches!(self.peek(), Tok::RParen) {
                             break;
                         }
-                        items.push(self.parse_pipe()?);
+                        items.push(self.parse_expr()?);
                     }
                     self.expect(&Tok::RParen)?;
                     Ok(Val::List(items))
@@ -1508,7 +1795,7 @@ impl<'a> Parser<'a> {
 
                 let mut items = Vec::new();
                 while !matches!(self.peek(), Tok::RBracket | Tok::Eof) {
-                    items.push(self.parse_pipe()?);
+                    items.push(self.parse_expr()?);
                     if matches!(self.peek(), Tok::Comma) {
                         self.bump();
                     } else {
@@ -1580,6 +1867,9 @@ impl<'a> Parser<'a> {
                                 | "cm"
                                 | "m"
                                 | "in"
+                                | "xy"
+                                | "xz"
+                                | "yz"
                                 | "fbm"
                                 | "ridged"
                                 | "strata"
@@ -1619,7 +1909,7 @@ impl<'a> Parser<'a> {
                     if kw_args.contains_key(&k) {
                         return Err(format!("line {arg_line}: duplicate keyword argument '{k}'"));
                     }
-                    let v = self.parse_pipe()?;
+                    let v = self.parse_expr()?;
                     kw_args.insert(k, v);
                 } else {
                     if !kw_args.is_empty() {
@@ -1627,7 +1917,7 @@ impl<'a> Parser<'a> {
                             "line {arg_line}: positional argument cannot follow keyword argument"
                         ));
                     }
-                    pos_args.push(self.parse_pipe()?);
+                    pos_args.push(self.parse_expr()?);
                 }
             } else {
                 if !kw_args.is_empty() {
@@ -1635,7 +1925,7 @@ impl<'a> Parser<'a> {
                         "line {arg_line}: positional argument cannot follow keyword argument"
                     ));
                 }
-                pos_args.push(self.parse_pipe()?);
+                pos_args.push(self.parse_expr()?);
             }
             if matches!(self.peek(), Tok::Comma) {
                 self.bump();
@@ -1983,11 +2273,109 @@ impl<'a> Parser<'a> {
                 return Ok(Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]));
             }
             "clearance" => {
-                let ma = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?.as_mesh(&ctx)?;
-                let mb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?.as_mesh(&ctx)?;
-                let rep = forma_core::spatial::clearance(&ma, &mb);
-                self.scene.push_note(rep.summary("a", "b"));
-                return Ok(Val::Num(rep.min_distance));
+                let va = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?;
+                let vb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?;
+                let ma = va.as_mesh_list(&ctx).or_else(|_| va.as_mesh(&ctx).map(|m| vec![m]))?;
+                let mb = vb.as_mesh_list(&ctx).or_else(|_| vb.as_mesh(&ctx).map(|m| vec![m]))?;
+                let mut best: Option<forma_core::spatial::SignedClearanceReport> = None;
+                for a in &ma {
+                    for b in &mb {
+                        let rep = forma_core::spatial::signed_clearance(a, b);
+                        if best.as_ref().is_none_or(|cur| rep.signed_distance < cur.signed_distance) {
+                            best = Some(rep);
+                        }
+                    }
+                }
+                let rep = best.ok_or(format!("{ctx}: empty mesh operand"))?;
+                self.last_witness = Some((
+                    rep.witness,
+                    format!(
+                        "clearance={:.4} (penetrating={})",
+                        rep.signed_distance, rep.penetrating
+                    ),
+                ));
+                let note = if rep.penetrating {
+                    format!(
+                        "clearance(a, b): min_dist={:.4} penetrating=true at=({:.3},{:.3},{:.3})",
+                        rep.signed_distance, rep.witness[0], rep.witness[1], rep.witness[2]
+                    )
+                } else {
+                    format!(
+                        "clearance(a, b): min_dist={:.4} intersecting={} at=({:.3},{:.3},{:.3})",
+                        rep.signed_distance, rep.intersecting, rep.witness[0], rep.witness[1], rep.witness[2]
+                    )
+                };
+                self.scene.push_note(note);
+                return Ok(Val::Num(rep.signed_distance));
+            }
+            "connected" => {
+                let target_v = pos.first().or_else(|| kw.get("target")).or_else(|| kw.get("parts"));
+                let tol = kw.get("tol").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                return self.eval_connected_op(target_v, tol, &ctx);
+            }
+            "grounded" => {
+                let target_v = pos.first().or_else(|| kw.get("target")).or_else(|| kw.get("parts"));
+                let z_plane = kw.get("z").or_else(|| kw.get("z_plane")).or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let tol = kw.get("tol").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                return self.eval_grounded_op(target_v, z_plane, tol, &ctx);
+            }
+            "wall_around_hole" => {
+                let part_v = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?;
+                return self.eval_hole_wall_op(part_v, pos.get(1), &kw, &ctx);
+            }
+            "fillet2d" | "fillet_2d" => {
+                let pts_v = kw
+                    .get("points")
+                    .or_else(|| kw.get("pts"))
+                    .or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing 2D points"))?;
+                return eval_fillet2d_val(self.scene, pts_v, pos.get(1), &kw, &ctx);
+            }
+            "component" | "group" => {
+                let mut meshes = Vec::new();
+                if let Some(pv) = kw.get("parts").or_else(|| kw.get("items")) {
+                    self.mark_consumed_val(pv);
+                    pv.collect_meshes_rec(&mut meshes, &ctx)?;
+                } else {
+                    for p in &pos {
+                        self.mark_consumed_val(p);
+                        p.collect_meshes_rec(&mut meshes, &ctx)?;
+                    }
+                }
+                if meshes.is_empty() {
+                    return Err(format!("{ctx}: component requires at least one mesh"));
+                }
+                let mut iter = meshes.into_iter();
+                let mut combined = iter.next().unwrap();
+                for m in iter {
+                    combined.append_mesh(&m);
+                }
+                return Ok(Val::Mesh(Arc::new(combined)));
+            }
+            "pivot" => {
+                if pos.is_empty() {
+                    return Err(format!("{ctx}: missing target mesh"));
+                }
+                let mut rest = pos;
+                let base = rest.remove(0);
+                return self.apply_pipe_val(base, "pivot", rest, kw, line);
+            }
+            "socket" | "marker" => {
+                let target = kw
+                    .get("part")
+                    .cloned()
+                    .or_else(|| if !pos.is_empty() && matches!(pos[0], Val::Mesh(_) | Val::Inst(_)) { Some(pos[0].clone()) } else { None })
+                    .ok_or(format!("{ctx}: missing target mesh or instance"))?;
+                let rest = if kw.contains_key("part") { pos } else { pos[1..].to_vec() };
+                return self.apply_pipe_val(target, "socket", rest, kw, line);
+            }
+            "extras" | "node_extras" | "mat_extras" => {
+                if pos.is_empty() {
+                    return Err(format!("{ctx}: missing target mesh or instance"));
+                }
+                let mut rest = pos;
+                let base = rest.remove(0);
+                return self.apply_pipe_val(base, name, rest, kw, line);
             }
             "section" => {
                 let m = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
@@ -2231,8 +2619,48 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec2_list(&ctx)?;
-                let z0 = get_num(1, "z0", Some(0.0))?;
-                let z1 = get_num(2, "z1", Some(1.0))?;
+                let plane = match kw.get("plane") {
+                    None => forma_core::primitives::SketchPlane::Xy,
+                    Some(v) => forma_core::primitives::SketchPlane::parse(v.as_str(&ctx)?)
+                        .map_err(|e| format!("{ctx}: {e}"))?,
+                };
+                let (lo_keys, hi_keys): (&[&str], &[&str]) = match plane {
+                    forma_core::primitives::SketchPlane::Xy => (&["z0"], &["z1"]),
+                    forma_core::primitives::SketchPlane::Xz => (&["y0", "z0"], &["y1", "z1"]),
+                    forma_core::primitives::SketchPlane::Yz => (&["x0", "z0"], &["x1", "z1"]),
+                };
+                let pick_bound = |idx: usize, keys: &[&str]| -> Result<Option<f64>, String> {
+                    for &k in keys {
+                        if let Some(v) = kw.get(k) {
+                            return Ok(Some(v.as_num(&ctx)?));
+                        }
+                    }
+                    pos.get(idx).map(|v| v.as_num(&ctx)).transpose()
+                };
+                let h_opt = kw
+                    .get("h")
+                    .or_else(|| kw.get("height"))
+                    .map(|v| v.as_num(&ctx))
+                    .transpose()?;
+                let center_flag = match kw.get("center") {
+                    Some(Val::Bool(b)) => *b,
+                    _ => false,
+                };
+                let lo_opt = pick_bound(1, lo_keys)?;
+                let hi_opt = pick_bound(2, hi_keys)?;
+                let (w0, w1) = match (lo_opt, hi_opt, h_opt) {
+                    (Some(a), Some(b), _) => (a, b),
+                    (Some(a), None, Some(h)) => (a, a + h),
+                    (None, Some(b), Some(h)) => (b - h, b),
+                    (None, None, Some(h)) => {
+                        if center_flag { (-0.5 * h, 0.5 * h) } else { (0.0, h) }
+                    }
+                    (Some(a), None, None) => (a, a + 1.0),
+                    (None, Some(b), None) => (b - 1.0, b),
+                    (None, None, None) => {
+                        if center_flag { (-0.5, 0.5) } else { (0.0, 1.0) }
+                    }
+                };
                 let bevel_req = kw.get("bevel").or_else(|| kw.get("mode"));
                 let use_bevel_mode = match bevel_req {
                     None => None,
@@ -2265,8 +2693,8 @@ impl<'a> Parser<'a> {
                         .transpose()?
                         .unwrap_or(0.0);
                     let params = forma_core::primitives::BevelExtrudeParams {
-                        z0,
-                        z1,
+                        z0: w0,
+                        z1: w1,
                         mode,
                         angle_deg,
                         dir,
@@ -2275,23 +2703,23 @@ impl<'a> Parser<'a> {
                     };
                     let mut m = forma_core::primitives::make_bevel_extrude_2d(&pts, &params, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
+                    if plane != forma_core::primitives::SketchPlane::Xy {
+                        forma_core::curves::remap_mesh_plane(&mut m, plane);
+                    }
                     apply_optional_crease(&mut m, kw.get("crease"), Some(28.0), &ctx)?;
                     m
-                } else if let Some(holes_v) = kw.get("holes") {
-                    let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
-                    if let Val::List(items) = holes_v {
-                        for h in items {
-                            holes.push(h.as_vec2_list(&ctx)?);
-                        }
-                    } else {
-                        return Err(format!("{ctx}: holes must be list of 2D polygons"));
-                    }
-                    let mut m = forma_core::curves::make_extrude_2d_with_holes(&pts, &holes, z0, z1, op_id)
-                        .map_err(|e| format!("{ctx}: {e}"))?;
-                    apply_optional_crease(&mut m, kw.get("crease"), None, &ctx)?;
-                    m
                 } else {
-                    let mut m = forma_core::primitives::make_extrude_2d(&pts, z0, z1, op_id)
+                    let mut holes: Vec<Vec<(f64, f64)>> = Vec::new();
+                    if let Some(holes_v) = kw.get("holes") {
+                        if let Val::List(items) = holes_v {
+                            for h in items {
+                                holes.push(h.as_vec2_list(&ctx)?);
+                            }
+                        } else {
+                            return Err(format!("{ctx}: holes must be list of 2D polygons"));
+                        }
+                    }
+                    let mut m = forma_core::curves::make_extrude_2d_on_plane(&pts, &holes, w0, w1, plane, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
                     apply_optional_crease(&mut m, kw.get("crease"), None, &ctx)?;
                     m
@@ -2734,7 +3162,10 @@ impl<'a> Parser<'a> {
             mesh.rotate_deg(rv.x, rv.y, rv.z);
         }
         if name != "arc_tube" {
-            if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
+            let at_val = kw.get("at").or_else(|| {
+                kw.get("center").filter(|v| !(name == "extrude2d" && matches!(v, Val::Bool(_))))
+            });
+            if let Some(at) = at_val {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
                     return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
@@ -2788,6 +3219,124 @@ impl<'a> Parser<'a> {
         }
         let op_id = self.scene.next_op();
         match op_name {
+            "fillet2d" | "fillet_2d" => {
+                return eval_fillet2d_val(self.scene, &cur, pos.first(), &kw, &ctx);
+            }
+            "connected" => {
+                let tol = kw.get("tol").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                return self.eval_connected_op(Some(&cur), tol, &ctx);
+            }
+            "grounded" => {
+                let z_plane = kw.get("z").or_else(|| kw.get("z_plane")).or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let tol = kw.get("tol").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                return self.eval_grounded_op(Some(&cur), z_plane, tol, &ctx);
+            }
+            "wall_around_hole" => {
+                return self.eval_hole_wall_op(&cur, pos.first(), &kw, &ctx);
+            }
+            "pivot" => {
+                let p = parse_pivot_vec3(&pos, &kw, &ctx)?;
+                let mut m = cur.as_mesh(&ctx)?;
+                m.pivot = Some(p);
+                return Ok(Val::Mesh(Arc::new(m)));
+            }
+            "socket" | "marker" => {
+                let (sname, anchor) = parse_socket_anchor(&pos, &kw, &ctx)?;
+                return match cur {
+                    Val::Inst(mut iv) => {
+                        forma_core::mesh::sockets_insert(&mut iv.extra_sockets, sname, anchor);
+                        Ok(Val::Inst(iv))
+                    }
+                    other => {
+                        let mut m = other.as_mesh(&ctx)?;
+                        forma_core::mesh::sockets_insert(&mut m.sockets, sname, anchor);
+                        Ok(Val::Mesh(Arc::new(m)))
+                    }
+                };
+            }
+            "extras" | "node_extras" => {
+                let kv_json = parse_extras_map(&kw, &ctx)?;
+                return match cur {
+                    Val::Inst(mut iv) => {
+                        forma_core::mesh::extras_extend(&mut iv.node_extras, &kv_json);
+                        Ok(Val::Inst(iv))
+                    }
+                    other => {
+                        let mut m = other.as_mesh(&ctx)?;
+                        forma_core::mesh::extras_extend(&mut m.node_extras, &kv_json);
+                        Ok(Val::Mesh(Arc::new(m)))
+                    }
+                };
+            }
+            "mat_extras" => {
+                let kv_json = parse_extras_map(&kw, &ctx)?;
+                let mut m = cur.as_mesh(&ctx)?;
+                if m.materials.is_empty() {
+                    m.materials.push(forma_core::Material::default());
+                }
+                for mat in &mut m.materials {
+                    forma_core::mesh::extras_extend(&mut mat.extras, &kv_json);
+                }
+                return Ok(Val::Mesh(Arc::new(m)));
+            }
+            "move" | "translate" if matches!(cur, Val::Inst(_)) => {
+                let Val::Inst(mut iv) = cur else { unreachable!() };
+                let d = if pos.len() == 1 {
+                    pos[0].as_vec3(&ctx)?
+                } else {
+                    Vec3::new(
+                        pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                    )
+                };
+                iv.translation += d;
+                let mut baked = (*iv.baked).clone();
+                baked.translate(d);
+                iv.baked = Arc::new(baked);
+                return Ok(Val::Inst(iv));
+            }
+            "rot" | "rotate" if matches!(cur, Val::Inst(_)) => {
+                let Val::Inst(mut iv) = cur else { unreachable!() };
+                let rv = if pos.len() == 1 {
+                    pos[0].as_vec3(&ctx)?
+                } else {
+                    Vec3::new(
+                        pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                    )
+                };
+                iv.rotation_deg += rv;
+                let mut baked = (*iv.proto).clone();
+                baked.scale(iv.scale);
+                baked.rotate_deg(iv.rotation_deg.x, iv.rotation_deg.y, iv.rotation_deg.z);
+                baked.translate(iv.translation);
+                iv.baked = Arc::new(baked);
+                return Ok(Val::Inst(iv));
+            }
+            "scale" if matches!(cur, Val::Inst(_)) => {
+                let Val::Inst(mut iv) = cur else { unreachable!() };
+                let sv = if pos.len() == 1 {
+                    match &pos[0] {
+                        Val::Num(n) => Vec3::splat(*n),
+                        _ => pos[0].as_vec3(&ctx)?,
+                    }
+                } else {
+                    Vec3::new(
+                        pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
+                        pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
+                        pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0),
+                    )
+                };
+                iv.scale = Vec3::new(iv.scale.x * sv.x, iv.scale.y * sv.y, iv.scale.z * sv.z);
+                let mut baked = (*iv.proto).clone();
+                baked.scale(iv.scale);
+                baked.rotate_deg(iv.rotation_deg.x, iv.rotation_deg.y, iv.rotation_deg.z);
+                baked.translate(iv.translation);
+                iv.baked = Arc::new(baked);
+                return Ok(Val::Inst(iv));
+            }
             "tips" => {
                 let m = cur.as_mesh(&ctx)?;
                 Ok(Val::Frames(m.tip_frames))
@@ -2938,12 +3487,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "inst" => {
-                let proto_arc = match cur {
-                    Val::Mesh(a) => a,
-                    Val::Inst(iv) => iv.baked,
-                    _ => return Err(format!("{ctx}: expected mesh prototype")),
-                };
-                self.eval_inst_val(proto_arc, &pos, &kw, &ctx)
+                match cur {
+                    Val::Mesh(a) => self.eval_inst_val(a, Vec3::ZERO, Vec3::ZERO, Vec3::splat(1.0), &[], &[], &pos, &kw, &ctx),
+                    Val::Inst(iv) => self.eval_inst_val(iv.proto, iv.translation, iv.rotation_deg, iv.scale, &iv.node_extras, &iv.extra_sockets, &pos, &kw, &ctx),
+                    _ => Err(format!("{ctx}: expected mesh prototype")),
+                }
             }
             "place" => {
                 let (prop, frames) = match cur {
@@ -2991,20 +3539,86 @@ impl<'a> Parser<'a> {
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn eval_connected_op(&mut self, target: Option<&Val>, tol: f64, ctx: &str) -> Result<Val, String> {
+        let meshes = self.resolve_predicate_meshes(target, ctx)?;
+        let rep = forma_core::spatial::check_connected(&meshes, tol).map_err(|e| format!("{ctx}: {e}"))?;
+        let msg = format!(
+            "connected={} components={} min_gap={:.4}",
+            rep.connected, rep.components, rep.min_gap
+        );
+        self.scene.push_note(format!(
+            "connected(): {msg} at=({:.3},{:.3},{:.3})",
+            rep.witness[0], rep.witness[1], rep.witness[2]
+        ));
+        self.last_witness = Some((rep.witness, msg));
+        Ok(Val::Bool(rep.connected))
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn eval_grounded_op(&mut self, target: Option<&Val>, z_plane: f64, tol: f64, ctx: &str) -> Result<Val, String> {
+        let meshes = self.resolve_predicate_meshes(target, ctx)?;
+        let rep = forma_core::spatial::check_grounded(&meshes, z_plane, tol).map_err(|e| format!("{ctx}: {e}"))?;
+        let msg = format!(
+            "grounded={} min_z={:.4} z={:.4} delta_z={:+.4} ({})",
+            rep.grounded, rep.min_z, rep.z_plane, rep.delta_z, rep.reason
+        );
+        self.scene.push_note(format!(
+            "grounded(z={:.3}): ok={} min_z={:.4} delta_z={:+.4} at=({:.3},{:.3},{:.3})",
+            rep.z_plane, rep.grounded, rep.min_z, rep.delta_z, rep.witness[0], rep.witness[1], rep.witness[2]
+        ));
+        self.last_witness = Some((rep.witness, msg));
+        Ok(Val::Bool(rep.grounded))
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    fn eval_hole_wall_op(
+        &mut self,
+        part_v: &Val,
+        sel_pos: Option<&Val>,
+        kw: &HashMap<String, Val>,
+        ctx: &str,
+    ) -> Result<Val, String> {
+        let mesh = part_v.as_mesh(ctx)?;
+        let (sel_opt, pt_opt) = parse_hole_query_args(sel_pos, kw, ctx)?;
+        let rep = forma_core::spatial::wall_around_hole(&mesh, sel_opt.as_deref(), pt_opt)
+            .map_err(|e| format!("{ctx}: {e}"))?;
+        let msg = format!(
+            "wall_around_hole={:.4} holes_checked={}",
+            rep.min_wall, rep.holes_checked
+        );
+        self.scene.push_note(format!(
+            "wall_around_hole(): min_wall={:.4} holes={} at=({:.3},{:.3},{:.3})",
+            rep.min_wall, rep.holes_checked, rep.outer_hit[0], rep.outer_hit[1], rep.outer_hit[2]
+        ));
+        self.last_witness = Some((rep.outer_hit, msg));
+        Ok(Val::Num(rep.min_wall))
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[allow(clippy::too_many_arguments)]
     fn eval_inst_val(
         &self,
         proto: Arc<PolyMesh>,
+        base_translation: Vec3,
+        base_rotation_deg: Vec3,
+        base_scale: Vec3,
+        base_extras: &[(String, forma_core::mesh::ExtraVal)],
+        base_sockets: &[(String, forma_core::mesh::SocketAnchor)],
         pos: &[Val],
         kw: &HashMap<String, Val>,
         ctx: &str,
     ) -> Result<Val, String> {
         let scale = if let Some(sv) = kw.get("scale") {
-            match sv {
+            let s = match sv {
                 Val::Num(n) => Vec3::new(*n, *n, *n),
                 _ => sv.as_vec3(ctx)?,
-            }
+            };
+            Vec3::new(base_scale.x * s.x, base_scale.y * s.y, base_scale.z * s.z)
         } else {
-            Vec3::new(1.0, 1.0, 1.0)
+            base_scale
         };
         if !scale.is_finite() || scale.x.abs() <= 1e-9 || scale.y.abs() <= 1e-9 || scale.z.abs() <= 1e-9 {
             return Err(format!(
@@ -3013,9 +3627,9 @@ impl<'a> Parser<'a> {
             ));
         }
         let rot = if let Some(rv) = kw.get("rot").or_else(|| kw.get("rotate")) {
-            rv.as_vec3(ctx)?
+            base_rotation_deg + rv.as_vec3(ctx)?
         } else {
-            Vec3::ZERO
+            base_rotation_deg
         };
         let z0_opt = kw.get("z0").map(|v| v.as_num(ctx)).transpose()?;
 
@@ -3047,7 +3661,8 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let make_one = |mut tr: Vec3| -> InstVal {
+        let make_one = |tr_delta: Vec3| -> InstVal {
+            let mut tr = base_translation + tr_delta;
             if let Some(dz) = z0_shift {
                 tr.z = dz;
             }
@@ -3061,6 +3676,8 @@ impl<'a> Parser<'a> {
                 rotation_deg: rot,
                 scale,
                 baked: Arc::new(baked),
+                node_extras: base_extras.to_vec(),
+                extra_sockets: base_sockets.to_vec(),
             }
         };
 
@@ -3183,6 +3800,11 @@ impl<'a> Parser<'a> {
                     .or_else(|| kw.get("other"))
                     .ok_or(format!("{ctx}: missing operand"))?;
                 self.mark_consumed_val(operand);
+                let b_tag = if kind == BoolOp::Difference {
+                    kw.get("tag").map(|v| v.as_str(&ctx)).transpose()?
+                } else {
+                    None
+                };
                 if matches!(operand, Val::List(_)) {
                     if kw.contains_key("at") {
                         return Err(format!("{ctx}: solid list operand cannot be combined with at="));
@@ -3190,12 +3812,12 @@ impl<'a> Parser<'a> {
                     let tools = operand.as_mesh_list(&ctx)?;
                     mesh = if kind == BoolOp::Intersect {
                         for t in &tools {
-                            mesh = forma_core::boolean::boolean_op(&mesh, t, kind, None, op_id)
+                            mesh = forma_core::boolean::boolean_op(&mesh, t, kind, b_tag, op_id)
                                 .map_err(|e| format!("{ctx}: {e}"))?;
                         }
                         mesh
                     } else {
-                        forma_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
+                        forma_core::boolean::boolean_batch(&mesh, &tools, kind, b_tag, op_id)
                             .map_err(|e| format!("{ctx}: {e}"))?
                     };
                     if kind == BoolOp::Union {
@@ -3233,14 +3855,14 @@ impl<'a> Parser<'a> {
                             inst
                         })
                         .collect();
-                    mesh = forma_core::boolean::boolean_batch(&mesh, &tools, kind, None, op_id)
+                    mesh = forma_core::boolean::boolean_batch(&mesh, &tools, kind, b_tag, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
                 } else if let Some(&p) = placements.first() {
                     let mut inst = other_mesh;
                     if p.len_sq() > 1e-12 {
                         inst.translate(p);
                     }
-                    mesh = forma_core::boolean::boolean_op(&mesh, &inst, kind, None, op_id)
+                    mesh = forma_core::boolean::boolean_op(&mesh, &inst, kind, b_tag, op_id)
                         .map_err(|e| format!("{ctx}: {e}"))?;
                 }
                 for s in &union_intents {
@@ -3410,6 +4032,7 @@ impl<'a> Parser<'a> {
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
                     shader: None,
+                    extras: Vec::new(),
                 };
                 if let Some(sel) = sel_faces {
                     if mesh.materials.is_empty() {
@@ -3446,6 +4069,7 @@ impl<'a> Parser<'a> {
                     metallic: 0.1,
                     roughness: 0.5,
                     shader: None,
+                    extras: Vec::new(),
                 };
                 mesh.assign_material(mat, None);
                 Ok(mesh)
@@ -4191,9 +4815,23 @@ impl<'a> Parser<'a> {
             "inst" => {
                 let proto_val = kw.get("proto").or_else(|| kw.get("mesh")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing prototype mesh"))?;
-                let proto_arc = match proto_val {
-                    Val::Mesh(a) => Arc::clone(a),
-                    Val::Inst(iv) => Arc::clone(&iv.baked),
+                let (proto_arc, base_tr, base_rot, base_sc, base_ex, base_sock) = match proto_val {
+                    Val::Mesh(a) => (
+                        Arc::clone(a),
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                        Vec3::splat(1.0),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    Val::Inst(iv) => (
+                        Arc::clone(&iv.proto),
+                        iv.translation,
+                        iv.rotation_deg,
+                        iv.scale,
+                        iv.node_extras.clone(),
+                        iv.extra_sockets.clone(),
+                    ),
                     _ => return Err(format!("{ctx}: expected mesh prototype")),
                 };
                 let rest = if kw.contains_key("proto") || kw.contains_key("mesh") {
@@ -4201,7 +4839,17 @@ impl<'a> Parser<'a> {
                 } else {
                     pos.into_iter().skip(1).collect()
                 };
-                self.eval_inst_val(proto_arc, &rest, &kw, ctx)
+                self.eval_inst_val(
+                    proto_arc,
+                    base_tr,
+                    base_rot,
+                    base_sc,
+                    &base_ex,
+                    &base_sock,
+                    &rest,
+                    &kw,
+                    ctx,
+                )
             }
             "join" => {
                 let out = self.eval_join_meshes(None, &pos, &kw, ctx)?;
@@ -4701,6 +5349,195 @@ impl<'a> Parser<'a> {
     }
 }
 
+fn parse_hole_query_args(
+    pos_sel: Option<&Val>,
+    kw: &HashMap<String, Val>,
+    ctx: &str,
+) -> Result<(Option<String>, Option<Vec3>), String> {
+    let mut sel_opt: Option<String> = None;
+    let mut pt_opt: Option<Vec3> = None;
+    if let Some(sv) = kw.get("selector").or_else(|| kw.get("hole")).or_else(|| kw.get("tag")) {
+        let s = sv.as_str(ctx)?;
+        if !s.trim().is_empty() {
+            sel_opt = Some(s.to_string());
+        }
+    }
+    if let Some(av) = kw.get("at") {
+        pt_opt = Some(match av {
+            Val::List(v) if v.len() == 2 => Vec3::new(v[0].as_num(ctx)?, v[1].as_num(ctx)?, 0.0),
+            _ => av.as_vec3(ctx)?,
+        });
+    }
+    if let Some(pv) = pos_sel {
+        match pv {
+            Val::Str(s) => {
+                if sel_opt.is_none() && !s.trim().is_empty() {
+                    sel_opt = Some(s.to_string());
+                }
+            }
+            Val::List(v) if v.len() == 2 && pt_opt.is_none() => {
+                pt_opt = Some(Vec3::new(v[0].as_num(ctx)?, v[1].as_num(ctx)?, 0.0));
+            }
+            Val::List(_) | Val::Frame(_) if pt_opt.is_none() => {
+                pt_opt = Some(pv.as_vec3(ctx)?);
+            }
+            _ => return Err(format!("{ctx}: selector must be a tag string or (x,y[,z]) point")),
+        }
+    }
+    Ok((sel_opt, pt_opt))
+}
+
+fn eval_fillet2d_val(
+    scene: &mut Scene,
+    pts_v: &Val,
+    pos_r: Option<&Val>,
+    kw: &HashMap<String, Val>,
+    ctx: &str,
+) -> Result<Val, String> {
+    let default_r = kw
+        .get("r")
+        .or_else(|| kw.get("radius"))
+        .or(pos_r)
+        .map(|v| v.as_num(ctx))
+        .transpose()?
+        .unwrap_or(0.0);
+    let closed = kw
+        .get("closed")
+        .map(|v| v.as_bool(ctx))
+        .transpose()?
+        .unwrap_or(true);
+    let segs_v = kw
+        .get("segs")
+        .or_else(|| kw.get("segments"))
+        .map(|v| v.as_num(ctx))
+        .transpose()?
+        .unwrap_or(8.0);
+    let segs = crate::parse_count(segs_v, "segs", 1, ctx)?;
+    warn_if_clamped(scene, "fillet2d", "segs", segs, 1, 64);
+
+    let Val::List(items) = pts_v else {
+        return Err(format!("{ctx}: expected list of (x, y) or (x, y, r) points"));
+    };
+    let mut corners = Vec::with_capacity(items.len());
+    for it in items {
+        let Val::List(tup) = it else {
+            return Err(format!("{ctx}: each point must be (x, y) or (x, y, r)"));
+        };
+        match tup.len() {
+            2 => corners.push((tup[0].as_num(ctx)?, tup[1].as_num(ctx)?, default_r)),
+            3 => corners.push((tup[0].as_num(ctx)?, tup[1].as_num(ctx)?, tup[2].as_num(ctx)?)),
+            _ => return Err(format!("{ctx}: each point must have 2 or 3 numbers")),
+        }
+    }
+    let out = forma_core::curves::fillet_contour_2d(&corners, closed, segs)
+        .map_err(|e| format!("{ctx}: {e}"))?;
+    Ok(Val::List(
+        out.into_iter()
+            .map(|(x, y)| Val::List(vec![Val::Num(x), Val::Num(y)]))
+            .collect(),
+    ))
+}
+
+fn parse_pivot_vec3(pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<Vec3, String> {
+    if let Some(av) = kw.get("at") {
+        return av.as_vec3(ctx);
+    }
+    if kw.contains_key("x") || kw.contains_key("y") || kw.contains_key("z") {
+        let x = kw.get("x").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+        let y = kw.get("y").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+        let z = kw.get("z").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
+        return Ok(Vec3::new(x, y, z));
+    }
+    if pos.len() == 1 {
+        return pos[0].as_vec3(ctx);
+    }
+    if pos.len() == 3 {
+        return Ok(Vec3::new(
+            pos[0].as_num(ctx)?,
+            pos[1].as_num(ctx)?,
+            pos[2].as_num(ctx)?,
+        ));
+    }
+    Err(format!("{ctx}: expected pivot(x, y, z) or pivot((x, y, z))"))
+}
+
+fn parse_socket_anchor(
+    pos: &[Val],
+    kw: &HashMap<String, Val>,
+    ctx: &str,
+) -> Result<(String, forma_core::mesh::SocketAnchor), String> {
+    let name = kw
+        .get("name")
+        .or_else(|| pos.first())
+        .ok_or(format!("{ctx}: missing socket name"))?
+        .as_str(ctx)?
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err(format!("{ctx}: socket name must not be empty"));
+    }
+    let position = kw
+        .get("at")
+        .or_else(|| kw.get("pos"))
+        .or_else(|| pos.get(1))
+        .map(|v| v.as_vec3(ctx))
+        .transpose()?
+        .unwrap_or(Vec3::ZERO);
+    let rotation_deg = kw
+        .get("rot")
+        .or_else(|| kw.get("rotate"))
+        .or_else(|| pos.get(2))
+        .map(|v| v.as_vec3(ctx))
+        .transpose()?
+        .unwrap_or(Vec3::ZERO);
+    if !position.is_finite() || !rotation_deg.is_finite() {
+        return Err(format!("{ctx}: socket position/rotation must be finite"));
+    }
+    Ok((
+        name,
+        forma_core::mesh::SocketAnchor {
+            position,
+            rotation_deg,
+            extras: Vec::new(),
+        },
+    ))
+}
+
+fn val_to_extra_val(v: &Val, ctx: &str) -> Result<forma_core::mesh::ExtraVal, String> {
+    match v {
+        Val::None => Ok(forma_core::mesh::ExtraVal::Null),
+        Val::Bool(b) => Ok(forma_core::mesh::ExtraVal::Bool(*b)),
+        Val::Str(s) => Ok(forma_core::mesh::ExtraVal::Str(s.clone())),
+        Val::Num(n) => {
+            if !n.is_finite() || !(*n as f32).is_finite() {
+                return Err(format!("{ctx}: extras number {n} is non-finite in f32"));
+            }
+            Ok(forma_core::mesh::ExtraVal::Num(*n))
+        }
+        Val::List(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for it in items {
+                arr.push(val_to_extra_val(it, ctx)?);
+            }
+            Ok(forma_core::mesh::ExtraVal::Arr(arr))
+        }
+        _ => Err(format!("{ctx}: extras values must be bool, number, string, null, or list")),
+    }
+}
+
+fn parse_extras_map(
+    kw: &HashMap<String, Val>,
+    ctx: &str,
+) -> Result<forma_core::mesh::ExtrasMap, String> {
+    let mut keys: Vec<&String> = kw.keys().collect();
+    keys.sort_unstable();
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        out.push((k.clone(), val_to_extra_val(&kw[k], ctx)?));
+    }
+    Ok(out)
+}
+
 fn parse_dir_2d(v: Option<&Val>, ctx: &str) -> Result<(f64, f64), String> {
     let Some(val) = v else {
         return Ok((1.0, 0.0));
@@ -4924,9 +5761,11 @@ pub fn parse_variant_spec(spec: &str) -> Result<ParsedVariant, String> {
             macros: HashMap::new(),
             consumed_ptrs: Vec::new(),
             pending_overrides: Vec::new(),
+            last_witness: None,
+            last_cmp: None,
         };
         let val = p
-            .parse_pipe()
+            .parse_expr()
             .map_err(|e| format!("invalid --variant '{spec}' ({k}={v_src}): {e}"))?;
         if p.pos != end {
             return Err(format!(
@@ -4977,6 +5816,8 @@ fn eval_pipe_inner(
         macros: HashMap::new(),
         consumed_ptrs: Vec::new(),
         pending_overrides,
+        last_witness: None,
+        last_cmp: None,
     };
     p.run()
 }

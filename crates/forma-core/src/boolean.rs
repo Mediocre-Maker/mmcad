@@ -972,7 +972,33 @@ fn run_bvh_csg(a: &PolyMesh, b: &PolyMesh, op: BoolOp, b_tag: Option<&str>, op_i
     let mixed_crease = a.has_custom_normals() || b.has_custom_normals();
     let mut tag_table: Vec<(SmallVec<[String; 2]>, Option<String>)> = Vec::with_capacity(16);
     let tris_a = extract_tris(a, None, &[], mixed_crease, &mut tag_table);
-    let tris_b = extract_tris(b, b_tag, &b_mat_remap, mixed_crease, &mut tag_table);
+    let b_diff_tag: Option<String> = if op == BoolOp::Difference {
+        if let Some(bt) = b_tag {
+            Some(bt.to_string())
+        } else {
+            Some("hole".to_string())
+        }
+    } else {
+        b_tag.map(|s| s.to_string())
+    };
+    let tris_b = extract_tris(b, b_diff_tag.as_deref(), &b_mat_remap, mixed_crease, &mut tag_table);
+    if op == BoolOp::Difference {
+        if let Some(bt) = b_tag {
+            if bt != "bool:cavity" {
+                let raw_tag = bt.strip_prefix("bool:").unwrap_or(bt);
+                for (tags, _) in &mut tag_table {
+                    if tags.iter().any(|t| t == bt) {
+                        if !tags.iter().any(|t| t == "hole") {
+                            tags.push("hole".to_string());
+                        }
+                        if raw_tag != "hole" && !tags.iter().any(|t| t == raw_tag) {
+                            tags.push(raw_tag.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
     if tris_a.is_empty() {
         let collapsed = !a.faces.is_empty();
         let m = match op {
@@ -1080,9 +1106,249 @@ fn assemble_clean_mesh(
         repair_collinear_caps(&mut m);
         if m.faces.len() > 24 {
             simplify_coplanar_mesh(&mut m);
+            retriangulate_coplanar_patches(&mut m, op_id);
+            simplify_coplanar_mesh(&mut m);
         }
     }
     (m, bad, surviving_b)
+}
+
+/// Group edge-connected coplanar triangles sharing exact shading/tag/material state into planar
+/// patches and replace sliver fan arrangements with balanced constrained-Delaunay triangulations.
+fn retriangulate_coplanar_patches(mesh: &mut PolyMesh, op_id: u32) {
+    let nf = mesh.faces.len();
+    if nf < 12
+        || !mesh.custom_attrs.is_empty()
+        || mesh.faces.iter().any(|f| {
+            f.verts.len() != 3
+                || !f.uvs.is_empty()
+                || !f.uvs2.is_empty()
+                || !f.normals.is_empty()
+                || !f.colors.is_empty()
+        })
+    {
+        return;
+    }
+
+    let f_norm: Vec<Vec3> = (0..nf).map(|fi| mesh.face_normal(fi)).collect();
+    // Build undirected edge -> incident face pair list (zero HashMaps).
+    let mut he: Vec<(u64, usize)> = Vec::with_capacity(nf * 3);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        for k in 0..3 {
+            let a = f.verts[k];
+            let b = f.verts[(k + 1) % 3];
+            let ek = if a < b {
+                ((a as u64) << 32) | (b as u64)
+            } else {
+                ((b as u64) << 32) | (a as u64)
+            };
+            he.push((ek, fi));
+        }
+    }
+    crate::det_math::sort_u64_usize(&mut he);
+
+    let mut parent: Vec<u32> = (0..nf as u32).collect();
+    let mut idx = 0usize;
+    while idx < he.len() {
+        let ek = he[idx].0;
+        let mut end = idx + 1;
+        while end < he.len() && he[end].0 == ek {
+            end += 1;
+        }
+        if end - idx == 2 {
+            let f0 = he[idx].1;
+            let f1 = he[idx + 1].1;
+            let n0 = f_norm[f0];
+            let n1 = f_norm[f1];
+            if n0.len_sq() > 0.5 && n1.len_sq() > 0.5 && n0.dot(n1) > 1.0 - 1e-6 {
+                let fa = &mesh.faces[f0];
+                let fb = &mesh.faces[f1];
+                if fa.mat_id == fb.mat_id
+                    && fa.crease_encode == fb.crease_encode
+                    && fa.slot == fb.slot
+                    && fa.tags.as_slice() == fb.tags.as_slice()
+                    && fa.part_group == fb.part_group
+                    && fa.weighted_flag == fb.weighted_flag
+                {
+                    crate::invariants::dsu_union(&mut parent, f0 as u32, f1 as u32);
+                }
+            }
+        }
+        idx = end;
+    }
+
+    let mut groups: Vec<(u64, usize)> = Vec::with_capacity(nf);
+    for fi in 0..nf {
+        let r = crate::invariants::dsu_find(&mut parent, fi as u32) as u64;
+        groups.push((r, fi));
+    }
+    crate::det_math::sort_u64_usize(&mut groups);
+
+    let mut remove_face = vec![false; nf];
+    let mut new_faces: Vec<Face> = Vec::new();
+    let mut patch_faces: Vec<usize> = Vec::new();
+
+    let mut g = 0usize;
+    while g < groups.len() {
+        let root = groups[g].0;
+        patch_faces.clear();
+        while g < groups.len() && groups[g].0 == root {
+            patch_faces.push(groups[g].1);
+            g += 1;
+        }
+        if patch_faces.len() < 4 {
+            continue;
+        }
+        let n_ref = f_norm[patch_faces[0]];
+        if n_ref.len_sq() < 0.5 {
+            continue;
+        }
+        let Some(loops) = crate::curves::extract_face_set_boundary_loops(mesh, &patch_faces) else {
+            continue;
+        };
+        // Reject pinched/figure-8 vertices appearing in multiple cycles or twice in one cycle.
+        let mut seen_v: Vec<usize> = Vec::new();
+        let mut simple = true;
+        for lp in &loops {
+            seen_v.extend_from_slice(lp);
+        }
+        let total_b = seen_v.len();
+        seen_v.sort_unstable();
+        seen_v.dedup();
+        if seen_v.len() != total_b {
+            simple = false;
+        }
+        if !simple {
+            continue;
+        }
+
+        let u_ax = if n_ref.x.abs() < 0.9 {
+            n_ref.cross(Vec3::X).normalized()
+        } else {
+            n_ref.cross(Vec3::Y).normalized()
+        };
+        let v_ax = n_ref.cross(u_ax).normalized();
+        let origin = mesh.verts[loops[0][0]];
+        let mut loops_2d: Vec<Vec<(f64, f64)>> = Vec::with_capacity(loops.len());
+        let mut areas: Vec<f64> = Vec::with_capacity(loops.len());
+        for lp in &loops {
+            let p2: Vec<(f64, f64)> = lp
+                .iter()
+                .map(|&vi| {
+                    let d = mesh.verts[vi] - origin;
+                    (d.dot(u_ax), d.dot(v_ax))
+                })
+                .collect();
+            areas.push(crate::curves::poly_area_2d(&p2));
+            loops_2d.push(p2);
+        }
+
+        let orig_area: f64 = patch_faces.iter().map(|&fi| mesh.face_area(fi)).sum();
+        if !orig_area.is_finite() || orig_area <= 1e-12 {
+            continue;
+        }
+        // Separate outer loops (CCW, area > 0) and hole loops (CW, area < 0).
+        let mut outers: Vec<usize> = Vec::new();
+        let mut holes: Vec<usize> = Vec::new();
+        for (li, &a) in areas.iter().enumerate() {
+            if a > 1e-12 {
+                outers.push(li);
+            } else if a < -1e-12 {
+                holes.push(li);
+            } else {
+                outers.clear();
+                break;
+            }
+        }
+        if outers.is_empty() {
+            continue;
+        }
+
+        let mut assigned_holes: Vec<Vec<usize>> = vec![Vec::new(); outers.len()];
+        let mut ok_assign = true;
+        for &hi in &holes {
+            let hp = loops_2d[hi][0];
+            let mut best_oi: Option<usize> = None;
+            let mut best_area = f64::INFINITY;
+            for (oi_pos, &oi) in outers.iter().enumerate() {
+                if areas[oi] > -areas[hi]
+                    && areas[oi] < best_area
+                    && crate::curves::point_in_poly_2d(hp, &loops_2d[oi])
+                {
+                    best_area = areas[oi];
+                    best_oi = Some(oi_pos);
+                }
+            }
+            if let Some(pos) = best_oi {
+                assigned_holes[pos].push(hi);
+            } else {
+                ok_assign = false;
+                break;
+            }
+        }
+        if !ok_assign {
+            continue;
+        }
+
+        let mut patch_tris: Vec<[usize; 3]> = Vec::new();
+        for (oi_pos, &oi) in outers.iter().enumerate() {
+            let h_pts: Vec<Vec<(f64, f64)>> =
+                assigned_holes[oi_pos].iter().map(|&hi| loops_2d[hi].clone()).collect();
+            let h_ids: Vec<Vec<usize>> =
+                assigned_holes[oi_pos].iter().map(|&hi| loops[hi].clone()).collect();
+            let tris = crate::curves::triangulate_planar_loops_with_holes(
+                &loops_2d[oi],
+                &loops[oi],
+                &h_pts,
+                &h_ids,
+            );
+            patch_tris.extend(tris);
+        }
+
+        if patch_tris.is_empty() || patch_tris.len() > patch_faces.len() {
+            continue;
+        }
+        let mut new_area = 0.0f64;
+        let mut valid_tris = true;
+        for &[a, b, c] in &patch_tris {
+            let cr = (mesh.verts[b] - mesh.verts[a]).cross(mesh.verts[c] - mesh.verts[a]);
+            let cl = cr.len();
+            if !cl.is_finite() || cl <= 1e-12 || cr.dot(n_ref) < cl * (1.0 - 1e-4) {
+                valid_tris = false;
+                break;
+            }
+            new_area += 0.5 * cl;
+        }
+        if !valid_tris || (new_area - orig_area).abs() > 1e-4 * orig_area {
+            continue;
+        }
+
+        let proto = &mesh.faces[patch_faces[0]];
+        for &fi in &patch_faces {
+            remove_face[fi] = true;
+        }
+        for [a, b, c] in patch_tris {
+            let mut nf_face = Face::new(SmallVec::from_slice(&[a, b, c]), proto.lineage, op_id);
+            nf_face.tags = proto.tags.clone();
+            nf_face.slot = proto.slot.clone();
+            nf_face.mat_id = proto.mat_id;
+            nf_face.crease_encode = proto.crease_encode;
+            nf_face.part_group = proto.part_group;
+            nf_face.weighted_flag = proto.weighted_flag;
+            new_faces.push(nf_face);
+        }
+    }
+
+    if !new_faces.is_empty() {
+        let mut i = 0usize;
+        mesh.faces.retain(|_| {
+            let keep = !remove_face[i];
+            i += 1;
+            keep
+        });
+        mesh.faces.extend(new_faces);
+        mesh.compact_unused_verts();
+    }
 }
 
 /// Remove zero-height collinear cap triangles in a closed manifold via zero-alloc diagonal flip `(c,a) -> (d,b)`.
@@ -1190,7 +1456,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
     let mut nbrs_u: SmallVec<[usize; 16]> = SmallVec::new();
     let mut nbrs_v: SmallVec<[usize; 16]> = SmallVec::new();
 
-    for _pass in 0..3 {
+    for _pass in 0..16 {
         let mut pass_collapsed = 0usize;
         for u in 0..nv {
             // Prune dead faces from v_faces[u]
@@ -1198,33 +1464,38 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
             if v_faces[u].len() < 3 {
                 continue;
             }
-            // Check distinct plane normals & consistent material across incident faces of `u`
-            let mut planes: SmallVec<[Vec3; 3]> = SmallVec::new();
-            let mat0 = mesh.faces[v_faces[u][0] as usize].mat_id;
+            // Check distinct plane normals & per-plane consistent (mat_id, slot) across incident faces of `u`
+            let mut planes: SmallVec<[(Vec3, u16, usize); 3]> = SmallVec::new();
             let mut skip = false;
             for &fi32 in &v_faces[u] {
                 let fi = fi32 as usize;
-                if mesh.faces[fi].mat_id != mat0 {
-                    skip = true;
-                    break;
-                }
                 let n = f_norm[fi];
                 if n.len_sq() < 0.5 {
                     skip = true;
                     break;
                 }
-                if !planes.iter().any(|p| p.dot(n) > 1.0 - 1e-6) {
+                let fm = mesh.faces[fi].mat_id;
+                let fs = mesh.faces[fi].slot.as_deref();
+                if let Some(&(_, pm, pfi)) = planes.iter().find(|&&(p, _, _)| p.dot(n) > 1.0 - 1e-6) {
+                    if fm != pm || fs != mesh.faces[pfi].slot.as_deref() {
+                        skip = true;
+                        break;
+                    }
+                } else {
                     if planes.len() >= 2 {
                         // Corner with >=3 distinct planes: preserve exact geometry!
                         skip = true;
                         break;
                     }
-                    planes.push(n);
+                    planes.push((n, fm, fi));
                 }
             }
             if skip || planes.is_empty() {
                 continue;
             }
+            let two_plane_mat_seam = planes.len() == 2
+                && (planes[0].1 != planes[1].1
+                    || mesh.faces[planes[0].2].slot != mesh.faces[planes[1].2].slot);
 
             // Collect deterministic sorted neighbor vertices of `u`
             nbrs_u.clear();
@@ -1249,7 +1520,7 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
                 }
                 let udir = dir / dlen;
                 // Exact zero-error plane/ridge constraint
-                if planes.iter().any(|p| p.dot(udir).abs() > 1e-5) {
+                if planes.iter().any(|&(p, _, _)| p.dot(udir).abs() > 1e-5) {
                     continue;
                 }
                 // Count shared alive faces between u and v (must be exactly 2)
@@ -1264,6 +1535,11 @@ fn simplify_coplanar_mesh(mesh: &mut PolyMesh) {
                     }
                 }
                 if scnt != 2 {
+                    continue;
+                }
+                if two_plane_mat_seam
+                    && f_norm[shared_pair[0]].dot(f_norm[shared_pair[1]]) >= 1.0 - 1e-6
+                {
                     continue;
                 }
 
@@ -2004,8 +2280,20 @@ pub fn boolean_op(
     let tag_str = b_name.map(|n| format!("bool:{n}"));
     let (res, _, collapsed0) = run_bvh_csg(a_ref, b_ref, op, tag_str.as_deref(), op_id);
     let bad0 = count_bad_or_unoriented_edges(&res) + usize::from(collapsed0);
-    if !collapsed0 && bad0 == 0 && !res.faces.is_empty() {
-        return Ok(finalize_csg(res));
+    if !collapsed0 && bad0 == 0 {
+        if !res.faces.is_empty() {
+            return Ok(finalize_csg(res));
+        }
+        if op == BoolOp::Intersect
+            && !crate::dfm::meshes_strictly_interpenetrate(a_ref, b_ref, 1e-5)
+        {
+            return Ok(PolyMesh::new());
+        }
+        if op == BoolOp::Difference
+            && crate::dfm::meshes_strictly_interpenetrate(a_ref, b_ref, 1e-5)
+        {
+            return Ok(PolyMesh::new());
+        }
     }
 
     // Deterministic perturbation retry on grazing curved/flush seams (only reached when exact pass has bad/unoriented edges)
@@ -2229,18 +2517,7 @@ fn transfer_vertex_attrs_from_sources(out: &mut PolyMesh, a: &PolyMesh, b: &Poly
         return;
     };
     let mut cand = Vec::new();
-    let mut out_attrs: std::collections::BTreeMap<String, crate::mesh::CustomAttr> = attr_keys
-        .iter()
-        .map(|(k, kind)| {
-            (
-                k.clone(),
-                crate::mesh::CustomAttr {
-                    kind: *kind,
-                    corners: Vec::with_capacity(out.faces.len()),
-                },
-            )
-        })
-        .collect();
+    let mut out_attrs = crate::mesh::empty_custom_attrs_keys(&attr_keys, out.faces.len());
 
     for fi in 0..out.faces.len() {
         let out_n = out.face_normal(fi);
@@ -2708,7 +2985,6 @@ pub(crate) fn has_intra_component_self_intersections(mesh: &PolyMesh) -> bool {
     check_overlap_and_self_impl(mesh, mesh.faces.len().min(2), false, true, false).1
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn has_strict_interpenetration(mesh: &PolyMesh) -> bool {
     check_overlap_and_self_impl(mesh, 2, true, false, true).0
 }
@@ -2734,9 +3010,10 @@ fn check_overlap_and_self_impl(
         return (false, check_self && has_self_intersections(mesh));
     }
 
-    // 2. Per-component AABB and signed volume in one O(N) pass
+    // 2. Per-component AABB and signed volume in one O(N) pass (centroid-shifted for far origin)
     let mut comp_bbs: Vec<Aabb> = vec![Aabb::empty(); nc];
     let mut comp_vols: Vec<f64> = vec![0.0; nc];
+    let mut comp_anchor: Vec<Option<Vec3>> = vec![None; nc];
     let mut global_bb = Aabb::empty();
     for fi in 0..n_faces {
         let cid = face_comp[fi] as usize;
@@ -2745,8 +3022,13 @@ fn check_overlap_and_self_impl(
             comp_bbs[cid].include(p);
             global_bb.include(p);
         }
+        let Some(&v0_idx) = mesh.faces[fi].verts.first() else { continue };
+        let c_ref = *comp_anchor[cid].get_or_insert(mesh.verts[v0_idx]);
         for [a, b, c] in mesh.triangulate_face(fi) {
-            comp_vols[cid] += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+            let r0 = mesh.verts[a] - c_ref;
+            let r1 = mesh.verts[b] - c_ref;
+            let r2 = mesh.verts[c] - c_ref;
+            comp_vols[cid] += r0.dot(r1.cross(r2));
         }
     }
     for v in &mut comp_vols {
@@ -2851,27 +3133,33 @@ fn check_overlap_and_self_impl(
                     }
                 }
 
-                // Solid-inside-solid full containment (skip valid negative-volume inner cavities)
+                // Solid-inside-solid full containment using signed enclosing parity (handles outer(+) -> cavity(-) -> core(+))
                 let mut comp_bvhs: Vec<Option<AabbBvh>> = (0..nc).map(|_| None).collect();
+                let mut comp_checked = vec![false; nc];
                 for &(ci, cj) in &overlap_pairs {
-                    if comp_vols[ci] > min_solid_vol && comp_vols[cj] > min_solid_vol {
-                        if let Some(p) = comp_sample[ci] {
-                            if comp_bbs[cj].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
-                                let (s, e) = comp_range[cj];
-                                let bvh_j = comp_bvhs[cj].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
-                                if bvh_point_inside_filtered(bvh_j, &comp_bbs[cj], &tris[s..e], None, 0, p) {
-                                    return (true, false);
+                    for &c_in in &[ci, cj] {
+                        if comp_checked[c_in] || comp_vols[c_in] <= min_solid_vol {
+                            continue;
+                        }
+                        comp_checked[c_in] = true;
+                        let Some(p) = comp_sample[c_in] else { continue };
+                        let mut depth = 0i32;
+                        for o in 0..nc {
+                            if o == c_in || comp_vols[o].abs() <= comp_vols[c_in].abs() {
+                                continue;
+                            }
+                            if comp_bbs[o].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
+                                let (s, e) = comp_range[o];
+                                if e > s {
+                                    let bvh_o = comp_bvhs[o].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                                    if bvh_point_inside_filtered(bvh_o, &comp_bbs[o], &tris[s..e], None, 0, p) {
+                                        depth += if comp_vols[o] > 0.0 { 1 } else { -1 };
+                                    }
                                 }
                             }
                         }
-                        if let Some(p) = comp_sample[cj] {
-                            if comp_bbs[ci].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
-                                let (s, e) = comp_range[ci];
-                                let bvh_i = comp_bvhs[ci].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
-                                if bvh_point_inside_filtered(bvh_i, &comp_bbs[ci], &tris[s..e], None, 0, p) {
-                                    return (true, false);
-                                }
-                            }
+                        if depth > 0 {
+                            return (true, false);
                         }
                     }
                 }

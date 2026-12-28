@@ -541,12 +541,14 @@ fn analyze_part_topology(
     let mut comp_thin = vec![part_thin_marked; nc];
     let mut comp_b_cnt = vec![0usize; nc];
     let mut comp_vol6 = vec![0.0f64; nc];
+    let mut comp_anchor: Vec<Option<Vec3>> = vec![None; nc];
     let mut comp_bb = vec![Aabb::empty(); nc];
 
     for ti in 0..nt {
         let cid = tri_comp[ti];
         let (pa, pb, pc) = (wpos[tri_w[ti * 3]], wpos[tri_w[ti * 3 + 1]], wpos[tri_w[ti * 3 + 2]]);
-        comp_vol6[cid] += pa.dot(pb.cross(pc));
+        let o = *comp_anchor[cid].get_or_insert(pa);
+        comp_vol6[cid] += (pa - o).dot((pb - o).cross(pc - o));
         comp_b_cnt[cid] += tri_boundary_cnt[ti];
         comp_bb[cid].include(pa);
         comp_bb[cid].include(pb);
@@ -569,17 +571,25 @@ fn analyze_part_topology(
                 pm.open_crack_edges += comp_b_cnt[cid];
             }
         } else if comp_vol6[cid] < -1e-18 {
-            let enclosed = (0..nc).any(|o| {
-                o != cid
-                    && comp_vol6[o] > 0.0
+            let mut encl_pos = 0i32;
+            let mut encl_neg = 0i32;
+            for o in 0..nc {
+                if o != cid
                     && comp_bb[o].min.x <= comp_bb[cid].min.x + 1e-6
                     && comp_bb[o].max.x >= comp_bb[cid].max.x - 1e-6
                     && comp_bb[o].min.y <= comp_bb[cid].min.y + 1e-6
                     && comp_bb[o].max.y >= comp_bb[cid].max.y - 1e-6
                     && comp_bb[o].min.z <= comp_bb[cid].min.z + 1e-6
                     && comp_bb[o].max.z >= comp_bb[cid].max.z - 1e-6
-            });
-            if !enclosed {
+                {
+                    if comp_vol6[o] > 1e-18 {
+                        encl_pos += 1;
+                    } else if comp_vol6[o] < -1e-18 {
+                        encl_neg += 1;
+                    }
+                }
+            }
+            if encl_pos - encl_neg != 1 {
                 pm.inconsistent_winding_edges += 1;
             }
         }
