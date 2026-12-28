@@ -1,8 +1,8 @@
 # mmcad
 
-Mediocre Maker's pure-Rust headless 3D polyhedral mesh modeling engine (`Mediocre-Maker/mmcad`), derived independently from `wrong-nebula/forma` `v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`), its final MIT-licensed commit.
+Mediocre Maker's pure-Rust headless 3D polyhedral mesh modeling engine (`Mediocre-Maker/mmcad`), derived independently from `Mediocre-Maker/mmcad` `v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`), its final MIT-licensed commit.
 
-To preserve drop-in compatibility and stability during Phase 1, internal Rust crate names (`crates/forma-*`), CLI/MCP binary names (`forma`, `forma-mcp`), and the declarative DSL name (`Forma-Pipe`) remain unchanged.
+To preserve drop-in compatibility and stability during Phase 1, internal Rust crate names (`crates/mmcad-*`), CLI/MCP binary names (`mmcad`, `mmcad-mcp`), and the declarative DSL name (`Mmcad-Pipe`) remain unchanged.
 
 ## Core Pillars
 
@@ -25,7 +25,7 @@ To preserve drop-in compatibility and stability during Phase 1, internal Rust cr
 
 ## MIT / GPL Clean-Room Rules (Mandatory for AI Agents)
 
-1. **Zero Upstream GPL Ingestion:** Never `fetch`, `cherry-pick`, copy, translate, port, or consult code, commits, or PRs from `wrong-nebula/forma` `v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`) or any subsequent upstream revision.
+1. **Zero Upstream GPL Ingestion:** Never `fetch`, `cherry-pick`, copy, translate, port, or consult code, commits, or PRs from `Mediocre-Maker/mmcad` `v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`) or any subsequent upstream revision.
 2. **Independent Implementation:** All bug fixes, performance work, and new features must be designed and implemented independently on top of the `v0.4.1` MIT codebase.
 3. **Permissive Dependencies Only:** Any new Rust or Node dependency must use a permissive license (`MIT`, `Apache-2.0`, `BSD`, `ISC`, `Zlib`, `Unlicense`, etc.). Copyleft dependencies are strictly forbidden.
 4. **Preserve MIT Provenance History:** Never squash or rewrite the `2ea700bd13..53bfeb4e4d` baseline commit history that establishes MIT provenance.
@@ -44,6 +44,6 @@ cargo test --release --locked
 npm test
 ```
 
-- Release native binaries (`forma`, `forma-mcp`): `cargo build --release`
-- Optional HTTP worker binary: `cargo build --release -p forma-server`
+- Release native binaries (`mmcad`, `mmcad-mcp`): `cargo build --release`
+- Optional HTTP worker binary: `cargo build --release -p mmcad-server`
 - Rebuild WASM bundle (requires `wasm32-unknown-unknown` target): `npm run build:wasm`

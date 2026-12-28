@@ -1,5 +1,5 @@
 # Parameterized Stratified Mossy Rock Crag + Companion Boulders + Stout Pine Tree + Cloud-Pad Canopy + Blunt-Tip Basal Tufts
-# Uses all 6 procedural nature principles in pure Forma-Pipe.
+# Uses all 6 procedural nature principles in pure Mmcad-Pipe.
 
 units(m)
 

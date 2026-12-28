@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/forma-core",
-    "crates/forma-lang",
-    "crates/forma-cli",
-    "crates/forma-mcp",
-    "crates/forma-server",
-    "crates/forma-wasm",
+    "crates/mmcad-core",
+    "crates/mmcad-lang",
+    "crates/mmcad-cli",
+    "crates/mmcad-mcp",
+    "crates/mmcad-server",
+    "crates/mmcad-wasm",
 ]
 default-members = [
-    "crates/forma-core",
-    "crates/forma-lang",
-    "crates/forma-cli",
-    "crates/forma-mcp",
+    "crates/mmcad-core",
+    "crates/mmcad-lang",
+    "crates/mmcad-cli",
+    "crates/mmcad-mcp",
 ]
 
 [workspace.package]

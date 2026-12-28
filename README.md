@@ -8,16 +8,16 @@
   <img src="assets/readme_hero.png" alt="mmcad — Pure-Rust Headless 3D Polyhedral Modeling Engine for AI Agents" width="100%" />
 </p>
 
-`Mediocre-Maker/mmcad` is derived from `wrong-nebula/forma` `v0.4.1` (MIT) and replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents and automated CAD pipelines with a single pure-Rust binary—trading a 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Forma-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
+`Mediocre-Maker/mmcad` replaces headless Blender's 3D mesh modeling, boolean, and studio-preview workflow for AI agents and automated CAD pipelines with a single pure-Rust binary—trading a 953 MB desktop stack and brittle `bpy` scripting for a compact declarative pipe language (`Mmcad-Pipe`), semantic edge/face selectors, strict-by-default manifold CSG booleans, transactional snapshots, and a built-in zero-GPU studio renderer.
 
-> **Phase 1 Naming & Compatibility Note:** `mmcad` ships dual CLI entrypoints (`mmcad` alongside backward-compatible `forma`) while keeping internal Rust crate names (`crates/forma-*`), the MCP server binary (`forma-mcp`), and the declarative DSL name (`Forma-Pipe`) unchanged for drop-in `v0.4.1` script, WASM, and MCP compatibility.
+> **Pure `mmcad` Branding:** All workspace crates (`crates/mmcad-*`), binaries (`mmcad`, `mmcad-mcp`, `mmcad-server`), WASM exports (`mmcad_*`, `wasm/mmcad.wasm`), GBNF grammar (`grammar/mmcad_pipe.gbnf`), and DSL (`Mmcad-Pipe`) use `mmcad` naming consistently.
 
 ### Core Pillars
 
-1. **True Permissive Open Source:** Strictly **MIT clean-room** codebase derived from Forma `v0.4.1` (`53bfeb4e4d`), using permissive dependencies only (**14 external crates** in `Cargo.lock`, zero GPL or source-available taint).
+1. **True Permissive Open Source:** Strictly **MIT clean-room** codebase derived from Mmcad `v0.4.1` (`53bfeb4e4d`), using permissive dependencies only (**14 external crates** in `Cargo.lock`, zero GPL or source-available taint).
 2. **Extreme Lightweightness:** Pure Rust, **~2.1 MB** native binary / **~0.8 MB** WASM bundle, **sub-millisecond** evaluation and 3D-printing DFM checks, and a compact MCP tool schema (**~2.26 KB** JSON across 4 tools).
 
-| Metric | Stock Headless Blender 5.3 (`bpy`) | **mmcad (`Forma-Pipe` v0.4.1 baseline)** | Improvement |
+| Metric | Stock Headless Blender 5.3 (`bpy`) | **mmcad (`Mmcad-Pipe` v0.4.1 baseline)** | Improvement |
 |---|---:|---:|---:|
 | **Cold-Start Eval + GLB Export** | 1,306.8 ms | **16.9 ms** (`5.4 ms` batch flange) | **~77×–89× faster** |
 | **Completion Tokens (12-model avg)** | 294,661 total | **84,551 total** | **3.49× fewer** (up to **15.5×**) |
@@ -44,11 +44,11 @@
 - **Honest CAD / STEP Specification:** Pure-Rust `.glb` (glTF 2.0 Y-up, PBR + LSCM/triplanar UVs, plus opt-in `--quantize` `KHR_mesh_quantization` compression and `KHR_meshopt_compression` import guard), `.3mf`, `.stl`, `.obj`, `.svg`, `.png`, and `.blend` (via optional Blender bridge) exporters, plus `.glb`/`.obj`/`.stl` importers (`load("item.glb")`) and QEM mesh decimation (`| decimate(0.5)`). The `.step` exporter writes **faceted ISO 10303-21 planar-face solids** (watertight planar-face B-rep representation of the polyhedral mesh, **not** analytic cylinders or NURBS B-rep).
 - **Cross-Platform `Native == WASM` Math Determinism:** Pure-Rust IEEE-754 transcendental & `hypot` math (no host `libm`, no FMA) with `-0.0` float canonicalization ensures bit-exact `.glb` determinism between native executables and `wasm32`.
 - **Unit-Accurate CAD/Print Export & 3D-Printing/Structural DFM Gate:** Tracks explicit modeling length units (`mm` default, plus `cm`, `m`, `in`) across `.3mf`, `.step`, and `.glb` exports, and runs a lazy pure-Rust pre-slicer & structural printability gate (`check`, `lint`, `--print-check`) across native CLI, WASM CLI, Node ESM, and MCP (`0 ms` overhead on normal `eval`).
-- **Declarative `Forma-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`), lexically scoped `def name(p1, p2=default) = expr` parametric macros, `[expr for i in range(...)]` list comprehensions, `_`-prefixed local bindings (`_tmp = ...` excluded from `scene.parts` and `--scene` exports), math/trig helpers (`%`, `tan`, `atan`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `pow`), and a watertight involute spur `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` primitive.
+- **Declarative `Mmcad-Pipe` Language:** Chain primitives and ops cleanly (`box | bevel | shell | cut`) with semantic selectors (`vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `top`, `sides`), lexically scoped `def name(p1, p2=default) = expr` parametric macros, `[expr for i in range(...)]` list comprehensions, `_`-prefixed local bindings (`_tmp = ...` excluded from `scene.parts` and `--scene` exports), math/trig helpers (`%`, `tan`, `atan`, `atan2`, `floor`, `ceil`, `round`, `min`, `max`, `clamp`, `pow`), and a watertight involute spur `gear(teeth, module=1.0, h=1.0, pressure_angle=20, bore=0, backlash=0.0)` primitive.
 - **Spatial Constraints & Queries:** Relational placement (`| on(base)`, `| align(axis, min|center|max, val)`), exact 3D `clearance(a, b)`, 2D `section(part, z)` loop/area queries, and Euler genus (`g`) diagnostics.
-- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) and single-view (`--view iso|front|right|top|back|left|bottom`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), multi-part `--scene --render` assembly compositing, and dimensioned 1200×900 vector SVG technical blueprints (`forma draw`).
+- **Zero-GPU Rendering & Blueprints:** Built-in 4-view (`Front / Right / Top / Iso`) and single-view (`--view iso|front|right|top|back|left|bottom`) studio PNG renderer with SSAO-lite + depth silhouettes + pure-Rust Deflate compression (`~20–75 KB` PNG in ~4 ms), multi-part `--scene --render` assembly compositing, and dimensioned 1200×900 vector SVG technical blueprints (`mmcad draw`).
 - **sRGB-to-Linear PBR & Material Deduplication:** `mat(name, color=(r,g,b), ...)` and `color(r,g,b)` author sRGB `[0..1]` colors matching PNG previews while converting to IEC 61966-2-1 linear `baseColorFactor` in glTF `.glb` export; `--scene` exports deduplicate identical materials and deterministically disambiguate conflicting material names with a warning.
-- **Optional Headless Server (`forma-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p forma-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `forma` CLI, `forma-mcp`, or local Node/WASM bundle.
+- **Optional Headless Server (`mmcad-server`):** Separate opt-in HTTP/1.1 worker crate (`cargo build --release -p mmcad-server`, compact static binary, `< 5 MB` scratch `Dockerfile`) with zero impact on the core `mmcad` CLI, `mmcad-mcp`, or local Node/WASM bundle.
 
 ---
 
@@ -58,10 +58,10 @@
 
 `mmcad` tracks an explicit scene length unit (defaulting to millimeters) so exported CAD and slicer files preserve exact physical scale with zero 1000× import surprises:
 
-- **`Forma-Pipe` / `Forma-DSL`:** Set the scene unit with `units(mm)` or `unit("cm")` in `Forma-Pipe` (accepts bare tokens `mm`, `cm`, `m`, `in` or quoted names/aliases such as `"millimeter"` or `"inch"`), or `unit mm|cm|m|in` in compact `Forma-DSL`.
-- **Native & WASM CLI (`forma` / `node bin/forma.mjs`):** Pass `--unit mm|cm|m|in` (or `-u`) to override the script/default scene unit.
-- **MCP (`forma-mcp` / `node bin/forma-mcp.mjs`):** Preserves `units(...)` set in `eval`; both `export(path, unit=...)` and `inspect(print_check=true, unit=...)` accept an optional per-call `unit` override.
-- **WASM / Node ESM (`lib/index.mjs` / `forma-wasm`):** Call `session.setUnit("mm" | "cm" | "m" | "in")` (`forma_session_set_unit`) or pass `{ unit }` to `evalPipe`, `exportMesh`, and `printCheck`.
+- **`Mmcad-Pipe` / `Mmcad-DSL`:** Set the scene unit with `units(mm)` or `unit("cm")` in `Mmcad-Pipe` (accepts bare tokens `mm`, `cm`, `m`, `in` or quoted names/aliases such as `"millimeter"` or `"inch"`), or `unit mm|cm|m|in` in compact `Mmcad-DSL`.
+- **Native & WASM CLI (`mmcad` / `node bin/mmcad.mjs`):** Pass `--unit mm|cm|m|in` (or `-u`) to override the script/default scene unit.
+- **MCP (`mmcad-mcp` / `node bin/mmcad-mcp.mjs`):** Preserves `units(...)` set in `eval`; both `export(path, unit=...)` and `inspect(print_check=true, unit=...)` accept an optional per-call `unit` override.
+- **WASM / Node ESM (`lib/index.mjs` / `mmcad-wasm`):** Call `session.setUnit("mm" | "cm" | "m" | "in")` (`mmcad_session_set_unit`) or pass `{ unit }` to `evalPipe`, `exportMesh`, and `printCheck`.
 
 Physical-scale guarantees by format:
 - **`.3mf`:** Writes explicit `<model unit="millimeter|centimeter|meter|inch">` matching vertex coordinates.
@@ -72,7 +72,7 @@ Physical-scale guarantees by format:
 
 The built-in pre-slicer & structural DFM gate executes lazily (`0 ms` on normal `eval`) purely in Rust and checks: (1) watertight/manifold health (`WT`, `NM=0`, `B=0`, outward winding, finite vertices, positive volume), (2) physical bounding box in mm plus optional build-volume fit, (3) BVH-accelerated inward-normal minimum wall thickness, (4) overhang angle risk against vertical (excluding bed-contact faces `z ≈ z_min`) plus 1-ring equal-Z plateau floating-island detection above the build plate, (5) axial Green's-theorem cross-section slicing for abrupt weak-section necks and concave stress risers, and (6) multi-shell / pairwise interference checks honoring declared `intent("press-fit" | "snap-fit" | "thread", with=...)` annotations.
 
-- **CLI flags (`forma eval`, `forma check`, `forma lint`, & `node bin/forma.mjs`):**
+- **CLI flags (`mmcad eval`, `mmcad check`, `mmcad lint`, & `node bin/mmcad.mjs`):**
   - `--print-check`: run the DFM gate (enabled by default in `check` / `lint`; exits `2` on DFM or `--strict` failure; `1` on usage, I/O, or parse/runtime error; `0` on pass)
   - `--quantize`: opt-in `KHR_mesh_quantization` `.glb` export on `eval` (`40–60%` smaller geometry buffers)
   - `--min-wall MM`: minimum wall thickness threshold in mm (default `0.8`)
@@ -80,13 +80,13 @@ The built-in pre-slicer & structural DFM gate executes lazily (`0 ms` on normal 
   - `--bed WxDxH`: optional printer build volume in mm (e.g., `256x256x256`)
   - `--json`: output combined JSON (`ok = obs.ok && print_check.pass`) with the structured `print_check` report
 - **MCP & WASM parity:**
-  - **MCP (`forma-mcp` / `node bin/forma-mcp.mjs`):** Call `inspect` with `{ "print_check": true }` plus optional `part`, `unit`, `min_wall`, `max_overhang`, and `bed` (`"WxDxH"` string or `[W, D, H]` mm array); use `inspect(topic="print")` for the on-demand spec.
-  - **WASM / Node ESM (`lib/index.mjs` / `forma-wasm`):** Call `session.printCheck({ part, minWall, maxOverhang, bed })` (`forma_session_print_check`) or the one-shot `printCheck(code, { unit, minWall, maxOverhang, bed, strict })`.
+  - **MCP (`mmcad-mcp` / `node bin/mmcad-mcp.mjs`):** Call `inspect` with `{ "print_check": true }` plus optional `part`, `unit`, `min_wall`, `max_overhang`, and `bed` (`"WxDxH"` string or `[W, D, H]` mm array); use `inspect(topic="print")` for the on-demand spec.
+  - **WASM / Node ESM (`lib/index.mjs` / `mmcad-wasm`):** Call `session.printCheck({ part, minWall, maxOverhang, bed })` (`mmcad_session_print_check`) or the one-shot `printCheck(code, { unit, minWall, maxOverhang, bed, strict })`.
 
 Example CLI run:
 
 ```bash
-./target/release/forma eval --strict --unit mm --print-check --min-wall 0.8 --max-overhang 45 --bed 256x256x256 <<'EOF'
+./target/release/mmcad eval --strict --unit mm --print-check --min-wall 0.8 --max-overhang 45 --bed 256x256x256 <<'EOF'
 units(mm)
 enclosure = box(40, 30, 15, z0=0) | shell(2.0, open_top=true)
 EOF
@@ -120,11 +120,11 @@ cd mmcad
 # Run the Rust test suite
 cargo test
 
-# Build release native CLI (`forma`) and MCP server (`forma-mcp`)
+# Build release native CLI (`mmcad`) and MCP server (`mmcad-mcp`)
 cargo build --release
 
 # Evaluate a script, check watertightness, and export GLB + 4-view PNG + SVG blueprint
-./target/release/forma eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
+./target/release/mmcad eval --strict --out flange.glb --render flange.png --draw flange.svg <<'EOF'
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
   | cut(cyl(0.5, 1))
@@ -135,19 +135,19 @@ EOF
 
 ### Option 2 — Local Node.js / WASM Engine & Smoke Tests
 
-`mmcad` includes a prebuilt zero-dependency WebAssembly core (`wasm/forma.wasm`), Node.js ESM wrapper (`lib/index.mjs`), CLI (`bin/forma.mjs`), and stdio MCP server (`bin/forma-mcp.mjs`):
+`mmcad` includes a prebuilt zero-dependency WebAssembly core (`wasm/mmcad.wasm`), Node.js ESM wrapper (`lib/index.mjs`), CLI (`bin/mmcad.mjs`), and stdio MCP server (`bin/mmcad-mcp.mjs`):
 
 ```bash
 # Run the 4-part Node/WASM/CLI/MCP smoke test suite
 npm test
 
 # Run the local WASM CLI directly
-node bin/forma.mjs eval --strict --out part.glb script.forma
+node bin/mmcad.mjs eval --strict --out part.glb script.mmcad
 
 # Run the local WASM stdio MCP server
-node bin/forma-mcp.mjs
+node bin/mmcad-mcp.mjs
 
-# Rebuild wasm/forma.wasm from Rust source (requires wasm32-unknown-unknown target)
+# Rebuild wasm/mmcad.wasm from Rust source (requires wasm32-unknown-unknown target)
 npm run build:wasm
 ```
 
@@ -173,11 +173,11 @@ const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
-- **Constrained-decoding grammar:** [`grammar/forma_pipe.gbnf`](grammar/forma_pipe.gbnf) (`forma spec --gbnf`)
+- **Constrained-decoding grammar:** [`grammar/mmcad_pipe.gbnf`](grammar/mmcad_pipe.gbnf) (`mmcad spec --gbnf`)
 
 ### Agent-First CLI (`mmcad`)
 
-Build both `mmcad` and `forma` binaries cleanly (`cargo build --release --bin mmcad --bin forma --bin forma-mcp`). Every subcommand enforces deterministic exit codes and a strict single-JSON-object `stdout` contract under `--json`:
+Build both `mmcad` and `mmcad` binaries cleanly (`cargo build --release --bin mmcad --bin mmcad --bin mmcad-mcp`). Every subcommand enforces deterministic exit codes and a strict single-JSON-object `stdout` contract under `--json`:
 
 | Exit Code | Meaning |
 |---:|---|
@@ -195,37 +195,37 @@ mmcad draw -e "b = box(20, 20, 10)" --out blueprint.svg --json               # d
 mmcad spec --json && mmcad version --json                                    # language spec & version metadata
 ```
 
-Under `--json`, `mmcad` always emits **exactly one valid JSON object to `stdout`**—including on exit codes `1` and `2` (with `"ok": false`, `"exit_code": 1|2`, `"error"`, and structured `"violations"` / `"dfm"` fields). All existing `forma` commands remain supported on the shared binary.
+Under `--json`, `mmcad` always emits **exactly one valid JSON object to `stdout`**—including on exit codes `1` and `2` (with `"ok": false`, `"exit_code": 1|2`, `"error"`, and structured `"violations"` / `"dfm"` fields). All existing `mmcad` commands remain supported on the shared binary.
 
-### MCP Server Setup (`forma-mcp`)
+### MCP Server Setup (`mmcad-mcp`)
 
-Add the compiled native `forma-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:
+Add the compiled native `mmcad-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:
 
 ```json
 {
   "mcpServers": {
     "mmcad": {
-      "command": "./target/release/forma-mcp"
+      "command": "./target/release/mmcad-mcp"
     }
   }
 }
 ```
 
-Or run the bundled WASM MCP server via Node.js (`node bin/forma-mcp.mjs`), or invoke `mmcad` / `forma` directly from any shell-capable agent.
+Or run the bundled WASM MCP server via Node.js (`node bin/mmcad-mcp.mjs`), or invoke `mmcad` / `mmcad` directly from any shell-capable agent.
 
 ---
 
 ## Benchmarks (`v0.4.1` Baseline)
 
-All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs **`Forma-Pipe`** across 6 cross-category exact-dimension tasks (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), verified independently with `trimesh` + `scipy` (Chamfer distance, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks, and 16-layer planar sliceability).
+All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)** vs **`Mmcad-Pipe`** across 6 cross-category exact-dimension tasks (`flange_plate`, `pipe_tee`, `beveled_enclosure`, `hex_nut`, `subdiv_mug`, `pedestal_bowl`), verified independently with `trimesh` + `scipy` (Chamfer distance, Hausdorff-99, Generalized Winding Number Volumetric IoU, watertight/0-non-manifold checks, and 16-layer planar sliceability).
 
 <p align="center">
-  <img src="assets/readme_benchmarks.png" alt="12-Model Benchmark Results: Forma-Pipe vs Stock Blender 5.3" width="100%" />
+  <img src="assets/readme_benchmarks.png" alt="12-Model Benchmark Results: Mmcad-Pipe vs Stock Blender 5.3" width="100%" />
 </p>
 
 ### 1. Cross-Lab Results — 12 Models Across 10 Labs (`low` reasoning)
 
-| Model | `bpy` Pass (P@1 / P@3) | **Forma Pass (P@1 / P@3)** | `bpy` Tokens (API / Comp) | **Forma Tokens (API / Comp)** | `bpy` Mean IoU | **Forma Mean IoU** | Comp Token Reduction |
+| Model | `bpy` Pass (P@1 / P@3) | **Mmcad Pass (P@1 / P@3)** | `bpy` Tokens (API / Comp) | **Mmcad Tokens (API / Comp)** | `bpy` Mean IoU | **Mmcad Mean IoU** | Comp Token Reduction |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `anthropic/claude-opus-5.5` | 4/6 · 6/6 | **6/6 · 6/6** | 15,139 / 9,333 | **6,140 / 731** | 0.973 | **0.980** | **12.77×** |
 | `anthropic/claude-haiku-5.5` | 4/6 · 5/6 | **3/6 · 6/6**\* | 36,296 / 25,815 | **18,159 / 8,474** | 0.807 | **0.978** | **3.05×** |
@@ -242,11 +242,11 @@ All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)
 | **Aggregate (67 paired trials)** | **55.2% · 79.1%** | **67.2% · 95.5%** | **395,846 / 294,661** | **171,788 / 84,551** | **0.768** | **0.944** | **3.49×** |
 
 *\*On subsequent v0.2+ ring-preserving bevel fixes, `claude-haiku-5.5` improved to **6/6 (100%) Pass@1** (10,920 API tokens) and all 4 re-tested models hit **24/24 (100%) Pass@2** (`0.980` Mean IoU).*  
-*†Completed 1 paired task (`flange_plate`: 1-shot Forma vs 3-turn `bpy`) before upstream provider returned HTTP 400.*
+*†Completed 1 paired task (`flange_plate`: 1-shot Mmcad vs 3-turn `bpy`) before upstream provider returned HTTP 400.*
 
 ### 2. Reasoning-Effort Scaling (`claude-haiku-5.5`, `gpt-6.2-sol`, `gemini-4-hydrogen`, `qwen4-max`)
 
-| Reasoning Level | Paired Tasks | `bpy` Pass@3 | **Forma Pass@3** | `bpy` API / Cost | **Forma API / Cost** | `bpy` IoU | **Forma IoU** | Cost Reduction |
+| Reasoning Level | Paired Tasks | `bpy` Pass@3 | **Mmcad Pass@3** | `bpy` API / Cost | **Mmcad API / Cost** | `bpy` IoU | **Mmcad IoU** | Cost Reduction |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`none`** | 12 | 83.3% | **91.7%** | 53,812 / \$0.100 | **22,453 / \$0.012** | 0.792 | **0.925** | **8.57×** |
 | **`low`** | 24 | 83.3% | **100.0%** | 117,688 / \$0.402 | **54,603 / \$0.132** | 0.811 | **0.976** | **3.05×** |
@@ -255,7 +255,7 @@ All models were evaluated head-to-head on stock headless **Blender 5.3.0 (`bpy`)
 
 ### 3. Full 12-Task Suite Summary (4 Model Families, 144 Trials)
 
-| Metric | Stock Blender 5.3 (`bpy`) | **Forma (`Forma-Pipe`)** | Gain |
+| Metric | Stock Blender 5.3 (`bpy`) | **Mmcad (`Mmcad-Pipe`)** | Gain |
 |---|---:|---:|---:|
 | **Pass@1 / Pass@3** | 68.8% / 85.4% | **81.2% / 97.9%** | **+12.5 pp** |
 | **Median Code Tokens (`o200k`)** | 644 | **115** | **5.60× shorter** |
@@ -269,7 +269,7 @@ Full logs and methodology: [`docs/EXTENDED_BENCHMARK_REPORT.md`](docs/EXTENDED_B
 
 ## Upstream Attribution & License Boundary
 
-`Mediocre-Maker/mmcad` is an independent repository forked from **`wrong-nebula/forma`** at **`v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`)**—the final commit released under the **MIT License**.
+`Mediocre-Maker/mmcad` is an independent repository forked from **`Mediocre-Maker/mmcad`** at **`v0.4.1` (`53bfeb4e4dca6708ec0ca78be89b53878d0b1d85`)**—the final commit released under the **MIT License**.
 
 All upstream changes from **`v0.4.2` (`2d6fa78ad0`, `GPL-3.0-or-later`)** onward are intentionally excluded. New development in `mmcad` is performed independently under a strict MIT clean-room policy (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
 

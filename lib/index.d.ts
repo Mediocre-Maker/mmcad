@@ -1,6 +1,6 @@
 export type LengthUnit = "mm" | "cm" | "m" | "in";
 
-export interface FormaObservation {
+export interface MmcadObservation {
   ok: boolean;
   elapsed_ms: number;
   unit?: LengthUnit;
@@ -15,7 +15,7 @@ export interface DfmIssue {
   message: string;
 }
 
-export interface FormaPrintCheckReport {
+export interface MmcadPrintCheckReport {
   pass: boolean;
   unit: LengthUnit;
   watertight: boolean;
@@ -63,7 +63,7 @@ export interface PrintCheckOptions {
   bed?: string | [number, number, number] | null;
 }
 
-export interface FormaInvariants {
+export interface MmcadInvariants {
   verts: number;
   faces: number;
   watertight: boolean;
@@ -96,33 +96,33 @@ export interface SpecOptions {
   symbol?: string;
 }
 
-export class FormaSession {
-  eval(code: string, opts?: EvalOptions): FormaObservation;
-  inspect(): FormaObservation;
+export class MmcadSession {
+  eval(code: string, opts?: EvalOptions): MmcadObservation;
+  inspect(): MmcadObservation;
   setUnit(unit: LengthUnit): LengthUnit;
   tx(action: "checkpoint" | "rollback" | "undo" | "reset", tag?: string): string;
   exportBytes(
     format: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
     opts?: { part?: string; size?: number; scene?: boolean; view?: RenderView; quantize?: boolean }
   ): Uint8Array;
-  printCheck(opts?: PrintCheckOptions): FormaPrintCheckReport;
-  invariants(part?: string): FormaInvariants;
+  printCheck(opts?: PrintCheckOptions): MmcadPrintCheckReport;
+  invariants(part?: string): MmcadInvariants;
   free(): void;
 }
 
-export interface FormaEngine {
+export interface MmcadEngine {
   spec(opts?: SpecOptions): string;
-  createSession(): FormaSession;
+  createSession(): MmcadSession;
 }
 
-export function loadForma(wasmSource?: string | URL | Uint8Array | ArrayBuffer): Promise<FormaEngine>;
-export function evalPipe(code: string, opts?: EvalOptions): Promise<FormaObservation>;
+export function loadMmcad(wasmSource?: string | URL | Uint8Array | ArrayBuffer): Promise<MmcadEngine>;
+export function evalPipe(code: string, opts?: EvalOptions): Promise<MmcadObservation>;
 export function exportMesh(
   code: string,
   format?: "glb" | "step" | "stp" | "3mf" | "stl" | "obj" | "svg" | "png",
   opts?: ExportOptions
 ): Promise<Uint8Array>;
-export function printCheck(code: string, opts?: EvalOptions & PrintCheckOptions): Promise<FormaPrintCheckReport>;
+export function printCheck(code: string, opts?: EvalOptions & PrintCheckOptions): Promise<MmcadPrintCheckReport>;
 export function renderPng(code: string, size?: number, opts?: EvalOptions): Promise<Uint8Array>;
 export function drawSvg(code: string, opts?: EvalOptions): Promise<string>;
 export function getSpec(opts?: SpecOptions): Promise<string>;

@@ -3,62 +3,6 @@
 version = 4
 
 [[package]]
-name = "forma-cli"
-version = "0.4.1"
-dependencies = [
- "forma-core",
- "forma-lang",
- "serde_json",
-]
-
-[[package]]
-name = "forma-core"
-version = "0.4.1"
-dependencies = [
- "serde",
- "serde_json",
- "smallvec",
- "thiserror",
-]
-
-[[package]]
-name = "forma-lang"
-version = "0.4.1"
-dependencies = [
- "forma-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "forma-mcp"
-version = "0.4.1"
-dependencies = [
- "forma-core",
- "forma-lang",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "forma-server"
-version = "0.4.1"
-dependencies = [
- "forma-core",
- "forma-lang",
- "serde_json",
-]
-
-[[package]]
-name = "forma-wasm"
-version = "0.4.1"
-dependencies = [
- "forma-core",
- "forma-lang",
- "serde_json",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -69,6 +13,62 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mmcad-cli"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-lang",
+ "serde_json",
+]
+
+[[package]]
+name = "mmcad-core"
+version = "0.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smallvec",
+ "thiserror",
+]
+
+[[package]]
+name = "mmcad-lang"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mmcad-mcp"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-lang",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "mmcad-server"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-lang",
+ "serde_json",
+]
+
+[[package]]
+name = "mmcad-wasm"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-lang",
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"

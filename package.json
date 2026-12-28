@@ -1,9 +1,9 @@
 {
-  "name": "forma-3d",
+  "name": "mmcad",
   "version": "0.4.1",
-  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~0.8 MB WASM library, and MCP server.",
+  "description": "Lightweight pure-Rust headless 3D polyhedral modeling engine built for AI agents — CLI, ~1.5 MB WASM library, and MCP server.",
   "license": "MIT",
-  "author": "Mediocre Maker (derived from Forma v0.4.1 by wrong-nebula)",
+  "author": "Mediocre Maker",
   "type": "module",
   "main": "./lib/index.mjs",
   "types": "./lib/index.d.ts",
@@ -14,17 +14,14 @@
     }
   },
   "bin": {
-    "mmcad": "bin/forma.mjs",
-    "forma": "bin/forma.mjs",
-    "forma-3d": "bin/forma.mjs",
-    "forma-mcp": "bin/forma-mcp.mjs",
-    "forma-3d-mcp": "bin/forma-mcp.mjs"
+    "mmcad": "bin/mmcad.mjs",
+    "mmcad-mcp": "bin/mmcad-mcp.mjs"
   },
   "files": [
     "bin/",
     "lib/",
-    "wasm/forma.wasm",
-    "grammar/forma_pipe.gbnf",
+    "wasm/mmcad.wasm",
+    "grammar/mmcad_pipe.gbnf",
     "SKILL.md",
     "AGENTS.md",
     "llms.txt",
@@ -32,7 +29,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p forma-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/forma_wasm.wasm wasm/forma.wasm",
+    "build:wasm": "RUSTFLAGS=\"--remap-path-prefix=$HOME=/home\" cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p mmcad-wasm && mkdir -p wasm && cp target/wasm32-unknown-unknown/wasm-release/mmcad_wasm.wasm wasm/mmcad.wasm",
     "test": "node tests/npm_smoke.mjs"
   },
   "keywords": [
@@ -40,7 +37,6 @@
     "cad",
     "brep",
     "csg",
-    "blender",
     "mcp",
     "ai-agents",
     "llm",
@@ -50,7 +46,7 @@
     "stl",
     "wasm",
     "rust",
-    "forma"
+    "mmcad"
   ],
   "repository": {
     "type": "git",

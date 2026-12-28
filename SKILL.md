@@ -1,43 +1,43 @@
 ---
-name: forma
-description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Forma (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, enclosures, brackets, threads, lofts, pipes, booleans, .glb/faceted .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+name: mmcad
+description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Mmcad (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, enclosures, brackets, threads, lofts, pipes, booleans, .glb/faceted .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
 ---
 
-# Forma — Headless 3D Modeling Skill
+# Mmcad — Headless 3D Modeling Skill
 
-Forma is a lightweight pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
+Mmcad is a lightweight pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Mmcad-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
 
 ## 1. Choose Your Interface
 
 ### Option A — MCP Server (preferred for iterative modeling)
-Connect `forma-mcp` (native binary) or `npx -y -p forma-3d forma-3d-mcp` (zero-install WASM via npm):
+Connect `mmcad-mcp` (native binary) or `npx -y -p mmcad mmcad-mcp` (zero-install WASM via npm):
 ```json
 {
   "mcpServers": {
-    "forma": {
+    "mmcad": {
       "command": "npx",
-      "args": ["-y", "-p", "forma-3d", "forma-3d-mcp"]
+      "args": ["-y", "-p", "mmcad", "mmcad-mcp"]
     }
   }
 }
 ```
 Exposed tools (4 tools, 789 `o200k` tokens total):
-- `eval` — Run transactional `Forma-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a ~100-token spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags).
+- `eval` — Run transactional `Mmcad-Pipe` code (`strict: true` auto-rolls back any non-manifold result) and return a ~100-token spatial diff (`WT`, `NM`, `g`, `vol`, `bbox`, `size`, tags).
 - `inspect` — Read current scene invariants and bounding boxes without mutating state.
 - `tx` — Instant copy-on-write state control: `checkpoint`, `rollback`, `undo`, `reset`.
 - `export` — Export to `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.png` (4-view studio or `--view iso`, with `scene: true` compositing all public parts), or `.blend` (via optional Blender bridge).
 
 ### Option B — CLI (single-shot Unix pipes)
-Use either the compiled native binary (`forma`) or the cross-platform npm CLI (`npx -y forma-3d`):
+Use either the compiled native binary (`mmcad`) or the cross-platform npm CLI (`npx -y mmcad`):
 ```bash
-forma spec                                       # Print concise language reference
-forma spec gear                                  # Single-symbol compact operator lookup
-forma spec --gbnf                                # Print GBNF grammar for constrained decoding
-forma eval --strict \
+mmcad spec                                       # Print concise language reference
+mmcad spec gear                                  # Single-symbol compact operator lookup
+mmcad spec --gbnf                                # Print GBNF grammar for constrained decoding
+mmcad eval --strict \
   --out part.glb \
   --render preview.png \
   --draw blueprint.svg <<'EOF'
-...Forma-Pipe script...
+...Mmcad-Pipe script...
 EOF
 ```
 
@@ -47,13 +47,13 @@ EOF
 
 1. **Plan coordinates (Z-up, meters).** Primitives are centered at `(0, 0, 0)` unless placed with `at=(x,y,z)` or `z0=Z` (sets bottom Z; if both `at=` and `z0=` are given, `z0=` overrides the Z coordinate after `at=` positions X/Y).
 2. **Checkpoint before risky ops (MCP).** Call `tx(action="checkpoint", tag="base")` before complex cuts/bevels so you can roll back in O(1).
-3. **Write declarative `Forma-Pipe`.** Chain operations with `|`. Intermediate named parts still appear in the spatial diff (`parts=N`), while the **last assigned variable** is exported by default (or pass `part` in MCP `export` to pick a specific part).
+3. **Write declarative `Mmcad-Pipe`.** Chain operations with `|`. Intermediate named parts still appear in the spatial diff (`parts=N`), while the **last assigned variable** is exported by default (or pass `part` in MCP `export` to pick a specific part).
 4. **Always evaluate with `--strict` / `strict: true`.** Verify the returned spatial diff reports `WT=ok` and `NM=0`, plus exact `bbox` / `size` / `section` / `clearance`.
 5. **Visually inspect & export.** Render a 4-view `.png` (`--render preview.png`, or add `--scene` for multi-part assemblies and `--view iso` for single isometric framing) to confirm proportions visually, then export `.glb` (linear PBR `baseColorFactor` converted from sRGB + triplanar UVs), `.step`, `.3mf`, `.stl`, `.obj`, `.blend` (native CLI with Blender installed), or `.svg` blueprint (`--draw blueprint.svg`).
 
 ---
 
-## 3. Forma-Pipe Language Reference
+## 3. Mmcad-Pipe Language Reference
 
 - **Syntax:** `name = expr | op | op` (multi-line `|` supported; `_`-prefixed bindings like `_tmp = ...` stay local to evaluation and are excluded from `scene.parts` and `--scene` exports; if a script contains only `_` bindings and no public part or trailing bare solid expression, `scene.parts` remains empty).
 - **Parametric Macros & Comprehensions:**
@@ -85,7 +85,7 @@ EOF
 | `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Spherical-to-ellipsoid surface point helper (`Z`-up, `-Y` front at `az=0°`, `+X` right at `az=+90°`, `+Y` back at `az=±180°`, `+Z` crown at `el=+90°`, `el` in `-90..90°`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70°`) |
 | `on_hull_normal(az, el, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Analytic unit outward normal matching `on_hull` (accounts for `crown_volume` and `top_lift` slopes) |
 | `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
-| `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `forma-server`) |
+| `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `mmcad-server`) |
 
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=, tag=)` (tags removed surfaces `"hole"` + custom tag), `intersect(b)` — `at=[...]` runs fast batch CSG.
@@ -124,7 +124,7 @@ EOF
 ## 4. Verified Recipes
 
 ### Brushed-Steel 5-Hole Mounting Flange
-```forma
+```mmcad
 flange = box(4, 2, 0.4)
   | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
   | cut(cyl(0.5, 1.0))
@@ -133,7 +133,7 @@ section(flange, 0.0)
 ```
 
 ### Beveled Hollow Enclosure
-```forma
+```mmcad
 enclosure = box(3.0, 2.0, 1.0, z0=0)
   | bevel(vertical, 0.2, segs=3)
   | shell(0.15, open_top=true)
@@ -141,7 +141,7 @@ enclosure = box(3.0, 2.0, 1.0, z0=0)
 ```
 
 ### Helical Threaded Hex Bolt
-```forma
+```mmcad
 head = cyl(0.7, 0.4, segs=6, z0=0)
 shank = thread(0.32, 0.42, 0.16, 6) | align_z0(0.38)
 bolt = head | add(shank)
@@ -149,7 +149,7 @@ bolt = head | add(shank)
 ```
 
 ### Ceramic Mug (Shell + Arc Handle)
-```forma
+```mmcad
 body = cyl(0.5, 1.0, segs=32, z0=0) | shell(0.08, open_top=true)
 handle = arc_tube(center=(0.48, 0, 0.5), rx=0.26, rz=0.28, start=-85, end=85, r=0.065)
 mug = body | add(handle)
@@ -157,7 +157,7 @@ mug = body | add(handle)
 ```
 
 ### Parametric Involute Spur Gear with Bolt-Circle Lightening Holes
-```forma
+```mmcad
 def bolt_circle(n, r, z=0) = [(r * cos(2 * pi * i / n), r * sin(2 * pi * i / n), z) for i in range(n)]
 _pin = cyl(2.0, 12.0)
 drive_gear = gear(24, module=2.0, h=6.0, pressure_angle=20, bore=8.0, backlash=0.08, z0=0)
@@ -165,7 +165,7 @@ drive_gear = gear(24, module=2.0, h=6.0, pressure_angle=20, bore=8.0, backlash=0
 ```
 
 ### Stratified Rock & Canopy Prop (Seeded Organic Nature)
-```forma
+```mmcad
 units(m)
 _rock = hull(count=20, r=(0.9, 0.7, 0.6), flat_bottom=true, seed=42)
   | subdivide(0.28)
@@ -182,7 +182,7 @@ crag = merge([_rock, _tree, _canopy]) | align_z0(0) | intent("organic_socket_ass
 ```
 
 ### Multi-PBR Beveled Hard-Surface Prop (`bevel_extrude` + Split Normals + 512 PNG Atlas)
-```forma
+```mmcad
 units(m)
 _blade = bevel_extrude([(-0.08, 0.0), (0.08, 0.0), (0.0, 0.45)], z0=-0.03, z1=0.03, mode="diamond", angle=36)
   | rot(90, 0, 0) | move(0, 0, 1.35)
@@ -199,7 +199,7 @@ spear = merge([_shaft, _collar, _blade]) | align_z0(0) | bake(128)
 ```
 
 ### Stylized Horned Head (`on_hull` + `strand` + `mirror`)
-```forma
+```mmcad
 units(m)
 def _hpt(az, el, out=0.0) = on_hull(az, el, out=out, center=(0, 0, 0.5), radius=(0.42, 0.44, 0.44), crown_volume=0.04, top_lift=0.06)
 def _hnr(az, el) = on_hull_normal(az, el, center=(0, 0, 0.5), radius=(0.42, 0.44, 0.44), crown_volume=0.04, top_lift=0.06)
@@ -210,7 +210,7 @@ bust = union([_head, _bang, _horn]) | smooth(38) | align_z0(0)
 ```
 
 ### Sculpted Organic Bust & Pleated Cloak (Priorities 1–3)
-```forma
+```mmcad
 units(m)
 _sculpt = sphere(0.20, segs=20, at=(0, 0, 0.90))
   | deform("inflate", at=(0.08, -0.17, 0.92), r=0.09, strength=0.025, falloff="smooth", mirror_x=true)
@@ -224,7 +224,7 @@ bust_cloak = merge([_sculpt, _lock, _cloak, _collar]) | align_z0(0)
 ```
 
 ### Tier 1 Polish (Sharp Loft, Adaptive Lattice, Strict Decimate, UV/Oct Normals & Normal Transfer)
-```forma
+```mmcad
 units(m)
 _blade = loft3d([[(0.0, 0.06, 0.0), (0.02, 0.0, 0.0), (0.0, -0.06, 0.0), (-0.02, 0.0, 0.0)], [(0.0, 0.04, 0.45), (0.015, 0.0, 0.45), (0.0, -0.04, 0.45), (-0.015, 0.0, 0.45)]], segs=16, sharp_corners=true, crease_angle=35.0)
   | mat("steel", color=(0.72, 0.76, 0.82), metallic=0.9, roughness=0.22)

@@ -1,0 +1,16 @@
+[package]
+name = "mmcad-server"
+version = "0.4.1"
+edition = "2021"
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency headless multi-threaded HTTP microservice for mmcad 3D synthesis & runtime asset processing"
+
+[[bin]]
+name = "mmcad-server"
+path = "src/main.rs"
+
+[dependencies]
+mmcad-core = { path = "../mmcad-core" }
+mmcad-lang = { path = "../mmcad-lang" }
+serde_json = "1"
