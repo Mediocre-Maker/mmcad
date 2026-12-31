@@ -1,11 +1,13 @@
 //! `views.json` and `limits.json`. Unknown keys are errors: a misspelt key must never be ignored.
 
 use mmcad_core::math::Vec3;
+use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 pub const OTHER: &str = "other";
 pub const FIGURE: &str = "figure";
+const MAX_VIEWS: usize = 512;
 
 pub enum Measure {
     Height,
@@ -105,8 +107,72 @@ fn text(o: &Obj, key: &str, at: &str) -> Result<String, String> {
     }
 }
 
+/// JSON value in which every object key occurs once. `serde_json` alone keeps the last of two equal
+/// keys, which would drop a limit without a word.
+struct Unique(Value);
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(UniqueVisitor).map(Unique)
+    }
+}
+
+struct UniqueVisitor;
+
+impl<'de> Visitor<'de> for UniqueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Unique(v)) = seq.next_element()? {
+            out.push(v);
+        }
+        Ok(out.into())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if out.contains_key(&key) {
+                return Err(A::Error::custom(format!("key '{key}' is given twice")));
+            }
+            let Unique(v) = map.next_value()?;
+            out.insert(key, v);
+        }
+        Ok(out.into())
+    }
+}
+
 fn parse(src: &str, file: &str) -> Result<Value, String> {
-    serde_json::from_str(src).map_err(|e| format!("{file}: {e}"))
+    serde_json::from_str(src).map(|Unique(v)| v).map_err(|e| format!("{file}: {e}"))
 }
 
 pub fn views(src: &str) -> Result<Views, String> {
@@ -170,8 +236,12 @@ pub fn views(src: &str) -> Result<Views, String> {
         return Err(format!("{file}: at most 64 regions are supported"));
     }
 
+    let list = array(o, "views", file)?;
+    if list.len() > MAX_VIEWS {
+        return Err(format!("{file}: at most {MAX_VIEWS} views are supported"));
+    }
     let mut views: Vec<View> = Vec::new();
-    for (i, v) in array(o, "views", file)?.iter().enumerate() {
+    for (i, v) in list.iter().enumerate() {
         let at = format!("views[{i}]");
         let e = object(v, &at, &["name", "yaw", "pitch", "roll", "ref", "morphs"])?;
         let name = text(e, "name", &at)?;
@@ -225,6 +295,9 @@ fn limit(o: &Obj, views: &Views, at: &str) -> Result<Limit, String> {
     let bounds = Bounds { min: number(o, "min", at)?, max: number(o, "max", at)? };
     if bounds.min.is_none() && bounds.max.is_none() {
         return Err(format!("{at} needs 'max' or 'min'"));
+    }
+    if bounds.min.zip(bounds.max).is_some_and(|(min, max)| min > max) {
+        return Err(format!("{at}: 'min' is larger than 'max'"));
     }
     Ok(Limit { view: text(o, "view", at)?, metric: metric(&text(o, "metric", at)?, views, at)?, bounds })
 }

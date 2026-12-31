@@ -1,5 +1,7 @@
 //! Distances between two label images. Everything here is in pixels.
 
+use std::collections::BTreeMap;
+
 /// Indices (`y * size + x`) of the pixels that form a contour, in raster order.
 pub type Contour = Vec<usize>;
 
@@ -15,11 +17,18 @@ pub fn outline(labels: &[u8], n: usize, window: bool) -> Contour {
     (0..labels.len()).filter(|&i| labels[i] != 0 && neighbours(i, n).into_iter().any(open)).collect()
 }
 
-/// Pixels of label `a` that touch label `b`.
-pub fn boundary(labels: &[u8], n: usize, a: u8, b: u8) -> Contour {
-    (0..labels.len())
-        .filter(|&i| labels[i] == a && neighbours(i, n).into_iter().flatten().any(|q| labels[q] == b))
-        .collect()
+/// For every two labels that touch, the pixels of the lower label that touch the higher one.
+pub fn boundaries(labels: &[u8], n: usize) -> BTreeMap<(u8, u8), Contour> {
+    let mut out: BTreeMap<(u8, u8), Contour> = BTreeMap::new();
+    for (i, &a) in labels.iter().enumerate().filter(|(_, &a)| a != 0) {
+        for b in neighbours(i, n).into_iter().flatten().map(|q| labels[q]).filter(|&b| b > a) {
+            let set = out.entry((a, b)).or_default();
+            if set.last() != Some(&i) {
+                set.push(i);
+            }
+        }
+    }
+    out
 }
 
 /// Squared distance from every pixel to the nearest pixel of `set` (exact, integer only).

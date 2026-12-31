@@ -14,7 +14,7 @@ mod raster;
 use config::{Bounds, Limits, Measure, Views, FIGURE, OTHER};
 use glb::Model;
 use mmcad_core::render::encode_png_rgb;
-use raster::{Camera, Canvas};
+use raster::{Budget, Camera, Canvas};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,6 +36,9 @@ enum Reading {
     /// One side has it and the other does not, so there is no distance to give.
     Missing(&'static str),
 }
+
+const ONLY_MODEL: &str = "only the model shows it";
+const ONLY_REFERENCE: &str = "only the reference shows it";
 
 type Readings = BTreeMap<String, Reading>;
 
@@ -66,15 +69,19 @@ fn label_parts(model: &Model, views: &Views, who: &str) -> Result<(Vec<u8>, BTre
         }
         if label.is_none() {
             let shown = [&p.material, &p.mesh, &p.node].into_iter().find(|n| !n.is_empty());
-            unmapped.insert(shown.map_or("(unnamed)", |n| n.as_str()).to_string());
+            unmapped.insert(shown.map_or("(unnamed)", |n| &**n).to_string());
         }
         labels.push(label.unwrap_or(views.regions.len()) as u8 + 1);
     }
     Ok((labels, unmapped))
 }
 
-fn draw(model: &Model, labels: &[u8], cam: &Camera) -> Result<Canvas, String> {
+fn draw(model: &Model, labels: &[u8], cam: &Camera, budget: &mut Budget) -> Result<Canvas, String> {
     let mut canvas = Canvas::new(cam.size);
+    // The whole model is charged before the first pixel, so a scene that is too large fails at once.
+    for p in &model.parts {
+        budget.spend(canvas.visits(cam, &p.verts, &p.tris)?)?;
+    }
     for (p, &label) in model.parts.iter().zip(labels) {
         canvas.draw(cam, &p.verts, &p.tris, label)?;
     }
@@ -89,7 +96,7 @@ fn measure_length(reference: &Model, views: &Views) -> Result<f64, String> {
         }
         Measure::Between(from, to) => {
             let find = |want: &str| {
-                let mut hits = reference.nodes.iter().filter(|(n, _)| n == want);
+                let mut hits = reference.nodes.iter().filter(|(n, _)| **n == *want);
                 match (hits.next(), hits.next()) {
                     (Some((_, p)), None) => Ok(*p),
                     (None, _) => Err(format!("reference has no node named '{want}' for 'measure'")),
@@ -113,13 +120,16 @@ struct Compared {
 }
 
 /// All metrics of one view. `pct` turns pixels into percent of the measure.
-fn compare_view(r: &Canvas, m: &Canvas, views: &Views, pct: f64) -> Compared {
+fn compare_view(r: &Canvas, m: &Canvas, views: &Views, pct: f64, budget: &mut Budget) -> Result<Compared, String> {
     let n = r.size;
+    let pixels = (n * n) as u64;
     let px = |i: usize| json!([i % n, i / n]);
     let window = views.frame.is_some();
     let mut readings = Readings::new();
     let mut names: Vec<&str> = views.regions.iter().map(|(name, _)| name.as_str()).collect();
     names.push(OTHER);
+    // One pass per region and a handful for the contours and widths.
+    budget.spend(pixels * (names.len() as u64 + 8))?;
 
     let (mut iou, mut area) = (Map::new(), Map::new());
     let labels = std::iter::once((FIGURE, None)).chain(names.iter().enumerate().map(|(i, s)| (*s, Some(i as u8 + 1))));
@@ -128,48 +138,45 @@ fn compare_view(r: &Canvas, m: &Canvas, views: &Views, pct: f64) -> Compared {
         let Some(v) = v else { continue };
         let v = round4(v * 100.0);
         iou.insert(name.into(), json!(v));
-        readings.insert(format!("iou:{name}"), Reading::Value(v));
-        let (shown, reading) = if nr > 0 {
-            let a = round4(nm as f64 / nr as f64 * 100.0);
-            (json!(a), Reading::Value(a))
-        } else {
-            (Value::Null, Reading::Missing("only the model shows it"))
+        let ratio = (nr > 0).then(|| round4(nm as f64 / nr as f64 * 100.0));
+        area.insert(name.into(), json!(ratio));
+        // The report shows 0, but a region that one side lacks has not been measured: "at most
+        // 105 % of the reference" must not pass because the region is gone.
+        let reading = |v: Option<f64>| match (nr, nm, v) {
+            (0, _, _) => Reading::Missing(ONLY_MODEL),
+            (_, 0, _) | (_, _, None) => Reading::Missing(ONLY_REFERENCE),
+            (_, _, Some(v)) => Reading::Value(v),
         };
-        area.insert(name.into(), shown);
-        readings.insert(format!("area:{name}"), reading);
+        readings.insert(format!("iou:{name}"), reading(Some(v)));
+        readings.insert(format!("area:{name}"), reading(ratio));
     }
 
     // Shared by the outer contour and every inner boundary.
-    let mut distance = |a: metrics::Contour, b: metrics::Contour, mean_key: String, max_key: String| {
-        if a.is_empty() && b.is_empty() {
-            return None;
-        }
-        let why = if a.is_empty() { "only the model shows it" } else { "only the reference shows it" };
-        let g = metrics::gap(&a, &b, n).map(|g| (round4(g.mean * pct), round4(g.max * pct), g.at));
+    let mut distance = |a: &metrics::Contour, b: &metrics::Contour, mean_key: String, max_key: String| {
+        let why = if a.is_empty() { ONLY_MODEL } else { ONLY_REFERENCE };
+        // Two distance transforms of two passes each.
+        budget.spend(4 * pixels)?;
+        let g = metrics::gap(a, b, n).map(|g| (round4(g.mean * pct), round4(g.max * pct), g.at));
         let reading = |v: Option<f64>| v.map_or(Reading::Missing(why), Reading::Value);
         readings.insert(mean_key, reading(g.map(|g| g.0)));
         readings.insert(max_key, reading(g.map(|g| g.1)));
-        Some(g)
+        Ok::<_, String>(g)
     };
 
-    let outer = distance(
-        metrics::outline(&r.labels, n, window),
-        metrics::outline(&m.labels, n, window),
-        "outline_mean".into(),
-        "outline_max".into(),
-    )
-    .flatten();
+    let (a, b) = (metrics::outline(&r.labels, n, window), metrics::outline(&m.labels, n, window));
+    let outer = match a.is_empty() && b.is_empty() {
+        true => None,
+        false => distance(&a, &b, "outline_mean".into(), "outline_max".into())?,
+    };
 
     let mut inner = Map::new();
-    for a in 0..names.len() {
-        for b in a + 1..names.len() {
-            let set = |c: &Canvas| metrics::boundary(&c.labels, n, a as u8 + 1, b as u8 + 1);
-            let key = config::pair(names[a], names[b]);
-            let Some(g) = distance(set(r), set(m), format!("inner_mean:{key}"), format!("inner_max:{key}")) else {
-                continue;
-            };
-            inner.insert(key, json!({ "mean": g.map(|g| g.0), "max": g.map(|g| g.1), "px": g.map(|g| px(g.2)) }));
-        }
+    let (in_ref, in_model) = (metrics::boundaries(&r.labels, n), metrics::boundaries(&m.labels, n));
+    let none = metrics::Contour::new();
+    for labels in in_ref.keys().chain(in_model.keys()).collect::<BTreeSet<_>>() {
+        let key = config::pair(names[labels.0 as usize - 1], names[labels.1 as usize - 1]);
+        let (a, b) = (in_ref.get(labels).unwrap_or(&none), in_model.get(labels).unwrap_or(&none));
+        let g = distance(a, b, format!("inner_mean:{key}"), format!("inner_max:{key}"))?;
+        inner.insert(key, json!({ "mean": g.map(|g| g.0), "max": g.map(|g| g.1), "px": g.map(|g| px(g.2)) }));
     }
 
     let band = ((views.band / pct).round() as usize).max(1);
@@ -192,7 +199,7 @@ fn compare_view(r: &Canvas, m: &Canvas, views: &Views, pct: f64) -> Compared {
             "height": width.as_ref().map(|w| round4(w.height * 100.0)),
         },
     });
-    Compared { json, readings }
+    Ok(Compared { json, readings })
 }
 
 #[derive(Default)]
@@ -316,18 +323,23 @@ pub fn compare(
     let mut results = Vec::new();
     let mut images = Vec::new();
     let mut outside = Vec::new();
+    let mut budget = Budget::new();
     for v in &views.views {
         let cam = Camera::new(v.yaw, v.pitch, v.roll, center, scale, views.size);
-        let r = draw(&reference, &ref_labels, &cam).map_err(|e| format!("reference: {e}"))?;
-        let m = draw(&model, &model_labels, &cam).map_err(|e| format!("model: {e}"))?;
-        let mut got = compare_view(&r, &m, &views, pct);
+        let r = draw(&reference, &ref_labels, &cam, &mut budget).map_err(|e| format!("reference: {e}"))?;
+        let m = draw(&model, &model_labels, &cam, &mut budget).map_err(|e| format!("model: {e}"))?;
+        let mut got = compare_view(&r, &m, &views, pct, &mut budget)?;
         got.json["clipped"] = json!(r.clipped || m.clipped);
-        // With an explicit frame the crop is the user's choice. Otherwise a model that leaves the
-        // image would be measured too small, so the view fails instead.
-        if m.clipped && views.frame.is_none() {
+        // What lies outside the image is not measured, so leaving it must not pass. An explicit
+        // frame may cut the figure on purpose, but then it cuts the reference on the same side.
+        let left = match views.frame {
+            None => m.clipped,
+            Some(_) => r.borders().iter().zip(m.borders()).any(|(r, m)| m && !r),
+        };
+        if left {
             outside.push(json!({
                 "code": "compare_clipped", "view": v.name, "severity": "error",
-                "message": "the model reaches outside the reference frame, so its distances are only lower bounds",
+                "message": "the model leaves the image where the reference does not, so it is measured too small",
             }));
         }
         shown.insert(v.name.clone(), got.json);

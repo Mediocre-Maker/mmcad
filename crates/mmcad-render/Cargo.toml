@@ -8,6 +8,7 @@ description = "Opt-in region-ID raster and multi-view compare for mmcad (never l
 
 [dependencies]
 mmcad-core = { path = "../mmcad-core" }
+serde = "1.0"
 serde_json = "1.0"
 
 [dev-dependencies]

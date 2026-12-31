@@ -4,6 +4,11 @@
 //! triangles that share an edge never overlap or leave a gap, and every platform gets the same pixels.
 
 use mmcad_core::{det_math, math::Vec3};
+use std::ops::RangeInclusive;
+
+const MAX_VISITS: u64 = 8_000_000_000;
+/// Fixed cost of a triangle in pixel visits.
+const TRIANGLE_VISITS: u64 = 8;
 
 const SUB: i64 = 256;
 /// Largest snapped coordinate; keeps every edge function inside `i64`.
@@ -41,6 +46,25 @@ impl Camera {
     }
 }
 
+/// Upper bound for the work of one run, counted in pixel visits, so that no input can keep the
+/// tool busy without end.
+pub struct Budget {
+    left: u64,
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Self { left: MAX_VISITS }
+    }
+
+    pub fn spend(&mut self, visits: u64) -> Result<(), String> {
+        self.left = self.left.checked_sub(visits).ok_or_else(|| {
+            format!("the run needs more than {MAX_VISITS} pixel visits; use fewer views, a smaller 'size' or a simpler model")
+        })?;
+        Ok(())
+    }
+}
+
 /// Label image: 0 is empty, other values are region labels.
 pub struct Canvas {
     pub size: usize,
@@ -72,24 +96,56 @@ impl Canvas {
         Self { size, labels: vec![0; size * size], clipped: false, depth: vec![f64::INFINITY; size * size] }
     }
 
-    pub fn draw(&mut self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]], label: u8) -> Result<(), String> {
+    /// Snapped corners, and whether each lies outside the image.
+    fn project(&self, cam: &Camera, verts: &[Vec3]) -> Result<Vec<(Corner, bool)>, String> {
         let max = (self.size as i64 * SUB) as f64;
-        let mut pts = Vec::with_capacity(verts.len());
-        for &v in verts {
+        let corner = |&v: &Vec3| {
             let (x, y, z) = cam.project(v);
             let (x, y) = ((x * SUB as f64).round(), (y * SUB as f64).round());
             // Written so that NaN is rejected as well.
             if !(x.abs() <= FAR && y.abs() <= FAR && z.is_finite()) {
                 return Err("geometry lies far outside the reference frame; check the units of both files".into());
             }
-            pts.push((Corner { x: x as i64, y: y as i64, z }, x < 0.0 || y < 0.0 || x > max || y > max));
-        }
+            Ok((Corner { x: x as i64, y: y as i64, z }, x < 0.0 || y < 0.0 || x > max || y > max))
+        };
+        verts.iter().map(corner).collect()
+    }
+
+    /// Pixel visits that drawing these triangles takes.
+    pub fn visits(&self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]]) -> Result<u64, String> {
+        let pts = self.project(cam, verts)?;
+        let cost = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| pts[i as usize].0);
+            let (x, y) = self.pixels(a, b, c);
+            TRIANGLE_VISITS + x.count() as u64 * y.count() as u64
+        };
+        Ok(tris.iter().map(cost).sum())
+    }
+
+    pub fn draw(&mut self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]], label: u8) -> Result<(), String> {
+        let pts = self.project(cam, verts)?;
         for t in tris {
             let [a, b, c] = t.map(|i| pts[i as usize]);
             self.clipped |= a.1 || b.1 || c.1;
             self.triangle(a.0, b.0, c.0, label);
         }
         Ok(())
+    }
+
+    /// Columns and rows of the image whose pixel centres can lie inside the triangle.
+    fn pixels(&self, a: Corner, b: Corner, c: Corner) -> (RangeInclusive<i64>, RangeInclusive<i64>) {
+        let last = self.size as i64 - 1;
+        let first_px = |lo: i64| (lo - SUB / 2 + SUB - 1).div_euclid(SUB).max(0);
+        let last_px = |hi: i64| (hi - SUB / 2).div_euclid(SUB).min(last);
+        let range = |a: i64, b: i64, c: i64| first_px(a.min(b).min(c))..=last_px(a.max(b).max(c));
+        (range(a.x, b.x, c.x), range(a.y, b.y, c.y))
+    }
+
+    /// Image borders that the figure touches: left, right, top, bottom.
+    pub fn borders(&self) -> [bool; 4] {
+        let n = self.size;
+        let any = |at: &dyn Fn(usize) -> usize| (0..n).any(|i| self.labels[at(i)] != 0);
+        [any(&|i| i * n), any(&|i| i * n + n - 1), any(&|i| i), any(&|i| (n - 1) * n + i)]
     }
 
     fn triangle(&mut self, a: Corner, mut b: Corner, mut c: Corner, label: u8) {
@@ -101,16 +157,11 @@ impl Canvas {
             std::mem::swap(&mut b, &mut c);
             area = -area;
         }
-        let last = self.size as i64 - 1;
-        // First and last pixel whose centre can lie inside [lo, hi].
-        let first_px = |lo: i64| (lo - SUB / 2 + SUB - 1).div_euclid(SUB).max(0);
-        let last_px = |hi: i64| (hi - SUB / 2).div_euclid(SUB).min(last);
-        let (x0, x1) = (first_px(a.x.min(b.x).min(c.x)), last_px(a.x.max(b.x).max(c.x)));
-        let (y0, y1) = (first_px(a.y.min(b.y).min(c.y)), last_px(a.y.max(b.y).max(c.y)));
+        let (cols, rows) = self.pixels(a, b, c);
         let min = |p: Corner, q: Corner| if owns_edge(p, q) { 0 } else { 1 };
         let (ma, mb, mc) = (min(b, c), min(c, a), min(a, b));
-        for py in y0..=y1 {
-            for px in x0..=x1 {
+        for py in rows {
+            for px in cols.clone() {
                 let (x, y) = (px * SUB + SUB / 2, py * SUB + SUB / 2);
                 let (wa, wb, wc) = (edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y));
                 if wa < ma || wb < mb || wc < mc {

@@ -72,6 +72,35 @@ fn exit_codes_json_and_overlays() {
 }
 
 #[test]
+fn text_output_shows_what_was_not_compared() {
+    let c = Case::new("text");
+    let (model, reference) = (c.path("model.glb"), c.path("ref.glb"));
+    // The pattern fits the reference only.
+    let renamed = c.path("renamed.glb");
+    let script = "b = box(20, 10, 40, z0=0) | mat(\"Body\", color=(0.5, 0.5, 0.5))";
+    assert_eq!(mmcad(&["eval", "-e", script, "--out", &renamed]).0, 0);
+    let (code, text) = mmcad(&["compare", &renamed, "--ref", &reference, "--views", &c.path("views.json")]);
+    assert!(code == 0 && text.contains("unmapped in model (region 'other'): Body"), "{text}");
+    assert!(!text.contains("unmapped in reference") && !text.contains("clipped"), "{text}");
+
+    // 'other' is empty on both sides from the front; the crop cuts both boxes.
+    c.write("crop.json", json!({ "size": 64, "frame": { "center": [0, 0, 0.02], "height": 0.01 },
+        "regions": { "body": ["body"] }, "views": [{ "name": "front" }, { "name": "side", "yaw": 90 }] }));
+    c.write("other.json", json!({ "limits": [{ "view": "*", "metric": "area:other", "max": 1 }] }));
+    let (code, text) = mmcad(&["compare", &model, "--ref", &reference, "--views", &c.path("crop.json"), "--limits", &c.path("other.json")]);
+    assert!(code == 2 && text.contains("(clipped by the image)") && text.contains("unmeasured: "), "{text}");
+
+    // Hair in front of a face: the limit is measured from the front and hidden from behind.
+    let head = c.path("head.glb");
+    let script = "a = box(20, 10, 40, z0=0) | mat(\"skin\", color=(0.5, 0.5, 0.5))\nb = box(20, 5, 10, z0=30) | move(0, -7.5, 0) | mat(\"hair\", color=(0.2, 0.2, 0.2))";
+    assert_eq!(mmcad(&["eval", "-e", script, "--scene", "--out", &head]).0, 0);
+    c.write("head.json", json!({ "size": 64, "regions": { "hair": ["hair"], "skin": ["skin"] }, "views": [{ "name": "front" }, { "name": "back", "yaw": 180 }] }));
+    c.write("inner.json", json!({ "limits": [{ "view": "*", "metric": "inner_max:hair|skin", "max": 1 }] }));
+    let (code, text) = mmcad(&["compare", &head, "--ref", &head, "--views", &c.path("head.json"), "--limits", &c.path("inner.json")]);
+    assert!(code == 0 && text.contains("not_visible: ") && text.contains("\"back\""), "{text}");
+}
+
+#[test]
 fn usage_errors_are_exit_1_with_one_json_object() {
     let c = Case::new("usage");
     let (model, views) = (c.path("model.glb"), c.path("views.json"));

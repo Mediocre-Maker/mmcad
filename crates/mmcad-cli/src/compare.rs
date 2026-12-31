@@ -41,21 +41,28 @@ fn print_text(json: &Value, bin: &str) {
     println!("{bin} compare: {}", if json["ok"] == true { "ok" } else { "FAILED" });
     for (name, v) in json["views"].as_object().into_iter().flatten() {
         println!(
-            "- {name}: iou={}% outline mean={}% max={}% at {} width={}% at height {}%",
+            "- {name}: iou={}% outline mean={}% max={}% at {} width={}% at height {}%{}",
             show(&v["iou"]["figure"]),
             show(&v["outline_mean"]),
             show(&v["outline_max"]["value"]),
             show(&v["outline_max"]["px"]),
             show(&v["width_max"]["value"]),
             show(&v["width_max"]["height"]),
+            if v["clipped"] == true { " (clipped by the image)" } else { "" },
         );
         for (pair, g) in v["inner"].as_object().into_iter().flatten() {
             println!("    {pair}: mean={}% max={}% at {}", show(&g["mean"]), show(&g["max"]), show(&g["px"]));
         }
     }
-    for key in ["violations", "unmeasured", "waived", "unused_waivers"] {
+    for key in ["violations", "unmeasured", "waived", "unused_waivers", "not_visible"] {
         for e in json[key].as_array().into_iter().flatten() {
             println!("{key}: {e}");
+        }
+    }
+    for side in ["reference", "model"] {
+        let names = json["unmapped"][side].as_array().map_or(&[][..], Vec::as_slice);
+        if !names.is_empty() {
+            println!("unmapped in {side} (region 'other'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
         }
     }
 }

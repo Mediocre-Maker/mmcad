@@ -233,6 +233,29 @@ fn a_region_missing_from_the_model_is_unmeasured_and_fails() {
 }
 
 #[test]
+fn a_missing_region_cannot_pass_an_upper_limit() {
+    let skin = cuboid("skin", [-1.0, 0.0, 0.0], [1.0, 1.0, 4.0]);
+    let hair = cuboid("hair", [-1.0, -0.5, 3.0], [1.0, 0.0, 4.0]);
+    let (with, without) = (glb(&[skin.clone(), hair]), glb(&[skin]));
+    let views = json!({ "size": 128, "regions": { "skin": ["skin"] }, "views": [{ "name": "front" }] });
+    let both = json!({ "size": 128, "regions": { "hair": ["hair"], "skin": ["skin"] }, "views": [{ "name": "front" }] });
+    for limit in [
+        json!({ "view": "*", "metric": "area:hair", "max": 105 }),
+        json!({ "view": "*", "metric": "iou:hair", "max": 100 }),
+        json!({ "view": "*", "metric": "iou:hair", "min": 0 }),
+    ] {
+        let r = run(&without, &with, &both, Some(json!({ "limits": [limit] })));
+        assert_eq!((r.exit_code, r.json["unmeasured"].as_array().unwrap().len()), (2, 1), "{limit}");
+        assert_eq!(r.json["unmeasured"][0]["reason"], "only the reference shows it");
+        // The report itself still says how much is left.
+        assert_eq!(num(&r.json["views"]["front"]["area"]["hair"]), 0.0);
+    }
+    // The other way round: the extra region of the model is 'other' here.
+    let limit = json!({ "limits": [{ "view": "*", "metric": "iou:other", "max": 100 }] });
+    assert_eq!(run(&with, &without, &views, Some(limit)).exit_code, 2);
+}
+
+#[test]
 fn waivers_need_a_reason_and_have_their_own_bound() {
     let reference = glb(&[sphere("ball", [0.0; 3], 1.0)]);
     let model = glb(&[sphere("ball", [0.2, 0.0, 0.0], 1.0)]); // outline_max = 10 %
@@ -308,6 +331,27 @@ fn values_that_are_not_supported_yet_or_misspelt_are_errors() {
         assert!(e.contains(want), "{limit}: {e}");
     }
     assert!(error(&m, &m, &front(), Some(json!({ "limits": [] }))).contains("at least one"));
+    let crossed = json!({ "limits": [{ "view": "front", "metric": "iou:figure", "min": 90, "max": 10 }] });
+    assert!(error(&m, &m, &front(), Some(crossed)).contains("larger than"));
+}
+
+#[test]
+fn a_key_given_twice_is_an_error() {
+    let m = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let views = r#"{ "views": [{ "name": "front" }] }"#;
+    let strict = r#"[{ "view": "*", "metric": "outline_max", "max": 1 }]"#;
+    for (views, limits) in [
+        (views, format!(r#"{{ "limits": {strict}, "limits": {strict} }}"#)),
+        (views, r#"{ "limits": [{ "view": "*", "metric": "outline_max", "max": 1, "max": 99 }] }"#.to_string()),
+        (r#"{ "regions": { "a": ["box"], "a": ["b*"] }, "views": [{ "name": "front" }] }"#, format!(r#"{{ "limits": {strict} }}"#)),
+        // The same key written with an escape.
+        (r#"{ "views": [{ "name": "front", "yaw": 0, "y\u0061w": 90 }] }"#, format!(r#"{{ "limits": {strict} }}"#)),
+    ] {
+        match compare(&m, &m, views, Some(&limits), false) {
+            Ok(_) => panic!("accepted {views} {limits}"),
+            Err(e) => assert!(e.contains("given twice"), "{e}"),
+        }
+    }
 }
 
 #[test]
@@ -457,6 +501,14 @@ fn a_model_that_leaves_the_frame_fails_unless_the_frame_was_chosen() {
     // Everything moved by 0.1 of a height of 2; mean and maximum agree because only one edge is visible.
     near(&r.json["views"]["v"]["outline_max"]["value"], 5.0, 100.0 / 512.0);
     near(&r.json["views"]["v"]["outline_mean"], 5.0, 100.0 / 512.0);
+    // With a chosen frame, leaving it where the reference does not is still a failure.
+    let whole = json!({ "size": 256, "frame": { "center": [0, 0, 0], "height": 4 }, "views": [{ "name": "v" }] });
+    let wide = glb(&[cuboid("box", [-6.0, -1.0, -1.0], [1.0, 1.0, 1.0])]);
+    let limits = json!({ "limits": [{ "view": "v", "metric": "iou:figure", "min": 50 }] });
+    let r = run(&wide, &reference, &whole, Some(limits));
+    assert!(num(&r.json["views"]["v"]["iou"]["figure"]) > 50.0);
+    assert_eq!((r.exit_code, &r.json["violations"][0]["code"]), (2, &json!("compare_clipped")));
+    assert_eq!(run(&reference, &wide, &whole, None).exit_code, 0);
     // Metres against millimetres.
     let huge = glb(&[cuboid("box", [-1e9; 3], [1e9; 3])]);
     assert!(error(&huge, &reference, &front(), None).contains("units"));
@@ -509,6 +561,97 @@ fn damaged_files_give_errors_and_never_panic() {
         let bad = glb_with(&[cuboid("box", [-1.0; 3], [1.0; 3])], |doc, _| edit(doc));
         assert!(compare(&bad, &good, &views, None, false).is_err(), "{what}");
     }
+}
+
+#[test]
+fn negative_and_fractional_indices_are_errors() {
+    let good = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let edits: [(&str, fn(&mut Value)); 9] = [
+        ("mesh", |d| d["nodes"].as_array_mut().unwrap().push(json!({ "mesh": -1 }))),
+        ("mesh", |d| d["nodes"].as_array_mut().unwrap().push(json!({ "mesh": 0.5 }))),
+        ("children", |d| d["nodes"][0]["children"] = json!([-1])),
+        ("children", |d| d["nodes"][0]["children"] = json!([1.5])),
+        ("nodes", |d| d["scenes"][0]["nodes"] = json!([0, -1])),
+        ("material", |d| d["meshes"][0]["primitives"][0]["material"] = json!(-1)),
+        ("mode", |d| d["meshes"][0]["primitives"][0]["mode"] = json!(4.5)),
+        ("byteOffset", |d| d["accessors"][0]["byteOffset"] = json!(-4)),
+        ("unsigned", |d| d["accessors"][1]["componentType"] = json!(5126)),
+    ];
+    for (what, edit) in edits {
+        let bad = glb_with(&[cuboid("box", [-1.0; 3], [1.0; 3])], |doc, _| {
+            edit(doc);
+            let n = doc["nodes"].as_array().unwrap().len();
+            if n > 1 {
+                doc["scenes"][0]["nodes"] = json!((0..n).collect::<Vec<_>>());
+            }
+        });
+        let e = error(&bad, &good, &front(), None);
+        assert!(e.contains(what), "{what}: {e}");
+    }
+}
+
+/// One mesh shared by many nodes, so that a small file expands to a lot.
+fn shared(shape: Shape, nodes: usize) -> Vec<u8> {
+    glb_with(&[shape], |doc, _| {
+        doc["nodes"] = json!(vec![json!({ "mesh": 0 }); nodes]);
+        doc["scenes"][0]["nodes"] = json!((0..nodes).collect::<Vec<_>>());
+    })
+}
+
+#[test]
+fn small_files_cannot_expand_without_limit() {
+    let good = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let small = json!({ "size": 64, "views": [{ "name": "v" }] });
+    // 20,000 loose triangles have 60,000 vertices; 70 copies stay below the triangle limit.
+    let mut loose = cuboid("box", [-1.0; 3], [1.0; 3]);
+    loose.verts = (0..60_000).map(|i| [(i % 3) as f64 * 1e-3, 0.0, (i % 2) as f64 * 1e-3]).collect();
+    loose.tris = (0..20_000).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect();
+    assert!(error(&shared(loose.clone(), 70), &good, &small, None).contains("vertices"));
+    assert!(error(&shared(loose, 101), &good, &small, None).contains("vertices"));
+    assert!(error(&shared(cuboid("box", [-1.0; 3], [1.0; 3]), 100_001), &good, &small, None).contains("parts"));
+}
+
+#[test]
+fn large_skins_are_read_quickly() {
+    // 20,000 joints used by 50 primitives. Searching the node list for every joint took 14 s.
+    let joints = 20_000;
+    let mut s = cuboid("box", [-1.0; 3], [1.0; 3]);
+    s.node = json!({ "skin": 0 });
+    let file = glb_with(&[s], |doc, bin| {
+        let start = bin.len();
+        (0..8).for_each(|_| bin.extend([0u8, 0, 0, 0, 255, 0, 0, 0]));
+        let view = json!({ "buffer": 0, "byteOffset": start, "byteLength": 64, "byteStride": 8 });
+        doc["bufferViews"].as_array_mut().unwrap().push(view);
+        let accs = doc["accessors"].as_array_mut().unwrap();
+        accs.push(json!({ "bufferView": 2, "componentType": 5121, "count": 8, "type": "VEC4" }));
+        accs.push(json!({ "bufferView": 2, "byteOffset": 4, "componentType": 5121, "normalized": true, "count": 8, "type": "VEC4" }));
+        let mut prim = doc["meshes"][0]["primitives"][0].clone();
+        prim["attributes"]["JOINTS_0"] = json!(2);
+        prim["attributes"]["WEIGHTS_0"] = json!(3);
+        doc["meshes"][0]["primitives"] = json!(vec![prim; 50]);
+        doc["nodes"].as_array_mut().unwrap().extend((0..joints).map(|_| json!({})));
+        doc["scenes"][0]["nodes"] = json!((0..=joints).collect::<Vec<_>>());
+        doc["skins"] = json!([{ "joints": (1..=joints).collect::<Vec<_>>() }]);
+    });
+    let start = std::time::Instant::now();
+    let good = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let r = run(&file, &good, &json!({ "size": 64, "views": [{ "name": "v" }] }), None).json;
+    assert_eq!(num(&r["views"]["v"]["iou"]["figure"]), 100.0);
+    assert!(start.elapsed().as_secs_f64() < 4.0, "took {:?}", start.elapsed());
+}
+
+#[test]
+fn drawing_work_and_view_count_have_a_limit() {
+    let good = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let views = |n: usize| json!({ "size": 16, "views": (0..n).map(|i| json!({ "name": format!("v{i}"), "yaw": i })).collect::<Vec<_>>() });
+    assert_eq!(run(&good, &good, &views(512), None).exit_code, 0);
+    assert!(error(&good, &good, &views(513), None).contains("at most 512 views"));
+    // Many triangles that each cover most of a large image. The error comes before drawing them.
+    let start = std::time::Instant::now();
+    let stacked = shared(cuboid("box", [-1.0; 3], [1.0; 3]), 1000);
+    let e = error(&stacked, &good, &json!({ "size": 4096, "views": [{ "name": "v" }] }), None);
+    assert!(e.contains("pixel visits"), "{e}");
+    assert!(start.elapsed().as_secs_f64() < 10.0, "took {:?}", start.elapsed());
 }
 
 #[test]

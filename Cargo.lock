@@ -59,6 +59,7 @@ version = "0.4.1"
 dependencies = [
  "mmcad-core",
  "mmcad-lang",
+ "serde",
  "serde_json",
 ]
 
