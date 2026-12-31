@@ -1795,3 +1795,9 @@ pub fn import_mesh_with_opts(path: &Path, yup: Option<bool>) -> Result<PolyMesh,
 pub fn import_mesh(path: &Path) -> Result<PolyMesh, String> {
     import_mesh_with_opts(path, None)
 }
+
+/// Raw deflate data (RFC 1951) of at most `max_out` bytes, for readers of other formats.
+#[cfg(feature = "inflate")]
+pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+    inflate_raw(data, max_out)
+}

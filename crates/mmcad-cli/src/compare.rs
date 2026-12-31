@@ -6,23 +6,24 @@ use std::path::Path;
 use std::process;
 
 pub const USAGE: &str =
-    "compare <model.glb> --ref <ref.glb> --views <views.json> [--limits <limits.json>] [--overlay DIR] [--json]";
+    "compare <model.glb> [--ref <ref.glb>] --views <views.json> [--limits <limits.json>] [--overlay DIR] [--labels DIR] [--json]";
 
 pub fn takes_value(flag: &str) -> bool {
-    matches!(flag, "--ref" | "--views" | "--limits" | "--overlay")
+    matches!(flag, "--ref" | "--views" | "--limits" | "--overlay" | "--labels")
 }
 
 /// Entry for `mmcad schema --json`.
 pub fn schema() -> Value {
     json!({
         "name": "compare",
-        "summary": "Compare a .glb with a reference .glb as region maps from several orthographic views (opt-in build feature).",
+        "summary": "Compare a .glb with a reference .glb or label pictures as region maps from several orthographic views, and find jumps while it turns (opt-in build feature).",
         "args": [{ "name": "file", "description": "Model under test (.glb).", "required": true }],
         "flags": [
-            { "name": "--ref", "type": "path", "required": true, "description": "Reference .glb; it also sets the shared frame." },
-            { "name": "--views", "type": "path", "required": true, "description": "JSON file with cameras, regions and the measure." },
+            { "name": "--ref", "type": "path", "description": "Reference .glb; it also sets the shared frame. Not needed if every view names a picture, or for a sweep alone." },
+            { "name": "--views", "type": "path", "required": true, "description": "JSON file with cameras, regions, the measure, morph weights and the sweep. Pictures are looked up next to it." },
             { "name": "--limits", "type": "path", "description": "JSON file with limits and waivers (exit 2 on failure)." },
             { "name": "--overlay", "type": "path", "description": "Directory for one overlay PNG per view." },
+            { "name": "--labels", "type": "path", "description": "Directory for one PNG per view that shows the model in the region colours." },
             { "name": "--json", "type": "boolean", "default": false, "description": "Emit exactly one valid JSON object on stdout." }
         ],
         "examples": ["mmcad compare model.glb --ref ref.glb --views views.json --limits limits.json --overlay out --json"]
@@ -54,6 +55,23 @@ fn print_text(json: &Value, bin: &str) {
             println!("    {pair}: mean={}% max={}% at {}", show(&g["mean"]), show(&g["max"]), show(&g["px"]));
         }
     }
+    let by = |j: &Value| {
+        let names = |key: &str| j[key].as_array().into_iter().flatten().map(show).collect::<Vec<_>>().join(", ");
+        let list = [("parts", names("parts")), ("morphs", names("morphs"))];
+        list.iter().filter(|(_, n)| !n.is_empty()).map(|(key, n)| format!(", {key}: {n}")).collect::<String>()
+    };
+    if let Some(jumps) = json["sweep"]["jumps"].as_array() {
+        println!("- sweep: {} jumps from {} to {} degrees", jumps.len(), json["sweep"]["from"], json["sweep"]["to"]);
+        for j in jumps {
+            println!(
+                "    {} -> {}: {}% of a cell at {} (usual {}%), {} cells, {}{}",
+                j["from"], j["to"], j["changed"], j["px"], j["usual"], j["cells"], j["materials"], by(j)
+            );
+        }
+        for range in json["sweep"]["clipped"].as_array().into_iter().flatten() {
+            println!("    the model leaves the image from {} to {} degrees", range[0], range[1]);
+        }
+    }
     for key in ["violations", "unmeasured", "waived", "unused_waivers", "not_visible"] {
         for e in json[key].as_array().into_iter().flatten() {
             println!("{key}: {e}");
@@ -64,6 +82,10 @@ fn print_text(json: &Value, bin: &str) {
         if !names.is_empty() {
             println!("unmapped in {side} (region 'other'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
         }
+        let names = json["not_found"][side].as_array().map_or(&[][..], Vec::as_slice);
+        if !names.is_empty() {
+            println!("not found in {side} ('hidden' or 'morphs'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
+        }
     }
 }
 
@@ -71,7 +93,7 @@ fn print_text(json: &Value, bin: &str) {
 pub fn run(args: &[String], bin: &str, as_json: bool) {
     let fail = |msg: &str| -> ! { exit_error(as_json, EXIT_ERROR, msg) };
     let mut model: Option<String> = None;
-    let [mut reference, mut views, mut limits, mut overlay] = [const { None::<String> }; 4];
+    let [mut reference, mut views, mut limits, mut overlay, mut labels] = [const { None::<String> }; 5];
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_long_flag(&args[i]);
@@ -80,6 +102,7 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
             "--views" => &mut views,
             "--limits" => &mut limits,
             "--overlay" => &mut overlay,
+            "--labels" => &mut labels,
             "--json" if inline.is_none() => {
                 i += 1;
                 continue;
@@ -103,25 +126,44 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
     }
     let need = |v: Option<String>, what: &str| v.unwrap_or_else(|| fail(&format!("compare needs {what}")));
     let model = need(model, "a model file (.glb)");
-    let reference = need(reference, "--ref <ref.glb>");
-    let views = need(views, "--views <views.json>");
+    let views_path = need(views, "--views <views.json>");
 
     let bytes = |p: &str| std::fs::read(p).unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")));
     let text = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")));
     let limits = limits.as_deref().map(text);
-    let (model, reference, views) = (bytes(&model), bytes(&reference), text(&views));
-    let mut report = mmcad_render::compare(&model, &reference, &views, limits.as_deref(), overlay.is_some())
-        .unwrap_or_else(|e| fail(&e));
+    let (model, reference, views) = (bytes(&model), reference.as_deref().map(bytes), text(&views_path));
+    let folder = Path::new(&views_path).parent().unwrap_or(Path::new(""));
+    let names = mmcad_render::pictures(&views).unwrap_or_else(|e| fail(&e));
+    let read = |name: String| {
+        let data = bytes(&folder.join(&name).to_string_lossy());
+        (name, data)
+    };
+    let pictures: Vec<_> = names.into_iter().map(read).collect();
+    let mut report = mmcad_render::compare(&mmcad_render::Job {
+        model: &model,
+        reference: reference.as_deref(),
+        pictures: &pictures,
+        views: &views,
+        limits: limits.as_deref(),
+        overlays: overlay.is_some(),
+        labels: labels.is_some(),
+    })
+    .unwrap_or_else(|e| fail(&e));
 
-    if let Some(dir) = overlay {
+    let save = |dir: String, images: &[(String, Vec<u8>)]| {
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| fail(&format!("cannot create '{dir}': {e}")));
-        let mut written = Vec::new();
-        for (name, png) in &report.overlays {
+        let write = |(name, png): &(String, Vec<u8>)| {
             let path = Path::new(&dir).join(format!("{name}.png"));
             std::fs::write(&path, png).unwrap_or_else(|e| fail(&format!("cannot write '{}': {e}", path.display())));
-            written.push(path.to_string_lossy().into_owned());
-        }
-        report.json["overlays"] = json!(written);
+            path.to_string_lossy().into_owned()
+        };
+        json!(images.iter().map(write).collect::<Vec<_>>())
+    };
+    if let Some(dir) = overlay {
+        report.json["overlays"] = save(dir, &report.overlays);
+    }
+    if let Some(dir) = labels {
+        report.json["labels"] = save(dir, &report.labels);
     }
     if as_json {
         println!("{}", report.json);

@@ -116,8 +116,8 @@ fn usage_errors_are_exit_1_with_one_json_object() {
         (vec!["--views", "missing.json"], "cannot read"),
         (vec!["--views", &model], "UTF-8"),
         (vec!["--views", &views, "--limits", &no_reason], "reason"),
-        (vec!["--views", &with_ref], "'ref'"),
-        (vec!["--views", &morphs], "'morphs'"),
+        (vec!["--views", &with_ref], "needs 'colors'"),
+        (vec!["--views", &morphs], "morph target named 'turn'"),
         (vec!["--views", &views, "--views", &views], "given twice"),
         (vec!["--views", &views, "--limit", &no_reason], "unknown argument"),
         (vec!["--views", &views, "second.glb"], "one model file"),
@@ -134,4 +134,40 @@ fn schema_lists_the_command() {
     let (code, r) = json_of(&["schema", "--json"]);
     let names: Vec<&str> = r["commands"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
     assert!(code == 0 && names.contains(&"compare"), "{names:?}");
+}
+
+#[test]
+fn label_pictures_replace_the_reference_and_a_sweep_needs_none() {
+    let c = Case::new("pictures");
+    let (model, reference, views) = (c.path("model.glb"), c.path("ref.glb"), c.path("views.json"));
+    let mut v = json!({
+        "size": 200, "measure": 0.04, "frame": { "center": [0, 0, 0.02], "height": 0.06 },
+        "regions": { "body": ["body"] }, "colors": { "empty": ["#ffffff"], "body": ["#336699"], "other": ["#000000"] },
+        "views": [{ "name": "front" }, { "name": "side", "yaw": 90 }]
+    });
+    c.write("views.json", v.clone());
+    let shown = c.path("shown");
+    let (code, direct) = json_of(&["compare", &model, "--ref", &reference, "--views", &views, "--json"]);
+    assert_eq!(code, 0, "{direct}");
+    let (code, r) = json_of(&["compare", &reference, "--ref", &reference, "--views", &views, "--labels", &shown, "--json"]);
+    assert_eq!((code, r["labels"].as_array().unwrap().len()), (0, 2), "{r}");
+
+    // Pictures are looked up next to the views file, not in the working directory.
+    v["views"] = json!([{ "name": "front", "ref": "shown/front.png" }, { "name": "side", "yaw": 90, "ref": "shown/side.png" }]);
+    c.write("views.json", v.clone());
+    let (code, through) = json_of(&["compare", &model, "--views", &views, "--json"]);
+    assert_eq!(code, 0, "{through}");
+    assert_eq!(direct["views"], through["views"]);
+    std::fs::remove_file(Path::new(&shown).join("side.png")).unwrap();
+    let (code, r) = json_of(&["compare", &model, "--views", &views, "--json"]);
+    assert!(code == 1 && r["error"].as_str().unwrap().contains("side.png"), "{r}");
+
+    c.write("views.json", json!({ "sweep": { "size": 128 }, "hidden": [{ "parts": ["*"], "from": 20, "to": 90 }] }));
+    c.write("limits.json", json!({ "max_jumps": 1 }));
+    let (code, text) = mmcad(&["compare", &model, "--views", &views, "--limits", &c.path("limits.json")]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("sweep: 2 jumps") && text.contains("19.0 -> 20.0") && text.contains("compare_jumps"), "{text}");
+    assert!(text.contains(", parts: "), "{text}");
+    let (code, r) = json_of(&["compare", &model, "--json"]);
+    assert!(code == 1 && r["error"].as_str().unwrap().contains("--views"), "{r}");
 }

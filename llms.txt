@@ -14,7 +14,7 @@
 - [crates/mmcad-mcp](crates/mmcad-mcp): `mmcad-mcp` stdio JSON-RPC 2.0 MCP server (4 tools, 789 o200k tokens)
 - [crates/mmcad-server](crates/mmcad-server): Zero-dependency multi-threaded HTTP/1.1 headless microservice (`/health`, `/spec`, `/v1/eval`, `/v1/process`) + `Dockerfile`
 - [crates/mmcad-wasm](crates/mmcad-wasm): Zero-dependency WebAssembly core (`wasm/mmcad.wasm`, powers `mmcad` on npm)
-- [crates/mmcad-render](crates/mmcad-render): Opt-in multi-view region compare against a reference `.glb` (`mmcad compare`, cargo feature `compare` of `mmcad-cli`; not in default builds)
+- [crates/mmcad-render](crates/mmcad-render): Opt-in multi-view region compare against a reference `.glb` or label pictures, and jump detection over a turn (`mmcad compare`, cargo feature `compare` of `mmcad-cli`; not in default builds)
 - [docs/VERIFICATION_REPORT.md](docs/VERIFICATION_REPORT.md): Independent geometric, slicer, Blender import, fuzz, and MCP verification
 - [docs/EXTENDED_BENCHMARK_REPORT.md](docs/EXTENDED_BENCHMARK_REPORT.md): Full 12-model / 10-lab cross-lab & reasoning-effort scaling study
 
