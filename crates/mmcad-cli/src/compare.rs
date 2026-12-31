@@ -38,6 +38,9 @@ fn show(v: &Value) -> String {
     }
 }
 
+/// Steps without a visible change that the text lists one by one.
+const MAX_UNSEEN: usize = 20;
+
 fn print_text(json: &Value, bin: &str) {
     println!("{bin} compare: {}", if json["ok"] == true { "ok" } else { "FAILED" });
     for (name, v) in json["views"].as_object().into_iter().flatten() {
@@ -67,6 +70,16 @@ fn print_text(json: &Value, bin: &str) {
                 "    {} -> {}: {}% of a cell at {} (usual {}%), {} cells, {}{}",
                 j["from"], j["to"], j["changed"], j["px"], j["usual"], j["cells"], j["materials"], by(j)
             );
+        }
+        let unseen = json["sweep"]["unseen"].as_array().map_or(&[][..], Vec::as_slice);
+        if !unseen.is_empty() {
+            println!("    not visible in the image, steps in which a part switches or a morph jumps: {}", unseen.len());
+        }
+        for j in unseen.iter().take(MAX_UNSEEN) {
+            println!("        {} -> {}{}", j["from"], j["to"], by(j));
+        }
+        if unseen.len() > MAX_UNSEEN {
+            println!("        ... (all of them with --json)");
         }
         for range in json["sweep"]["clipped"].as_array().into_iter().flatten() {
             println!("    the model leaves the image from {} to {} degrees", range[0], range[1]);

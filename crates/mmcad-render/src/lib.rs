@@ -672,9 +672,10 @@ pub fn compare(job: &Job) -> Result<Report, String> {
     });
     if let (Some(s), Some(swept)) = (&views.sweep, swept) {
         let to = round4(s.from + s.step * s.steps as f64);
-        let (jumps, clipped) = (swept.jumps, swept.clipped);
-        json["sweep"] =
-            json!({ "from": s.from, "to": to, "step": s.step, "size": s.size, "jumps": jumps, "clipped": clipped });
+        json["sweep"] = json!({
+            "from": s.from, "to": to, "step": s.step, "size": s.size,
+            "jumps": swept.jumps, "clipped": swept.clipped, "unseen": swept.unseen,
+        });
     }
     Ok(Report { json, exit_code, overlays: images, labels })
 }

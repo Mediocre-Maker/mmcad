@@ -355,6 +355,87 @@ fn thin_parts_that_switch_are_found() {
     assert!(run(&model, None, &json!({ "sweep": { "min_px": 0 } }), None).err().unwrap().contains("at least 1"));
 }
 
+/// The same lines, folded away by a morph instead of being left out.
+#[test]
+fn thin_parts_that_a_morph_changes_are_found() {
+    let per_px = 24f64.sqrt() / (0.9 * 512.0);
+    let model = |px: f64, long: f64, by: P3| {
+        let (w, long) = (px * per_px / 2.0, long * per_px);
+        let line = cuboid("line", [-w, -1.02, 2.0], [w, -1.0, 2.0 + long]);
+        let moves = if by == [0.0; 3] { all([0.0, 0.0, -long], &TOP) } else { all(by, &[0, 1, 2, 3, 4, 5, 6, 7]) };
+        morphed(&[line, bar(4.0)], &[("fold", &moves)], |_| {})
+    };
+    let with = |model: &[u8], at: &Value| {
+        let found = jumps(model, &json!({ "sweep": {}, "morphs": [{ "name": "fold", "at": at }] }));
+        assert!(found.iter().all(|j| j["morphs"] == json!(["fold"])), "{found:?}");
+        steps(&found)
+    };
+    let once = json!([[20, 0], [20, 1], [340, 1], [340, 0]]);
+    for (px, long) in [(1.0, 94.0), (2.0, 94.0), (4.0, 94.0), (6.0, 94.0), (6.0, 180.0)] {
+        assert_eq!(with(&model(px, long, [0.0; 3]), &once), [(19.0, 20.0), (339.0, 340.0)], "{px} x {long} folds");
+        // It jumps to the side by 30 pixels.
+        assert_eq!(with(&model(px, long, [30.0 * per_px, 0.0, 0.0]), &once), [(19.0, 20.0), (339.0, 340.0)], "{px} x {long} moves");
+    }
+    // In every step, and seen from the front all the time.
+    let saw: Vec<Value> = (0..=40).map(|i| json!([i, i % 2])).collect();
+    let v = json!({ "sweep": { "from": 0, "to": 40 }, "morphs": [{ "name": "fold", "at": saw }] });
+    assert_eq!(jumps(&model(1.0, 94.0, [0.0; 3]), &v).len(), 40);
+}
+
+/// A morph that glides makes no jump: not where it starts, ends or turns back, and not with an
+/// outline so long that a fraction of a pixel changes many of them.
+#[test]
+fn gliding_morphs_are_no_jumps() {
+    let whole: Vec<usize> = (0..8).collect();
+    let tables = [
+        json!([[0, 0], [30, 0], [42, 1], [80, 1], [110, 0], [140, 1], [150, 0.2], [330, 0.2], [345, 0]]),
+        json!((0..360).map(|d| json!([d, 0.5 - 0.5 * (3.0 * d as f64).to_radians().cos()])).collect::<Vec<_>>()),
+        // The same in the steps that a table with few digits has.
+        json!((0..360).map(|d| json!([d, (50.0 - 50.0 * (5.0 * d as f64).to_radians().cos()).round() / 100.0])).collect::<Vec<_>>()),
+    ];
+    let line = cuboid("line", [-0.01, -1.02, 2.0], [0.01, -1.0, 3.0]);
+    let brow = cuboid("brow", [-0.5, -1.02, 3.2], [0.5, -1.0, 3.25]);
+    for shapes in [[line, bar(4.0)], [brow, bar(4.0)], [bar(3.0), cuboid("base", [-1.0, -1.0, -1.0], [1.0, 1.0, 0.0])]] {
+        for by in [[0.4, 0.0, 0.0], [0.0, 0.0, 0.5]] {
+            let moves = all(by, if shapes[0].verts[4][2] == 3.0 && by[2] > 0.0 { &TOP } else { &whole });
+            let model = morphed(&shapes, &[("glide", &moves)], |_| {});
+            for at in &tables {
+                let v = json!({ "sweep": {}, "morphs": [{ "name": "glide", "at": at }] });
+                let r = run(&model, None, &v, None).unwrap().json["sweep"].clone();
+                assert_eq!((&r["jumps"], &r["unseen"]), (&json!([]), &json!([])), "{by:?} {at}");
+            }
+        }
+    }
+}
+
+/// "0 jumps" must not hide that something has switched where the image cannot show it.
+#[test]
+fn switches_that_do_not_show_are_listed() {
+    let unseen = |r: &Value| r["sweep"]["unseen"].clone();
+    let one = |from: f64, parts: Value, morphs: Value| json!({ "from": from, "to": from + 1.0, "parts": parts, "morphs": morphs });
+    // The same material in front of itself.
+    let mut nose = cuboid("nose", [-0.3, -1.1, 3.0], [0.3, -1.0, 3.4]);
+    nose.name[0] = "bar".into();
+    let v = json!({ "sweep": { "from": -30, "to": 30 }, "hidden": [{ "parts": ["nose*"], "from": 5, "to": 100 }] });
+    let r = run(&glb(&[bar(4.0), nose]), None, &v, None).unwrap().json;
+    assert_eq!((&r["sweep"]["jumps"], unseen(&r)), (&json!([]), json!([one(4.0, json!(["nose_node"]), json!([]))])));
+    let inside = cuboid("core", [-0.5, -0.5, 1.0], [0.5, 0.5, 2.0]);
+    let v = json!({ "sweep": {}, "hidden": [{ "parts": ["core*"], "from": 20, "to": 340 }] });
+    let r = run(&glb(&[bar(4.0), inside.clone()]), None, &v, Some(json!({ "max_jumps": 0 }))).unwrap();
+    assert_eq!((r.exit_code, &r.json["sweep"]["jumps"]), (0, &json!([])));
+    assert_eq!(unseen(&r.json), json!([one(19.0, json!(["core_node"]), json!([])), one(339.0, json!(["core_node"]), json!([]))]));
+    // A morph that jumps where nobody sees it, together with a part that shows.
+    let up = all([0.0, 0.0, 0.5], &TOP);
+    let patch = cuboid("patch", [-0.3, -1.1, 3.0], [0.3, 1.1, 3.4]);
+    let model = morphed(&[inside, bar(4.0), patch], &[("up", &up)], |_| {});
+    let v = json!({ "sweep": {}, "hidden": [{ "parts": ["patch*"], "from": 50, "to": 200 }],
+        "morphs": [{ "name": "up", "at": [[50, 0], [50, 1], [300, 1], [330, 0]] }] });
+    let r = run(&model, None, &v, None).unwrap().json;
+    assert_eq!(steps(r["sweep"]["jumps"].as_array().unwrap()), [(49.0, 50.0), (199.0, 200.0)]);
+    assert_eq!(r["sweep"]["jumps"][0]["morphs"], json!([]));
+    assert_eq!(unseen(&r), json!([one(49.0, json!([]), json!(["up"]))]));
+}
+
 /// Parts without a material are told apart by their mesh.
 #[test]
 fn a_switch_of_unnamed_materials_is_seen() {
