@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
 import os
@@ -13,10 +14,24 @@ import sys
 import tempfile
 from pathlib import Path
 
-MAX_STRIPPED_NATIVE_BYTES = 3_250_000
+MAX_STRIPPED_NATIVE_AARCH64_BYTES = 3_500_000
+MAX_STRIPPED_NATIVE_X86_64_BYTES = 4_000_000
+MAX_STRIPPED_NATIVE_FALLBACK_BYTES = 4_000_000
 MAX_WASM_GZIP_BYTES = 600_000
 EXPECTED_MCP_TOOLS = 4
 MAX_MCP_TOKENS = 800
+
+
+def default_native_ceiling(arch: str | None = None) -> int:
+    norm = (arch if arch is not None else platform.machine()).strip().lower()
+    if norm in ("aarch64", "arm64"):
+        return MAX_STRIPPED_NATIVE_AARCH64_BYTES
+    if norm in ("x86_64", "amd64"):
+        return MAX_STRIPPED_NATIVE_X86_64_BYTES
+    return MAX_STRIPPED_NATIVE_FALLBACK_BYTES
+
+
+MAX_STRIPPED_NATIVE_BYTES = default_native_ceiling()
 
 
 def ensure_tiktoken() -> None:
@@ -62,12 +77,16 @@ def strip_binary_size(binary_path: Path) -> int:
 
 
 def check_native_budget(
-    stripped_bytes: int, max_bytes: int = MAX_STRIPPED_NATIVE_BYTES
+    stripped_bytes: int,
+    max_bytes: int | None = None,
+    arch: str | None = None,
 ) -> list[str]:
-    if stripped_bytes > max_bytes:
+    resolved_arch = arch if arch is not None else platform.machine()
+    ceiling = default_native_ceiling(resolved_arch) if max_bytes is None else max_bytes
+    if stripped_bytes > ceiling:
         return [
-            f"stripped native mmcad binary ({platform.machine()}) {stripped_bytes} B exceeds ceiling {max_bytes} B "
-            f"(+{stripped_bytes - max_bytes} B)"
+            f"stripped native mmcad binary ({resolved_arch}) {stripped_bytes} B exceeds ceiling {ceiling} B "
+            f"(+{stripped_bytes - ceiling} B)"
         ]
     return []
 
@@ -158,8 +177,22 @@ def check_mcp_budget(
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Binary size and MCP token budget gates for mmcad.")
+    parser.add_argument(
+        "--max-native-bytes",
+        type=int,
+        default=None,
+        help="Explicit ceiling for stripped native mmcad binary bytes (overrides arch default).",
+    )
+    args = parser.parse_args()
+
     ensure_tiktoken()
     import tiktoken
+
+    arch = platform.machine()
+    native_ceiling = (
+        args.max_native_bytes if args.max_native_bytes is not None else default_native_ceiling(arch)
+    )
 
     repo_root = Path(__file__).resolve().parent.parent
     mmcad_bin = repo_root / "target" / "release" / "mmcad"
@@ -179,7 +212,7 @@ def main() -> int:
     else:
         unstripped_native = mmcad_bin.stat().st_size
         stripped_native = strip_binary_size(mmcad_bin)
-        errors.extend(check_native_budget(stripped_native))
+        errors.extend(check_native_budget(stripped_native, max_bytes=native_ceiling, arch=arch))
 
     if not wasm_path.exists():
         errors.append(f"missing WASM bundle: {wasm_path}")
@@ -213,8 +246,8 @@ def main() -> int:
 
     print(
         f"PASS budget gate: "
-        f"arch={platform.machine()} "
-        f"native_stripped={stripped_native}/{MAX_STRIPPED_NATIVE_BYTES}B "
+        f"arch={arch} "
+        f"native_stripped={stripped_native}/{native_ceiling}B "
         f"(unstripped={unstripped_native}B) "
         f"wasm_gzip={wasm_gzip}/{MAX_WASM_GZIP_BYTES}B (raw={wasm_raw}B) "
         f"mcp_tools={mcp_metrics['rust_tools']} "

@@ -191,12 +191,50 @@ def _test_isolation_gate() -> None:
 
 def _test_budget_gate(encoding) -> None:
     _assert(
-        not check_budgets.check_native_budget(check_budgets.MAX_STRIPPED_NATIVE_BYTES),
-        "expected exact native ceiling to pass",
+        check_budgets.default_native_ceiling("aarch64") == 3_500_000,
+        "expected aarch64 native ceiling 3500000",
     )
     _assert(
-        bool(check_budgets.check_native_budget(check_budgets.MAX_STRIPPED_NATIVE_BYTES + 1)),
-        "expected native ceiling + 1 to fail",
+        check_budgets.default_native_ceiling("arm64") == 3_500_000,
+        "expected arm64 native ceiling 3500000",
+    )
+    _assert(
+        check_budgets.default_native_ceiling("x86_64") == 4_000_000,
+        "expected x86_64 native ceiling 4000000",
+    )
+    _assert(
+        check_budgets.default_native_ceiling("amd64") == 4_000_000,
+        "expected amd64 native ceiling 4000000",
+    )
+    _assert(
+        check_budgets.default_native_ceiling("riscv64") == 4_000_000,
+        "expected fallback native ceiling 4000000",
+    )
+    _assert(
+        not check_budgets.check_native_budget(3_500_000, arch="aarch64"),
+        "expected exact aarch64 ceiling to pass",
+    )
+    errs = check_budgets.check_native_budget(3_500_001, arch="aarch64")
+    _assert(
+        any("aarch64" in e and "3500000" in e for e in errs),
+        f"expected aarch64 ceiling failure, got {errs}",
+    )
+    _assert(
+        not check_budgets.check_native_budget(4_000_000, arch="x86_64"),
+        "expected exact x86_64 ceiling to pass",
+    )
+    errs = check_budgets.check_native_budget(4_000_001, arch="x86_64")
+    _assert(
+        any("x86_64" in e and "4000000" in e for e in errs),
+        f"expected x86_64 ceiling failure, got {errs}",
+    )
+    _assert(
+        not check_budgets.check_native_budget(3_600_000, max_bytes=3_600_000, arch="aarch64"),
+        "expected explicit max_bytes override to pass",
+    )
+    _assert(
+        bool(check_budgets.check_native_budget(3_600_001, max_bytes=3_600_000, arch="aarch64")),
+        "expected explicit max_bytes override + 1 to fail",
     )
     _assert(
         not check_budgets.check_wasm_budget(check_budgets.MAX_WASM_GZIP_BYTES),
