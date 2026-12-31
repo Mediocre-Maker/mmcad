@@ -1254,13 +1254,19 @@ fn finish_glb_container(
         }
         let _ = write!(js, "{rn}");
     }
-    let _ = write!(
-        js,
-        "]}}],\"nodes\":[{nodes_json}],\"meshes\":[{meshes_json}],\"accessors\":[{}],\"bufferViews\":[{}],\"buffers\":[{{\"byteLength\":{}}}]",
-        tables.accessors,
-        tables.bviews,
-        bin.len()
-    );
+    let _ = write!(js, "]}}],\"nodes\":[{nodes_json}]");
+    if !meshes_json.is_empty() {
+        let _ = write!(js, ",\"meshes\":[{meshes_json}]");
+    }
+    if !tables.accessors.is_empty() {
+        let _ = write!(js, ",\"accessors\":[{}]", tables.accessors);
+    }
+    if !tables.bviews.is_empty() {
+        let _ = write!(js, ",\"bufferViews\":[{}]", tables.bviews);
+    }
+    if !bin.is_empty() {
+        let _ = write!(js, ",\"buffers\":[{{\"byteLength\":{}}}]", bin.len());
+    }
     if !mat_reg.textures.is_empty() {
         js.push_str(",\"samplers\":[{\"magFilter\":9729,\"minFilter\":9987,\"wrapS\":33071,\"wrapT\":33071}]");
         js.push_str(",\"images\":[");
@@ -1323,7 +1329,8 @@ fn finish_glb_container(
         json_bytes.push(b' ');
     }
 
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let bin_chunk_len = if bin.is_empty() { 0 } else { 8 + bin.len() };
+    let total_len = 12 + 8 + json_bytes.len() + bin_chunk_len;
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -1331,9 +1338,11 @@ fn finish_glb_container(
     out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
     out.extend_from_slice(&json_bytes);
-    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
-    out.extend_from_slice(&bin);
+    if !bin.is_empty() {
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+        out.extend_from_slice(&bin);
+    }
     Ok(out)
 }
 
@@ -1531,7 +1540,21 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
     unit: LengthUnit,
     quantize: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    if nodes.is_empty() {
+    write_scene_instanced_glb_with_sockets(nodes, &[], yup, unit, quantize)
+}
+
+/// Export an instanced multi-object scene graph plus optional root-level empty transform sockets
+/// to binary glTF 2.0 (`.glb`).
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn write_scene_instanced_glb_with_sockets(
+    nodes: &[SceneGlbNode<'_>],
+    scene_sockets: &[(String, crate::mesh::SocketAnchor)],
+    yup: bool,
+    unit: LengthUnit,
+    quantize: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    if nodes.is_empty() && scene_sockets.is_empty() {
         return Err("cannot export empty scene to GLB".into());
     }
     let unit_scale = unit.to_meters();
@@ -1771,6 +1794,47 @@ pub fn write_scene_instanced_glb_bytes_with_opts(
             )?;
             node_count += 1;
         }
+    }
+
+    for (sname, sock) in scene_sockets {
+        let sp = sock.position.to_array();
+        let sr = sock.rotation_deg.to_array();
+        for k in 0..3 {
+            check_f32(sp[k], "socket.position")?;
+            check_f32(sr[k], "socket.rotation")?;
+        }
+        let has_trans = sp[0].abs() > 1e-9 || sp[1].abs() > 1e-9 || sp[2].abs() > 1e-9;
+        let s_trans = if has_trans { Some(conv_trans(sp)) } else { None };
+        let s_has_rot = sr[0].abs() > 1e-9 || sr[1].abs() > 1e-9 || sr[2].abs() > 1e-9;
+        let s_quat = if s_has_rot {
+            let rm_z = euler_xyz_matrix(sr[0], sr[1], sr[2]);
+            let rm_out = if yup {
+                mat3_mul(Z_TO_Y, mat3_mul(rm_z, Y_TO_Z))
+            } else {
+                rm_z
+            };
+            Some(mat3_to_quat(rm_out))
+        } else {
+            None
+        };
+        let mut s_extras = sock.extras.clone();
+        crate::mesh::extras_insert(
+            &mut s_extras,
+            "mmcad_socket".into(),
+            crate::mesh::ExtraVal::Bool(true),
+        );
+        push_node_json_full(
+            &mut nodes_json,
+            sname,
+            None,
+            s_trans,
+            s_quat,
+            None,
+            &[],
+            &s_extras,
+        )?;
+        root_nodes.push(node_count);
+        node_count += 1;
     }
 
     if node_count == 0 {

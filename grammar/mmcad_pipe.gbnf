@@ -50,7 +50,7 @@ pipe-op    ::= "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "join" |
              | "pivot" | "socket" | "marker" | "extras" | "node_extras" | "mat_extras" | "fillet2d" | "fillet_2d"
              | "connected" | "grounded" | "wall_around_hole"
              | "bevel" | "shell" | "extrude" | "inset" | "subsurf" | "subdiv"
-             | "move" | "translate" | "rot" | "rotate" | "scale"
+             | "move" | "translate" | "rot" | "rotate" | "rot_local" | "scale"
              | "align_z0" | "align" | "on" | "place_on" | "mirror"
              | "pattern_linear" | "pattern_radial" | "array" | "radial"
              | "decimate" | "lod" | "smooth" | "crease" | "flat" | "solidify" | "deform"
@@ -70,7 +70,7 @@ selector-kw ::= "vertical" | "horizontal" | "top_rim" | "bottom_rim" | "outer_ri
 
 kw-name    ::= "sx" | "sy" | "sz" | "r" | "h" | "r0" | "r1" | "R" | "segs" | "segments"
              | "teeth" | "module" | "mod" | "pressure_angle" | "alpha" | "pa" | "bore" | "d_bore" | "hole" | "backlash"
-             | "axis" | "at" | "center" | "z0" | "z1" | "rot" | "rx" | "rz"
+             | "axis" | "at" | "center" | "z0" | "z1" | "rot" | "rx" | "rz" | "pivot"
              | "start" | "end" | "start_deg" | "end_deg" | "profile" | "points" | "closed"
              | "edges" | "faces" | "w" | "width" | "t" | "thickness" | "open_top"
              | "dist" | "amt" | "depth" | "levels" | "union" | "mode" | "val" | "gap"

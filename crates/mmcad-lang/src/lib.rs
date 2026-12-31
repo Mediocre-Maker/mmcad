@@ -120,12 +120,12 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/mmcad_pipe.gbnf"
 
 /// Concise system prompt spec for Candidate A (Mmcad-Pipe).
 /// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
-name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"
+pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); # comment; _tmp local):
+name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"; del("name")
 Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
-Prims(at=,z0=): box(x,y,z)|cyl(r,h,segs=,axis=)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|fillet2d(p2,r=)|extrude2d(p2,z0,z1,holes=,plane=)|bevel_extrude|revolve(rz,pleats=)|loft(zp)|loft3d(s,segs=,sharp_corners=)|arc_tube|tube(p3,r=)|strand(p3,w=,t=)
-Ops: add(b,at=)|cut(b,at=,tag=)|intersect|join|inst(p,at=,rot=,scale=)|pivot|socket|extras|mirror(x|y|z)|array(n,d)|radial(n,r=)|shell(t)|subsurf(1,crease=)|bevel(e,w)|crease(a)|extrude(f,d)|inset(f,a)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(x,y,z)|scale|align|on(b)|align_z0(z)|mat(n,color=)|slot(n,f=)|color(r,g,b)|vcolor|smooth_normals|volume_normals|transfer_normals(p)|project_uv(m)|oct_normals(s)|intent(s)|clearance(a,b)|connected(t)|grounded(t,z=0)|wall_around_hole(p,s)|section(p,z)
-Nature: hull|branches|tips|tufts|subdivide|displace|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el,out=)|on_hull_normal(az,el)
+Prims(at=,z0=): box(x,y,z)|cyl(r,h,segs=,axis=)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|fillet2d(p2,r=)|extrude2d(p2,z0,z1,holes=,plane=)|bevel_extrude|revolve(rz,pleats=)|loft(zp)|loft3d(s,sharp_corners=)|arc_tube|tube(p3,r=)|strand(p3,w=)|text3d(s,h=,d=)
+Ops: add(b,at=)|cut(b,at=,tag=)|intersect|join|inst(p,at=,rot=,scale=)|pivot|socket|extras|mirror(x|y|z)|array(n,d)|radial(n,r=)|shell(t)|subsurf(1,crease=)|bevel(e,w)|crease|extrude(f,d)|inset(f,a)|deform|decimate(r=)|move(x,y,z)|rot(x,y,z,pivot=)|rot_local|scale|align|on(b)|align_z0|mat(n,color=)|slot(n)|color(r,g,b)|vcolor|smooth_normals|volume_normals|transfer_normals(p)|project_uv(m)|oct_normals(s)|intent(s)|clearance(a,b)|connected|grounded|wall_around_hole|section(p,z)
+Nature: hull|branches|tips|tufts|subdivide|displace|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el)|on_hull_normal(az,el)
 Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print|<op>"#;
 
 /// Compact single-symbol reference table (`"a|b"` aliases share one entry to keep `.rodata` small).
@@ -158,9 +158,11 @@ const SYMBOL_SPECS: &[(&str, &str)] = &[
     ("component|group", "component(a, b, ...) — recursively flattens nested component-in-component geometry while keeping distinct part shading groups."),
     ("inst", "inst(proto, at=, rot=, scale=, z0=) — shared-mesh glTF node instance preserving proto pivot, sockets, and node/material extras."),
     ("pivot", "part | pivot(x, y, z) — sets authored local pivot preserved across inst() and .glb export."),
-    ("socket|marker", "part | socket(name, at=(0,0,0), rot=(0,0,0)) — attaches named child anchor preserved across inst() and --quantize .glb."),
+    ("socket|marker", "part | socket(name, at=(0,0,0), rot=(0,0,0)) | socket(name, pos=(0,0,0), rot=(0,0,0)) — child or standalone empty glTF transform node."),
     ("extras|node_extras", "part | extras(k=v, ...) — attaches custom glTF node.extras JSON metadata."),
     ("mat_extras", "part | mat_extras(k=v, ...) — attaches custom glTF material.extras JSON metadata."),
+    ("del|remove", "del(\"name\") — remove live public part or socket from scene (quoted string required)."),
+    ("text3d|text", "text3d(\"TEXT\", size=0.5, depth=0.1, at=, z0=, rot=) — watertight 3D extruded vector text."),
     ("mirror", "part | mirror(x|y|z, union=true) — mirrors solid across axis plane."),
     ("array|pattern_linear", "part | array(count, step, union=true) — linear pattern."),
     ("radial|pattern_radial", "part | radial(count, r=0, axis=z, union=true) — polar pattern."),
@@ -178,7 +180,8 @@ const SYMBOL_SPECS: &[(&str, &str)] = &[
     ("bisect", "part | bisect(normal=(0,0,1), offset=0, clear_inner=false) — exact plane cut + cap."),
     ("load|import", "load(\"path.glb|3mf|obj|stl\", yup=) — import external mesh scaled into scene unit."),
     ("move|translate", "part | move(x, y, z) — translate by vector."),
-    ("rot|rotate", "part | rot(rx, ry, rz) — rotate by Euler degrees."),
+    ("rot|rotate", "part | rot(rx, ry, rz, pivot=\"center\"|(px,py,pz)) — rotate by Euler degrees (default world origin (0,0,0))."),
+    ("rot_local", "part | rot_local(rx, ry, rz) — rotate by Euler degrees around part authored pivot or bbox center."),
     ("scale", "part | scale(sx, sy=sx, sz=sy) — scale axes."),
     ("align", "part | align(axis, min|center|max, val) — align bbox face/center."),
     ("on|place_on", "part | on(base, gap=0) — stack part flush on base top."),
@@ -291,7 +294,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
         ),
         "scene" => Ok(
             "Mmcad-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\
-             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes in physical meters (`1 mm = 0.001 m`, `units(m)` = `1.0x`), rejecting non-finite `f32` values prior to serialization. `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v,...)`, and `mat_extras(k=v,...)` are preserved across `inst()` and `--quantize`; `component(...)` nests sub-assemblies accurately.\n\
+             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes in physical meters (`1 mm = 0.001 m`, `units(m)` = `1.0x`), rejecting non-finite `f32` values prior to serialization. Use `_`-prefixed locals or `del(\"name\")` (quoted string required) to exclude intermediate helpers; standalone `socket(\"name\", pos=(...), rot=(...))` emits root empty glTF transform nodes. `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v,...)`, and `mat_extras(k=v,...)` are preserved across `inst()` and `--quantize`; `component(...)` nests sub-assemblies accurately.\n\
              - `--view <quad|iso|front|right|top|back|left|bottom>` selects single-view or 2x2 studio PNG framing (isometric PNG matches SVG `ISOMETRIC 3/4` orientation).\n\
              - `mat(name, color=(r,g,b)|(r,g,b,a), alpha=, faces=, ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), emits `alphaMode: BLEND` when `alpha < 1`, deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters. `material_slot(name, faces=)` (alias `slot`) splits glTF `primitives[]` deterministically in `BTreeMap` order without clobbering PBR values."
         ),
@@ -707,6 +710,7 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
             "def ", "for ", "range(", "_tmp", "%", "tan", "atan", "atan2",
             "floor", "ceil", "round", "min", "max", "clamp", "pow", "gear(", "intent(",
             "strand(", "on_hull(", "on_hull_normal(",
+            "# comment", "del(\"name\")", "text3d(", "pivot=", "rot_local",
         ] {
             assert!(
                 SPEC_PIPE.contains(required),
@@ -714,6 +718,13 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
             );
         }
         assert!(SPEC_PIPE_GBNF.contains("\"intent\""), "GBNF missing intent");
+        assert!(SPEC_PIPE_GBNF.contains("\"rot_local\""), "GBNF missing rot_local");
+        assert!(SPEC_PIPE_GBNF.contains("\"pivot\""), "GBNF missing pivot");
+        let scene_topic = spec_topic("scene").unwrap();
+        assert!(scene_topic.contains("del(\"name\")") && scene_topic.contains("socket("));
+        assert!(spec_symbol("del").unwrap().contains("quoted string"));
+        assert!(spec_symbol("text3d").unwrap().contains("text3d("));
+        assert!(spec_symbol("rot_local").unwrap().contains("rot_local("));
 
         // Validate formal GBNF grammar structure: balanced delimiters, defined rules, zero dangling refs
         let mut defined = std::collections::HashSet::new();
@@ -906,5 +917,83 @@ part_b = box(2, 2, 2, at=(4, 0, 0), z0=0) | coat(0.2, 0.4, 0.9)
             .unwrap();
         assert!((bcf0[0].as_f64().unwrap() - mmcad_core::export::srgb_to_linear_f32(0.8) as f64).abs() < 1e-5);
         assert!((bcf1[2].as_f64().unwrap() - mmcad_core::export::srgb_to_linear_f32(0.9) as f64).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_issue20_local_pivot_rot_and_standalone_sockets() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let script = r#"
+# world-origin default rot stays 100% backward compatible
+world_rot = box(4, 2, 1, at=(10, 5, 2)) | rot(0, 0, 90)
+# local bbox-center rotation via pivot="center", unquoted pivot=center, and rot_local()
+ctr_q = box(4, 2, 1, at=(10, 5, 2)) | rot(0, 0, 90, pivot="center")
+ctr_u = box(4, 2, 1, at=(10, 5, 2)) | rot(0, 0, 90, pivot=center)
+loc = box(4, 2, 1, at=(10, 5, 2)) | rot_local(0, 0, 90)
+# explicit tuple pivot and authored pivot() honored by rot_local()
+exp_piv = box(4, 2, 1, at=(10, 5, 2)) | rot(0, 0, 90, pivot=(8, 5, 2))
+auth_piv = box(4, 2, 1, at=(10, 5, 2)) | pivot(8, 5, 2) | rot_local(0, 0, 90)
+# standalone sockets with extras, local _ exclusion, and del("name")
+socket("mount_top", pos=(0, 0, 10), rot=(0, 0, 90)) | extras(slot="banner", tier=2)
+socket("removed_sock", pos=(5, 5, 5))
+_hidden = socket("skip_me", pos=(1, 2, 3))
+del("removed_sock")
+"#;
+        let obs = eval_script(&mut s, Dialect::Pipe, script).unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+
+        let w_bb = s.get_part("world_rot").unwrap().aabb();
+        assert!((w_bb.center().x - (-5.0)).abs() < 1e-6 && (w_bb.center().y - 10.0).abs() < 1e-6);
+
+        for name in ["ctr_q", "ctr_u", "loc"] {
+            let bb = s.get_part(name).unwrap().aabb();
+            let c = bb.center();
+            let sz = bb.size();
+            assert!((c.x - 10.0).abs() < 1e-6 && (c.y - 5.0).abs() < 1e-6 && (c.z - 2.0).abs() < 1e-6, "{name} c={c:?}");
+            assert!((sz.x - 2.0).abs() < 1e-6 && (sz.y - 4.0).abs() < 1e-6 && (sz.z - 1.0).abs() < 1e-6, "{name} sz={sz:?}");
+        }
+
+        for name in ["exp_piv", "auth_piv"] {
+            let bb = s.get_part(name).unwrap().aabb();
+            let c = bb.center();
+            // (10, 5, 2) rotated +90 deg around Z at (8, 5, 2) -> (8, 7, 2)
+            assert!((c.x - 8.0).abs() < 1e-6 && (c.y - 7.0).abs() < 1e-6 && (c.z - 2.0).abs() < 1e-6, "{name} c={c:?}");
+        }
+
+        // Verify Scene -> IR -> Scene round-trip preserves standalone socket
+        let ir = s.to_ir();
+        assert!(ir.validate().is_ok());
+        let restored = Scene::from_ir(&ir).unwrap();
+        assert_eq!(restored.scene_sockets.len(), 1);
+        assert_eq!(restored.scene_sockets[0].0, "mount_top");
+
+        // Verify raw and --quantize GLB export root empty socket node without mesh
+        for quant in [false, true] {
+            let (glb, _) = s
+                .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, quant)
+                .unwrap();
+            let jlen = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
+            let gltf: serde_json::Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+            let nodes = gltf["nodes"].as_array().unwrap();
+            assert!(nodes.iter().all(|n| n["name"] != "skip_me" && n["name"] != "removed_sock"));
+            let sock = nodes.iter().find(|n| n["name"] == "mount_top").expect("missing mount_top socket node");
+            assert!(sock.get("mesh").is_none(), "socket node must have no mesh: {sock}");
+            assert_eq!(sock["extras"]["mmcad_socket"], true);
+            assert_eq!(sock["extras"]["slot"], "banner");
+            assert_eq!(sock["extras"]["tier"], 2);
+            let t = sock["translation"].as_array().unwrap();
+            assert!((t[1].as_f64().unwrap() - 0.01).abs() < 1e-6, "Y-up 10mm -> 0.01m, got {t:?}");
+            assert!(sock.get("rotation").is_some(), "socket rotation missing: {sock}");
+        }
+
+        // Verify socket-only GLB omits empty meshes/accessors/bufferViews/buffers & BIN chunk
+        let mut s_only = Scene::new();
+        eval_script(&mut s_only, Dialect::Pipe, "socket(\"anchor\", pos=(1, 2, 3)) | extras(role=\"origin\")").unwrap();
+        let (glb_only, _) = s_only.export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, false).unwrap();
+        let jlen = u32::from_le_bytes([glb_only[12], glb_only[13], glb_only[14], glb_only[15]]) as usize;
+        assert_eq!(glb_only.len(), 20 + jlen, "socket-only GLB must omit empty BIN chunk");
+        let gltf_only: serde_json::Value = serde_json::from_slice(&glb_only[20..20 + jlen]).unwrap();
+        assert!(gltf_only.get("meshes").is_none() && gltf_only.get("buffers").is_none());
+        assert_eq!(gltf_only["nodes"][0]["name"], "anchor");
     }
 }

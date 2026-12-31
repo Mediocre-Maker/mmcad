@@ -302,6 +302,22 @@ impl Scene {
             }
         }
 
+        for (sname, sock) in &self.scene_sockets {
+            nodes.push(IrNode {
+                name: sname.clone(),
+                mesh_index: None,
+                transform: IrTransform {
+                    translation: sock.position.to_array(),
+                    rotation_deg: sock.rotation_deg.to_array(),
+                    scale: [1.0, 1.0, 1.0],
+                },
+                parent: None,
+                sockets: Vec::new(),
+                extras: extras_to_ir(&sock.extras),
+                is_instance: false,
+            });
+        }
+
         IrScene {
             unit: unit_to_ir(self.unit),
             meshes,
@@ -337,10 +353,22 @@ impl Scene {
                 ));
             }
             let Some(mi) = node.mesh_index else {
-                return Err(format!(
-                    "scene::from_ir: meshless node '{}' is not supported in flat Scene",
-                    node.name
-                ));
+                if !node.sockets.is_empty() {
+                    return Err(format!(
+                        "scene::from_ir: meshless socket node '{}' must not contain child sockets",
+                        node.name
+                    ));
+                }
+                sockets_insert(
+                    &mut scene.scene_sockets,
+                    node.name.clone(),
+                    SocketAnchor {
+                        position: Vec3::from_array(node.transform.translation),
+                        rotation_deg: Vec3::from_array(node.transform.rotation_deg),
+                        extras: extras_from_ir(&node.extras),
+                    },
+                );
+                continue;
             };
             let is_default_tr = node.transform == IrTransform::default();
             if !node.is_instance

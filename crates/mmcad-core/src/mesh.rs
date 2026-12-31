@@ -1685,6 +1685,18 @@ impl PolyMesh {
         }
     }
 
+    /// Rotate mesh geometry, normals, pivot, tip frames, and sockets by Euler XYZ degrees around `pivot`.
+    /// When `pivot` is the world origin, delegates directly to [`Self::rotate_deg`] for exact parity.
+    pub fn rotate_around_deg(&mut self, rx: f64, ry: f64, rz: f64, pivot: Vec3) {
+        if pivot.len_sq() > 1e-24 {
+            self.translate(-pivot);
+            self.rotate_deg(rx, ry, rz);
+            self.translate(pivot);
+        } else {
+            self.rotate_deg(rx, ry, rz);
+        }
+    }
+
     pub fn flip_winding(&mut self) {
         for f in &mut self.faces {
             f.verts.reverse();

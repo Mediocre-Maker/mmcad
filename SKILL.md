@@ -55,7 +55,7 @@ EOF
 
 ## 3. Mmcad-Pipe Language Reference
 
-- **Syntax:** `name = expr | op | op` (multi-line `|` supported; `_`-prefixed bindings like `_tmp = ...` stay local to evaluation and are excluded from `scene.parts` and `--scene` exports; if a script contains only `_` bindings and no public part or trailing bare solid expression, `scene.parts` remains empty).
+- **Syntax:** `name = expr | op | op` (multi-line `|` supported; `#` starts a line comment; `_`-prefixed bindings like `_tmp = ...` stay local to evaluation and are excluded from `scene.parts` and `--scene` exports; `del("name")` removes a public part or socket using a required quoted string; if a script contains only `_` bindings and no public part or trailing bare solid expression, `scene.parts` remains empty).
 - **Parametric Macros & Comprehensions:**
   - `def name(p1, p2=default) = expr` — lexically scoped reusable macros supporting positional/keyword/default arguments, multi-line `|` pipelines, `part | my_macro(...)` piping, and bounded recursion guards.
   - `[expr for i in range(n | start, stop | start, stop, step)]` — lexically scoped list comprehensions for bolt circles, grids, profiles, and solid arrays (`union([...])`, `| cut([...])`).
@@ -92,7 +92,7 @@ EOF
 - **Assertions & Scene Graph:**
   - `assert <expr> [, "label"]` — native parametric checks with operators `== != < <= > >=` (exit code `2` CLI / `isError: true` MCP with witness coords `(x, y, z)`)
   - `clearance(a, b)` (signed gap/flush/penetration), `connected(target="scene")`, `grounded(target="scene", z=0, tol=1e-3)`, `wall_around_hole(part, selector="", at=)`
-  - `pivot(x, y, z)`, `socket(name, at=, rot=)` / `marker(...)`, `extras(k=v, ...)`, `mat_extras(k=v, ...)` preserved across `inst()` and `--quantize` `.glb` (always physical meters: `1 mm = 0.001 m`, `units(m)` = `1.0x`); `component(...)` nests sub-assemblies accurately
+  - `pivot(x, y, z)`, `socket(name, at=, rot=)` / `marker(...)`, standalone `socket("name", pos=, rot=)` (root empty glTF transform node), `extras(k=v, ...)`, `mat_extras(k=v, ...)` preserved across `inst()` and `--quantize` `.glb` (always physical meters: `1 mm = 0.001 m`, `units(m)` = `1.0x`); `component(...)` nests sub-assemblies accurately
 - **Features:**
   - `bevel(edges, w, segs=1, angle=)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (`angle` in `10..=80` deg).
   - `crease(angle=35, weighted=true)` | `smooth(angle=35)` | `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB.
@@ -101,7 +101,7 @@ EOF
   - `extrude(faces, d)` | `inset(faces, amt, depth=0)` — face selectors: `top`, `bottom`, `sides`, `all`.
   - `mirror(x|y|z)` | `pattern_linear(n, step=(dx,dy,dz))` / `array(n, step=)` | `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)` | `decimate(ratio=0.5, faces=None, strict=true, preserve_creases=true, preserve_uv=true)` (strict-safe QEM LOD with spatial 1-ring self-intersection rejection, seam/UV/COLOR_0 penalties, attribute interpolation, and step-back recovery)
 - **Transforms & Relational Placement:**
-  - `move(x, y, z)` | `rot(rx, ry, rz)` (degrees) | `scale(sx, sy, sz)`
+  - `move(x, y, z)` | `rot(rx, ry, rz, pivot=)` (degrees; default world origin `(0,0,0)`, or `pivot="center"|(px,py,pz)`) | `rot_local(rx, ry, rz)` (authored pivot or bbox center) | `scale(sx, sy, sz)`
   - `on(base)` (rests cleanly on top of `base`) | `align(x|y|z, min|center|max, val)` | `align_z0(z)`
 - **Materials & Engineering Annotations:**
   - `mat("name", color=(r,g,b)|(r,g,b,a), alpha=, metallic=0.1, roughness=0.5, faces=)` | `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `alpha < 1` emits `alphaMode: BLEND`)

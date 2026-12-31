@@ -392,6 +392,7 @@ enum Val {
     List(Vec<Val>),
     Mesh(Arc<PolyMesh>),
     Inst(Box<InstVal>),
+    Socket(String, mmcad_core::mesh::SocketAnchor),
     Frame(Box<mmcad_core::nature::Frame>),
     Frames(Vec<mmcad_core::nature::Frame>),
     Field(Box<mmcad_core::nature::NoiseField>),
@@ -937,7 +938,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
-        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "move" | "translate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "rot" | "rotate" | "rot_local" => &["rx", "ry", "rz", "x", "y", "z", "pivot"],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
         "mat" | "material" => &["name", "color", "alpha", "a", "metallic", "m", "roughness", "r", "faces", "tag"],
@@ -1606,6 +1608,12 @@ impl<'a> Parser<'a> {
                         }
                         Val::List(baked_list)
                     }
+                    Val::Socket(sname, sock) => {
+                        self.scene
+                            .set_scene_socket(sname.clone(), sock.clone())
+                            .map_err(|e| e.to_string())?;
+                        Val::Socket(sname, sock)
+                    }
                     other => other,
                 };
                 self.globals.insert(name, val);
@@ -1649,6 +1657,11 @@ impl<'a> Parser<'a> {
                         )
                         .map_err(|e| e.to_string())?;
                 }
+            }
+            Val::Socket(sname, sock) => {
+                self.scene
+                    .set_scene_socket(sname, sock)
+                    .map_err(|e| e.to_string())?;
             }
             Val::List(items) => {
                 let n = items.iter().filter(|x| matches!(x, Val::Mesh(_))).count();
@@ -2673,19 +2686,20 @@ impl<'a> Parser<'a> {
             }
             "socket" | "marker" => {
                 let mut kw_rest = kw;
-                let (target, rest) = if let Some(tp) = kw_rest.remove("part") {
+                if let Some(tp) = kw_rest.remove("part") {
                     if pos.len() > 3 {
                         return err_msg(ctx, "expected at most 3 positional argument(s) when part= is specified");
                     }
-                    (tp, pos)
-                } else if !pos.is_empty() && matches!(pos[0], Val::Mesh(_) | Val::Inst(_)) {
+                    return self.apply_pipe_val(tp, "socket", pos, kw_rest, sp);
+                }
+                if !pos.is_empty() && matches!(pos[0], Val::Mesh(_) | Val::Inst(_)) {
                     let mut r = pos;
                     let t = r.remove(0);
-                    (t, r)
-                } else {
-                    return err_missing(ctx, "target mesh or instance");
-                };
-                return self.apply_pipe_val(target, "socket", rest, kw_rest, sp);
+                    return self.apply_pipe_val(t, "socket", r, kw_rest, sp);
+                }
+                check_allowed_kwargs(&kw_rest, &["name", "at", "pos", "rot", "rotate"], ctx)?;
+                let (sname, anchor) = parse_socket_anchor(&pos, &kw_rest, ctx)?;
+                return Ok(Val::Socket(sname, anchor));
             }
             "extras" | "node_extras" | "mat_extras" => {
                 if pos.is_empty() {
@@ -2758,7 +2772,7 @@ impl<'a> Parser<'a> {
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), union([m1, m2, ...])
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"
             | "extrude" | "inset" | "subsurf" | "subdiv" | "move" | "translate" | "rot"
-            | "rotate" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
+            | "rotate" | "rot_local" | "scale" | "align_z0" | "align" | "on" | "place_on" | "mirror"
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "smooth" | "crease" | "flat" | "decimate" | "lod"
             | "mat" | "material" | "material_slot" | "slot"
@@ -3443,6 +3457,10 @@ impl<'a> Parser<'a> {
                         mmcad_core::mesh::extras_extend(&mut iv.node_extras, &kv_json);
                         Ok(Val::Inst(iv))
                     }
+                    Val::Socket(sname, mut sock) => {
+                        mmcad_core::mesh::extras_extend(&mut sock.extras, &kv_json);
+                        Ok(Val::Socket(sname, sock))
+                    }
                     other => {
                         let mut m = other.as_mesh(ctx)?;
                         mmcad_core::mesh::extras_extend(&mut m.node_extras, &kv_json);
@@ -3484,10 +3502,10 @@ impl<'a> Parser<'a> {
                 iv.baked = Arc::new(baked);
                 Ok(Val::Inst(iv))
             }
-            "rot" | "rotate" if matches!(cur, Val::Inst(_)) => {
+            "move" | "translate" if matches!(cur, Val::Socket(_, _)) => {
                 ac.max_pos(3)?;
-                let Val::Inst(mut iv) = cur else { unreachable!() };
-                let rv = if pos.len() == 1 {
+                let Val::Socket(sname, mut sock) = cur else { unreachable!() };
+                let d = if pos.len() == 1 {
                     pos[0].as_vec3(ctx)?
                 } else {
                     Vec3::new(
@@ -3496,6 +3514,46 @@ impl<'a> Parser<'a> {
                         pos.get(2).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0),
                     )
                 };
+                sock.position += d;
+                if !sock.position.is_finite() {
+                    return err_msg(ctx, "non-finite socket position");
+                }
+                Ok(Val::Socket(sname, sock))
+            }
+            "rot" | "rotate" | "rot_local" if matches!(cur, Val::Socket(_, _)) => {
+                let Val::Socket(sname, mut sock) = cur else { unreachable!() };
+                let rv = parse_rot_euler_deg(&pos, &kw, ctx)?;
+                if !rv.is_finite() {
+                    return err_msg(ctx, "non-finite socket rotation");
+                }
+                let piv = match kw.get("pivot") {
+                    None if op_name == "rot_local" => sock.position,
+                    None | Some(Val::None) => Vec3::ZERO,
+                    Some(Val::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "center" | "mid" | "bbox" | "centroid" | "pivot" | "local" => sock.position,
+                        "origin" | "world" => Vec3::ZERO,
+                        other => {
+                            return err_fmt(
+                                ctx,
+                                format_args!("unknown pivot '{other}' (expected 'center', 'centroid', 'pivot', 'origin', or (px, py, pz))"),
+                            );
+                        }
+                    },
+                    Some(v @ (Val::List(_) | Val::Frame(_))) => v.as_vec3(ctx)?,
+                    Some(_) => return err_msg(ctx, "pivot expects 'center' or (px, py, pz)"),
+                };
+                if (sock.position - piv).len_sq() > 1e-24 {
+                    sock.position = (sock.position - piv).rotate_euler_xyz_deg(rv.x, rv.y, rv.z) + piv;
+                }
+                sock.rotation_deg += rv;
+                if !sock.position.is_finite() || !sock.rotation_deg.is_finite() {
+                    return err_msg(ctx, "non-finite socket transform");
+                }
+                Ok(Val::Socket(sname, sock))
+            }
+            "rot" | "rotate" | "rot_local" if matches!(cur, Val::Inst(_)) && !kw.contains_key("pivot") && op_name != "rot_local" => {
+                let Val::Inst(mut iv) = cur else { unreachable!() };
+                let rv = parse_rot_euler_deg(&pos, &kw, ctx)?;
                 iv.rotation_deg += rv;
                 if !iv.rotation_deg.is_finite() {
                     return err_msg(ctx, "non-finite instance rotation");
@@ -4154,12 +4212,10 @@ impl<'a> Parser<'a> {
                 mesh.translate(v);
                 Ok(mesh)
             }
-            "rot" | "rotate" => {
-                ac.max_pos(3)?;
-                let rx = pos.first().map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
-                let ry = pos.get(1).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
-                let rz = pos.get(2).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(0.0);
-                mesh.rotate_deg(rx, ry, rz);
+            "rot" | "rotate" | "rot_local" => {
+                let rv = parse_rot_euler_deg(&pos, &kw, ctx)?;
+                let piv = resolve_rot_pivot(&mesh, kw.get("pivot"), op_name == "rot_local", ctx)?;
+                mesh.rotate_around_deg(rv.x, rv.y, rv.z, piv);
                 Ok(mesh)
             }
             "scale" => {
@@ -5622,6 +5678,77 @@ fn parse_socket_anchor(
         name,
         mmcad_core::mesh::SocketAnchor { position, rotation_deg, extras: Vec::new() },
     ))
+}
+
+fn parse_rot_euler_deg(
+    pos: &[Val],
+    kw: &HashMap<String, Val>,
+    ctx: &Ctx<'_>,
+) -> Result<Vec3, String> {
+    if pos.len() == 1 && matches!(pos[0], Val::List(_) | Val::Frame(_)) {
+        for k in ["rx", "ry", "rz", "x", "y", "z"] {
+            if kw.contains_key(k) {
+                return err_msg(ctx, "cannot combine tuple rotation with rx=/ry=/rz=");
+            }
+        }
+        return pos[0].as_vec3(ctx);
+    }
+    check_max_pos(pos, 3, ctx)?;
+    let rx = pick_arg(pos, kw, 0, &["rx", "x"], ctx)?
+        .map(|v| v.as_num(ctx))
+        .transpose()?
+        .unwrap_or(0.0);
+    let ry = pick_arg(pos, kw, 1, &["ry", "y"], ctx)?
+        .map(|v| v.as_num(ctx))
+        .transpose()?
+        .unwrap_or(0.0);
+    let rz = pick_arg(pos, kw, 2, &["rz", "z"], ctx)?
+        .map(|v| v.as_num(ctx))
+        .transpose()?
+        .unwrap_or(0.0);
+    Ok(Vec3::new(rx, ry, rz))
+}
+
+fn resolve_rot_pivot(
+    mesh: &PolyMesh,
+    pivot_kw: Option<&Val>,
+    default_local: bool,
+    ctx: &Ctx<'_>,
+) -> Result<Vec3, String> {
+    let bbox_center = || {
+        let bb = mesh.aabb();
+        if bb.is_valid() {
+            bb.center()
+        } else {
+            Vec3::ZERO
+        }
+    };
+    let local_piv = || mesh.pivot.unwrap_or_else(bbox_center);
+    match pivot_kw {
+        None => Ok(if default_local { local_piv() } else { Vec3::ZERO }),
+        Some(Val::None) => Ok(Vec3::ZERO),
+        Some(Val::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "center" | "mid" | "bbox" => Ok(bbox_center()),
+            "centroid" => {
+                if mesh.verts.is_empty() {
+                    Ok(Vec3::ZERO)
+                } else {
+                    let sum = mesh.verts.iter().fold(Vec3::ZERO, |a, &b| a + b);
+                    Ok(sum * (1.0 / mesh.verts.len() as f64))
+                }
+            }
+            "pivot" | "local" => Ok(local_piv()),
+            "origin" | "world" => Ok(Vec3::ZERO),
+            other => err_fmt(
+                ctx,
+                format_args!(
+                    "unknown pivot '{other}' (expected 'center', 'centroid', 'pivot', 'origin', or (px, py, pz))"
+                ),
+            ),
+        },
+        Some(v @ (Val::List(_) | Val::Frame(_))) => v.as_vec3(ctx),
+        Some(_) => err_msg(ctx, "pivot expects 'center' or (px, py, pz)"),
+    }
 }
 
 fn val_to_extra_val(v: &Val, ctx: &Ctx<'_>) -> Result<mmcad_core::mesh::ExtraVal, String> {

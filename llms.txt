@@ -32,6 +32,9 @@ cargo build --release
 # Evaluate a Mmcad-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend (add --quantize for KHR_mesh_quantization), render 4-view .png, draw .svg blueprint
 ./target/release/mmcad eval --strict --out part.glb --render preview.png --draw blueprint.svg script.mmcad
 
+# Evaluate a batch manifest (JSON, TOML, or path list) in one process, emitting single-line JSON summary
+./target/release/mmcad eval --batch manifest.json
+
 # Run lazy pre-slicer + structural weak-section/floating-island DFM check (check or lint alias)
 ./target/release/mmcad check --json script.mmcad
 
@@ -41,7 +44,7 @@ cargo build --release
 
 ## Mmcad-Pipe Language Reference (Z-up, mm default)
 
-- Assignment & chaining: `name = expr | op | op` (multi-line `|` supported; `_tmp = ...` bindings stay local and are excluded from `scene.parts` and `--scene` exports; last public part exports).
+- Assignment & chaining: `name = expr | op | op` (multi-line `|` supported; `#` line comments; `_tmp = ...` bindings stay local and are excluded from `scene.parts` and `--scene` exports; `del("name")` requires a quoted string; last public part exports).
 - Parametric macros & comprehensions:
   - `def name(p1, p2=default) = expr` (lexically scoped, positional/keyword/default args, multi-line `|` pipelines, bounded call depth)
   - `[expr for i in range(n | start, stop | start, stop, step)]` (lexically scoped loop variable, bounded iteration cap)
@@ -68,9 +71,9 @@ cargo build --release
   - `text3d("TEXT", size=0.5, depth=0.1)`
 - Pipeline Ops (`mesh | op(...)` or `op(mesh, ...)`):
   - Booleans: `add(b, at=)`, `cut(b, at=, tag=)` (tags `"hole"` + optional custom tag), `intersect(b)`, `union([...])` (batch-accelerated when `at=[...]` or given a solid list `[...]`)
-  - Scene Graph & Metadata: `component(...)`, `inst(proto, at=, rot=, scale=)`, `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v, ...)`, `mat_extras(k=v, ...)` (physical-meter `.glb`: `1 mm = 0.001 m`, `units(m)` = `1.0x`; rejects non-finite `f32` values before serialization)
+  - Scene Graph & Metadata: `component(...)`, `inst(proto, at=, rot=, scale=)`, `pivot(x,y,z)`, `socket(name, at=, rot=)` (child) or standalone `socket("name", pos=, rot=)` (root empty glTF node), `extras(k=v, ...)`, `mat_extras(k=v, ...)` (physical-meter `.glb`: `1 mm = 0.001 m`, `units(m)` = `1.0x`; rejects non-finite `f32` values before serialization)
   - Modeling: `bevel(edges, w, segs=1)` (`vertical|top_rim|bottom_rim|outer_rim|sharp|all`), `shell(t, open_top=true)`, `extrude(faces, d)`, `inset(faces, amt, depth=0)` (`top|bottom|sides`), `subsurf(levels=1, crease=false)`, `decimate(ratio=0.5, faces=None, strict=true, preserve_creases=true, preserve_uv=true)` (strict-safe QEM LOD with spatial 1-ring self-intersection rejection, seam/UV/COLOR_0 penalties, attribute interpolation, and step-back recovery), `mirror(x|y|z)`, `pattern_linear(n, step)` / `array(n, step)`, `pattern_radial(n, r=, axis=z)` / `radial(n, r=, axis=z)`
-  - Placement: `move(x,y,z)`, `rot(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
+  - Placement: `move(x,y,z)`, `rot(rx,ry,rz,pivot=)` (default world origin `(0,0,0)`, or `"center"`/`(px,py,pz)`), `rot_local(rx,ry,rz)`, `scale(sx,sy,sz)`, `align(x|y|z, min|center|max, val)`, `on(base, gap=0)`, `align_z0(z)`
   - Materials, UVs, Vertex Attributes & Deform: `mat(name, color=(r,g,b)|(r,g,b,a), alpha=, metallic=0.1, roughness=0.5, faces=)`, `color(r,g,b)` (sRGB `[0..1]` -> IEC 61966-2-1 linear glTF `baseColorFactor`; `alpha<1` emits `alphaMode: BLEND`), `material_slot(name, faces=None)` (alias `slot`, deterministic `BTreeMap` glTF primitive/material splitting preserving PBR values), `project_uv(mode="planar"|"cylindrical"|"box", axis="z", bounds=None, uv_rect=(0,0,1,1), channel=0, faces=None)` (Z-up planar: `z/+z -> (x,y)`, `-z -> (max.x-x,y)`, `y/-y -> (x,z)`, `+y -> (max.x-x,z)`, `x/+x -> (y,z)`, `-x -> (max.y-y,z)`; cylindrical unwraps seam faces without streaks), `oct_normals(src="_OUTLINE_NORMAL", range="01"|"snorm")` (alias `pack_oct_normals`, glTF Y-up `(nx,nz,-ny)` into `TEXCOORD_1`; prefer `range="01"` for `--quantize`; GLSL/WGSL decode: `e = (range=="01") ? uv*2.0-1.0 : uv; n = vec3(e.x, e.y, 1.0-abs(e.x)-abs(e.y)); t = max(-n.z, 0.0); n.x += (n.x>=0.0) ? -t : t; n.y += (n.y>=0.0) ? -t : t; return normalize(n);`), `transfer_normals(proxy, blend=1.0, attr=None, faces=None)` (BVH nearest-triangle normal transfer into shading `NORMAL` or `Normal3` attr), `vcolor(r,g,b,a=1.0, faces=)` (exact linear `COLOR_0` RGBA without sRGB conversion), `vattr("_NAME", val, kind=vec3|vec4|normal, faces=)`, `smooth_normals(attr="_OUTLINE_NORMAL")`, `volume_normals(center=(0,0,0), radius=(1,1,1), attr="_VOLUME_NORMAL")`, `deform("pull"|"push"|"inflate"|"pinch"|"flatten", at=, r=, dir=, strength=, falloff="smooth"|"linear"|"sharp", mirror_x=false)`, `deform("lattice", nx=2, ny=2, nz=2, points=|deltas=|corners=, subdivs=, adaptive=false)` (explicit `subdivs=0` keeps exact 1.0x tris; `adaptive=true` skips subdivision on dense meshes while subdividing coarse boxes), `intent("press-fit"|"snap-fit"|"thread", with=)`
 - Cross-Platform Determinism: pure-Rust IEEE-754 trig/math guarantees bit-exact `Native == WASM` `.glb` output (`default` and `--quantize`).
 - Spatial Queries & Parametric Assertions (`assert <expr> [, "label"]`, exit `2` CLI / `isError: true` MCP with witness coords):

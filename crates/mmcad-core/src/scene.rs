@@ -58,6 +58,7 @@ struct SceneSnapshot {
     part_order: Vec<String>,
     consumed_in_bool: Vec<String>,
     scene_intents: Vec<String>,
+    scene_sockets: crate::mesh::SocketMap,
     op_counter: u32,
     unit: LengthUnit,
 }
@@ -94,6 +95,7 @@ pub struct Scene {
     pub eval_warnings: Vec<String>,
     consumed_in_bool: Vec<String>,
     pub scene_intents: Vec<String>,
+    pub scene_sockets: crate::mesh::SocketMap,
     pub authoring_traps: Vec<(&'static str, String)>,
     pub defer_trap_errors: bool,
 }
@@ -123,6 +125,7 @@ impl Scene {
             eval_warnings: Vec::new(),
             consumed_in_bool: Vec::new(),
             scene_intents: Vec::new(),
+            scene_sockets: Vec::new(),
             authoring_traps: Vec::new(),
             defer_trap_errors: false,
         }
@@ -401,8 +404,14 @@ impl Scene {
                 }
             })
             .collect();
-        crate::export::write_scene_instanced_glb_bytes_with_opts(&nodes, yup, unit, quantize)
-            .map_err(SceneError::OpFailed)
+        crate::export::write_scene_instanced_glb_with_sockets(
+            &nodes,
+            &self.scene_sockets,
+            yup,
+            unit,
+            quantize,
+        )
+        .map_err(SceneError::OpFailed)
     }
 
     /// Export ALL named scene parts as separate glTF 2.0 nodes (with shared `Arc<PolyMesh>` instancing)
@@ -460,6 +469,7 @@ impl Scene {
             part_order: self.part_order.clone(),
             consumed_in_bool: self.consumed_in_bool.clone(),
             scene_intents: self.scene_intents.clone(),
+            scene_sockets: self.scene_sockets.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
         });
@@ -481,6 +491,7 @@ impl Scene {
                 part_order: self.part_order.clone(),
                 consumed_in_bool: self.consumed_in_bool.clone(),
                 scene_intents: self.scene_intents.clone(),
+                scene_sockets: self.scene_sockets.clone(),
                 op_counter: self.op_counter,
                 unit: self.unit,
             },
@@ -498,6 +509,7 @@ impl Scene {
         self.part_order = snap.part_order;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
+        self.scene_sockets = snap.scene_sockets;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -509,6 +521,7 @@ impl Scene {
         self.part_order = snap.part_order;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
+        self.scene_sockets = snap.scene_sockets;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
         Ok(())
@@ -714,13 +727,45 @@ impl Scene {
         self.last_modified.as_deref().filter(|n| self.parts.contains_key(*n))
     }
 
+    /// Register or update a standalone root-level empty transform socket in this scene.
+    pub fn set_scene_socket(
+        &mut self,
+        name: impl Into<String>,
+        anchor: crate::mesh::SocketAnchor,
+    ) -> Result<(), SceneError> {
+        let raw = name.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(SceneError::OpFailed("socket name must not be empty".into()));
+        }
+        if !anchor.position.is_finite() || !anchor.rotation_deg.is_finite() {
+            return Err(SceneError::OpFailed(
+                "socket position/rotation must be finite".into(),
+            ));
+        }
+        crate::mesh::sockets_insert(&mut self.scene_sockets, trimmed.to_string(), anchor);
+        Ok(())
+    }
+
     pub fn remove_part(&mut self, name: &str) -> Result<(), SceneError> {
         self.consumed_in_bool.retain(|s| s != name);
         self.part_order.retain(|s| s != name);
-        self.parts
-            .remove(name)
-            .map(|_| ())
-            .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+        let removed_part = self.parts.remove(name).is_some();
+        let removed_sock = match self
+            .scene_sockets
+            .binary_search_by(|(k, _)| k.as_str().cmp(name))
+        {
+            Ok(idx) => {
+                self.scene_sockets.remove(idx);
+                true
+            }
+            Err(_) => false,
+        };
+        if removed_part || removed_sock {
+            Ok(())
+        } else {
+            Err(SceneError::UnknownPart(name.to_string(), self.part_list_str()))
+        }
     }
 
     // --- High-level modeling commands ---

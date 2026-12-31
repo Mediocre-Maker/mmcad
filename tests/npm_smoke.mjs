@@ -652,6 +652,38 @@ assert wall_around_hole(box(20, 10, 4, z0=0) | cut(cyl(2, 12), tag="h"), "h") >=
   }
 
   console.log("PASS 9/9: Issue #12 DSL & MCP boundary hardening (non-finite/axis/dup arg, >8 MiB frame recovery, empty args, streaming FIFO, --help, --json errors)");
+
+  // 10. Issues #8 & #20: spec docs, local-pivot rot/rot_local, standalone socket + Native == WASM parity
+  for (const tok of ["# comment", 'del("name")', "text3d(", "pivot=", "rot_local"]) {
+    assert.ok(specPipe.includes(tok), `WASM SPEC_PIPE missing ${tok}`);
+  }
+  const i20Code = `
+# local-pivot rot, rot_local, extras, and standalone socket
+a = box(4, 2, 1, at=(10, 5, 2)) | rot(0, 0, 90, pivot="center") | extras(role="part")
+b = box(4, 2, 1, at=(2, 0, 2)) | rot_local(0, 0, 90)
+socket("mount_top", pos=(0, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
+`;
+  const i20WasmObs = await evalPipe(i20Code, { strict: true });
+  assert.equal(i20WasmObs.ok, true);
+  assert.ok(Math.abs(i20WasmObs.parts.a.size[0] - 2.0) < 1e-5 && Math.abs(i20WasmObs.parts.a.size[1] - 4.0) < 1e-5);
+  assert.ok(Math.abs(i20WasmObs.parts.b.size[0] - 2.0) < 1e-5 && Math.abs(i20WasmObs.parts.b.size[1] - 4.0) < 1e-5);
+  if (existsSync(nativeBin)) {
+    for (const quant of [false, true]) {
+      const wBytes = await exportMesh(i20Code, "glb", { strict: true, scene: true, quantize: quant });
+      const nPath = join(tmp, quant ? "i20_nq.glb" : "i20_nr.glb");
+      const nArgs = ["eval", "--strict", "--scene", "--out", nPath];
+      if (quant) nArgs.push("--quantize");
+      execFileSync(nativeBin, nArgs, { input: i20Code, encoding: "utf-8" });
+      const nBytes = readFileSync(nPath);
+      const hw = crypto.createHash("sha256").update(wBytes).digest("hex");
+      const hn = crypto.createHash("sha256").update(nBytes).digest("hex");
+      assert.equal(hw, hn, `Issue #20 scene parity mismatch (quant=${quant})`);
+      const gj = JSON.parse(Buffer.from(wBytes).subarray(20, 20 + Buffer.from(wBytes).readUInt32LE(12)).toString("utf8"));
+      const sock = gj.nodes.find((n) => n.name === "mount_top");
+      assert.ok(sock && sock.mesh === undefined && sock.extras.mmcad_socket === true && sock.extras.tier === 2);
+    }
+  }
+  console.log("PASS 10/10: Issues #8 & #20 WASM spec, rot_local/pivot, standalone socket & Native == WASM parity");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
