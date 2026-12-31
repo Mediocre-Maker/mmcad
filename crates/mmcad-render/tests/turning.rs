@@ -451,6 +451,50 @@ fn a_sweep_may_start_and_end_in_a_glide() {
     }
 }
 
+/// What switches exactly at the angle of an image belongs to one step, also if that angle has no
+/// exact floating point number or is the seam of a full circle.
+#[test]
+fn a_switch_at_the_angle_of_an_image_counts_once() {
+    let whole = all([0.3, 0.0, 0.0], &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let line = cuboid("line", [-0.02, -1.02, 2.0], [0.02, -1.0, 3.0]);
+    let patch = cuboid("patch", [-0.7, -1.1, 0.5], [-0.3, -1.0, 1.0]);
+    let model = morphed(&[line, bar(4.0), patch], &[("move", &whole)], |_| {});
+    let round = |yaw: f64| (yaw.rem_euclid(360.0) * 1e6).round() / 1e6 % 360.0;
+    // The steps in which the morph or the part switches, whether that shows or not.
+    let check = |step: f64, from: f64, count: usize, k: usize| {
+        let yaw = round(from + step * k as f64);
+        let back = round(yaw + 90.0);
+        let mut at = vec![(yaw, 0), (yaw, 1), (back, 1), (round(yaw + 120.0), 0)];
+        at.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let v = json!({
+            "sweep": { "from": from, "to": from + step * count as f64, "step": step, "size": 128 },
+            "morphs": [{ "name": "move", "at": at }],
+            "hidden": [{ "parts": ["patch*"], "from": yaw, "to": yaw + 90.0 }],
+        });
+        let r = run(&model, None, &v, None).unwrap().json["sweep"].clone();
+        for (kind, name, times) in [("morphs", "move", 1), ("parts", "patch_node", if count < 60 { 1 } else { 2 })] {
+            let lists = [&r["jumps"], &r["unseen"]].map(|l| l.as_array().unwrap());
+            let found = lists.into_iter().flatten().filter(|j| j[kind].as_array().unwrap().contains(&json!(name)));
+            let found: Vec<f64> = found.map(|j| j["from"].as_f64().unwrap()).collect();
+            // Before or after the image at this angle.
+            let near = |f: &&f64| ((*f - from) / step - k as f64 + 1.5).rem_euclid(360.0 / step) < 2.0;
+            let what = format!("step {step} from {from}, {name} at {yaw}: {found:?}");
+            assert_eq!((found.len(), found.iter().filter(near).count()), (times, 1), "{what}");
+        }
+    };
+    for step in [0.1, 0.3, 0.6, 0.7, 1.2] {
+        for from in [0.0, 10.0, -2.1, -7.2, 355.8] {
+            (1..24).for_each(|k| check(step, from, 24, k));
+        }
+    }
+    for step in [0.3, 0.6, 1.2] {
+        let count = (360.0 / step as f64).round() as usize;
+        for from in [0.0, 0.2, 4.2, -2.1, -7.2, 33.3] {
+            [0, 1, count - 1].iter().for_each(|&k| check(step, from, count, k));
+        }
+    }
+}
+
 /// "0 jumps" must not hide that something has switched where the image cannot show it.
 #[test]
 fn switches_that_do_not_show_are_listed() {

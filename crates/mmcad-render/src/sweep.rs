@@ -171,9 +171,16 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
     let steps = sweep.steps;
     let closed = (sweep.step * steps as f64 - 360.0).abs() < 1e-6;
     let turned = |k: usize| sweep.from + sweep.step * k as f64;
-    let camera = |k: usize| Camera::new(turned(k).rem_euclid(360.0), sweep.pitch, 0.0, center, scale, n);
-    let hidden = |k: usize| hides.at(model, views, turned(k).rem_euclid(360.0));
-    let weights_at = |k: usize| weights(views, turned(k).rem_euclid(360.0), &[]);
+    // The yaw of image `k`, for all that depends on it, also before and after the sweep. A rounding
+    // error between two ways to get it would hide what switches there. So the last image of a full
+    // circle is the first one again.
+    let yaw = |k: isize| {
+        let k = if closed { k.rem_euclid(steps as isize) } else { k };
+        (sweep.from + sweep.step * k as f64).rem_euclid(360.0)
+    };
+    let camera = |k: usize| Camera::new(yaw(k as isize), sweep.pitch, 0.0, center, scale, n);
+    let hidden = |k: usize| hides.at(model, views, yaw(k as isize));
+    let weights_at = |k: usize| weights(views, yaw(k as isize), &[]);
     let fragments = |k: usize| pose(model, &labels, &hidden(k), &weights_at(k));
 
     // The morphs that jump in each step, with the weight that they would have without the jump and
@@ -181,11 +188,11 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
     let used: BTreeSet<&str> = model.parts.iter().flat_map(|p| &p.morphs).map(|m| &*m.name).collect();
     let mut sprung: Vec<Vec<(&str, f64, f64)>> = vec![Vec::new(); steps];
     for (name, curve) in views.morphs.iter().filter(|(name, _)| used.contains(name.as_str())) {
-        let at: Vec<f64> = (0..=steps).map(|k| curve.at(turned(k))).collect();
+        let at: Vec<f64> = (0..=steps as isize).map(|k| curve.at(yaw(k))).collect();
         let range = at.iter().copied().fold(f64::MIN, f64::max) - at.iter().copied().fold(f64::MAX, f64::min);
         for (k, sprung) in sprung.iter_mut().enumerate() {
             // The curve is known outside of the sweep as well.
-            let near = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0].map(|d| curve.at(turned(k) + d * sweep.step));
+            let near = [-2, -1, 0, 1, 2, 3].map(|d| curve.at(yaw(k as isize + d)));
             let step = |j: usize| near[j + 1] - near[j];
             let by = sudden(step(2), [step(0), step(1)], [step(3), step(4)]);
             if by.abs() > 1e-9 {
