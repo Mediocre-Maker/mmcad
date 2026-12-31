@@ -27,6 +27,8 @@ use std::time::Instant;
 pub(crate) struct BatchDefaults {
     pub dialect: Dialect,
     pub strict: bool,
+    pub no_fs: bool,
+    pub allow_import_dir: Option<PathBuf>,
     pub cli_unit: Option<LengthUnit>,
     pub export_scene: bool,
     pub quantize: bool,
@@ -716,6 +718,12 @@ pub(crate) fn run_batch(manifest_arg: &str, mut defs: BatchDefaults) {
         scene.strict_manifold = it.strict && it.intent == VerifyIntent::Manufacture;
         scene.defer_trap_errors = true;
         scene.unit = it.unit.unwrap_or(LengthUnit::Mm);
+        if defs.no_fs {
+            scene.allow_fs_import = false;
+            scene.fs_disabled_reason = Some("--no-fs");
+        } else if let Some(ref root) = defs.allow_import_dir {
+            scene.fs_import_root = Some(root.clone());
+        }
 
         let obs = match eval_script(&mut scene, it.dialect, &src) {
             Ok(o) => o,

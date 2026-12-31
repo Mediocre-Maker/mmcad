@@ -120,6 +120,174 @@ def _query_tools_list(cmd: list[str], cwd: Path) -> tuple[list[dict], str]:
     return tools, lines[0]
 
 
+DRAFT07_TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})
+DRAFT07_BANNED_KEYWORDS = frozenset(
+    {
+        "$schema",
+        "prefixItems",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "dependentSchemas",
+        "dependentRequired",
+        "minContains",
+        "maxContains",
+        "$defs",
+        "$dynamicRef",
+        "$dynamicAnchor",
+        "$vocabulary",
+        "contentSchema",
+    }
+)
+DRAFT07_ALLOWED_KEYWORDS = frozenset(
+    {
+        "type",
+        "description",
+        "title",
+        "default",
+        "enum",
+        "const",
+        "properties",
+        "required",
+        "additionalProperties",
+        "patternProperties",
+        "minProperties",
+        "maxProperties",
+        "items",
+        "additionalItems",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "contains",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "not",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+    }
+)
+
+
+def _matches_json_type(val: object, typ: str) -> bool:
+    if typ == "null":
+        return val is None
+    if typ == "boolean":
+        return isinstance(val, bool)
+    if typ == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if typ == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if typ == "string":
+        return isinstance(val, str)
+    if typ == "array":
+        return isinstance(val, list)
+    if typ == "object":
+        return isinstance(val, dict)
+    return False
+
+
+def _validate_draft07_node(node: object, path: str, errors: list[str]) -> None:
+    if not isinstance(node, dict):
+        errors.append(f"{path}: schema node must be an object")
+        return
+
+    for key in sorted(node.keys()):
+        if key in DRAFT07_BANNED_KEYWORDS:
+            errors.append(f"{path}: banned non-draft-07 keyword '{key}'")
+        elif key not in DRAFT07_ALLOWED_KEYWORDS:
+            errors.append(f"{path}: unsupported/unlisted keyword '{key}' for strict draft-07")
+
+    node_type = node.get("type")
+    if node_type is not None:
+        if isinstance(node_type, str):
+            if node_type not in DRAFT07_TYPES:
+                errors.append(f"{path}: invalid JSON Schema type '{node_type}'")
+        elif isinstance(node_type, list):
+            if not node_type or not all(isinstance(t, str) and t in DRAFT07_TYPES for t in node_type):
+                errors.append(f"{path}: 'type' array must contain valid draft-07 type names")
+        else:
+            errors.append(f"{path}: 'type' must be string or array of strings")
+
+    if "items" in node:
+        items = node["items"]
+        if isinstance(items, bool):
+            errors.append(f"{path}: boolean 'items' (e.g. items: false) is not allowed for Ajv draft-07")
+        elif node_type != "array":
+            errors.append(f"{path}: 'items' requires 'type': 'array' on the same schema node")
+        if isinstance(items, dict):
+            _validate_draft07_node(items, f"{path}.items", errors)
+        elif isinstance(items, list):
+            for idx, sub in enumerate(items):
+                _validate_draft07_node(sub, f"{path}.items[{idx}]", errors)
+        elif not isinstance(items, bool):
+            errors.append(f"{path}: 'items' must be a schema object or array of schemas")
+
+    if "properties" in node:
+        if node_type != "object":
+            errors.append(f"{path}: 'properties' requires 'type': 'object' on the same schema node")
+        props = node["properties"]
+        if not isinstance(props, dict):
+            errors.append(f"{path}: 'properties' must be an object")
+        else:
+            for pname, pschema in sorted(props.items()):
+                _validate_draft07_node(pschema, f"{path}.properties.{pname}", errors)
+
+    if "required" in node:
+        if node_type != "object":
+            errors.append(f"{path}: 'required' requires 'type': 'object' on the same schema node")
+        req = node["required"]
+        props = node.get("properties") if isinstance(node.get("properties"), dict) else {}
+        if not isinstance(req, list) or not all(isinstance(r, str) for r in req):
+            errors.append(f"{path}: 'required' must be an array of strings")
+        else:
+            if len(req) != len(set(req)):
+                errors.append(f"{path}: 'required' contains duplicate entries")
+            for r in req:
+                if r not in props:
+                    errors.append(f"{path}: required property '{r}' missing from 'properties'")
+
+    if "enum" in node:
+        enum_vals = node["enum"]
+        if not isinstance(enum_vals, list) or len(enum_vals) == 0:
+            errors.append(f"{path}: 'enum' must be a non-empty array")
+        else:
+            seen_enum = [json.dumps(v, sort_keys=True) for v in enum_vals]
+            if len(seen_enum) != len(set(seen_enum)):
+                errors.append(f"{path}: 'enum' contains duplicate entries")
+            if isinstance(node_type, str):
+                for v in enum_vals:
+                    if not _matches_json_type(v, node_type):
+                        errors.append(f"{path}: enum value {v!r} does not match type '{node_type}'")
+
+    for comb in ("anyOf", "oneOf", "allOf"):
+        if comb in node:
+            subs = node[comb]
+            if not isinstance(subs, list) or len(subs) == 0:
+                errors.append(f"{path}: '{comb}' must be a non-empty array")
+            else:
+                for idx, sub in enumerate(subs):
+                    _validate_draft07_node(sub, f"{path}.{comb}[{idx}]", errors)
+
+
+def validate_draft07_input_schema(tool_name: str, schema: object) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(schema, dict):
+        return [f"{tool_name}: inputSchema must be an object"]
+    if schema.get("type") != "object":
+        errors.append(f"{tool_name}: root inputSchema 'type' must be 'object'")
+    if not isinstance(schema.get("properties"), dict):
+        errors.append(f"{tool_name}: root inputSchema 'properties' must be an object")
+    _validate_draft07_node(schema, f"{tool_name}.inputSchema", errors)
+    return errors
+
+
 def check_mcp_budget(
     rust_tools: list[dict],
     rust_wire: str,
@@ -134,6 +302,10 @@ def check_mcp_budget(
         errors.append(f"Rust MCP tool count {len(rust_tools)} != expected {expected_tools}")
     if len(js_tools) != expected_tools:
         errors.append(f"JS MCP tool count {len(js_tools)} != expected {expected_tools}")
+
+    for tool in rust_tools:
+        tname = tool.get("name", "<unknown>") if isinstance(tool, dict) else "<invalid>"
+        errors.extend(validate_draft07_input_schema(tname, tool.get("inputSchema") if isinstance(tool, dict) else None))
 
     rust_compact = json.dumps(rust_tools, separators=(",", ":"))
     js_compact = json.dumps(js_tools, separators=(",", ":"))

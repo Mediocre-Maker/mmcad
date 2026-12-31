@@ -739,6 +739,141 @@ socket("mount_top", pos=(5, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
     assert.equal(j.exit_code, 1);
   }
   console.log("PASS 11/11: Issue #6 preserve_scene=true WASM asset, CLI preload, Native == WASM parity & exit-code 1 guards");
+
+  // 12. Issue #10 JS/WASM MCP & CLI checks (Draft-07 schema, fused eval+export, delta observe, inline PNG, --no-fs/--allow-import-dir/--root)
+  const checkDraft07Node = (node, path) => {
+    assert.equal(typeof node, "object");
+    assert.ok(node && !Array.isArray(node));
+    for (const banned of [
+      "$schema", "prefixItems", "unevaluatedProperties", "unevaluatedItems",
+      "dependentSchemas", "dependentRequired", "minContains", "maxContains",
+      "$defs", "$dynamicRef", "$dynamicAnchor", "$vocabulary", "contentSchema",
+    ]) {
+      assert.equal(banned in node, false, `${path}: banned keyword ${banned}`);
+    }
+    if ("items" in node) {
+      assert.notEqual(typeof node.items, "boolean", `${path}: boolean items banned`);
+      assert.equal(node.type, "array", `${path}: items requires type array`);
+      checkDraft07Node(node.items, `${path}.items`);
+    }
+    if ("properties" in node) {
+      assert.equal(node.type, "object", `${path}: properties requires type object`);
+      for (const [k, v] of Object.entries(node.properties)) {
+        checkDraft07Node(v, `${path}.properties.${k}`);
+      }
+    }
+    if ("anyOf" in node) {
+      assert.ok(Array.isArray(node.anyOf) && node.anyOf.length > 0);
+      node.anyOf.forEach((sub, idx) => checkDraft07Node(sub, `${path}.anyOf[${idx}]`));
+    }
+  };
+  for (const t of mcpResponses[1].result.tools) {
+    checkDraft07Node(t.inputSchema, t.name);
+  }
+
+  const i10Base = join(tmp, "i10");
+  const i10Root = join(i10Base, "a");
+  const i10Spoof = join(i10Base, "ab");
+  fsMod.mkdirSync(i10Root, { recursive: true });
+  fsMod.mkdirSync(i10Spoof, { recursive: true });
+  const i10OkGlb = join(i10Root, "ok.glb");
+  const i10SecretGlb = join(i10Spoof, "secret.glb");
+  const i10BoxGlb = await exportMesh("p = box(10, 10, 10, z0=0)", "glb", { strict: true });
+  fsMod.writeFileSync(i10OkGlb, i10BoxGlb);
+  fsMod.writeFileSync(i10SecretGlb, i10BoxGlb);
+  if (process.platform !== "win32") {
+    fsMod.symlinkSync(i10SecretGlb, join(i10Root, "link_escape.glb"));
+    fsMod.symlinkSync(join(i10Spoof, "broken_target.glb"), join(i10Root, "broken_escape.glb"));
+    fsMod.symlinkSync(i10Spoof, join(i10Root, "dir_escape"));
+    fsMod.symlinkSync(`${i10Spoof}/../a/ok.glb`, join(i10Root, "bounce_escape.glb"));
+  }
+
+  // CLI --no-fs and --allow-import-dir (and deny-wins precedence)
+  const i10NoFs = await runCliAsync(["eval", "--no-fs", "--json"], `p = load("${i10OkGlb}")`);
+  assert.equal(i10NoFs.code, 1);
+  assert.ok(JSON.parse(i10NoFs.stdout.trim()).error.includes("--no-fs"));
+
+  const i10DenyWins1 = await runCliAsync(["eval", "--no-fs", "--allow-import-dir", i10Root, "--json"], `p = load("${i10OkGlb}")`);
+  assert.equal(i10DenyWins1.code, 1);
+  assert.ok(JSON.parse(i10DenyWins1.stdout.trim()).error.includes("--no-fs"));
+
+  const i10DenyWins2 = await runCliAsync(["eval", "--allow-import-dir", i10Root, "--no-fs", "--json"], `p = load("${i10OkGlb}")`);
+  assert.equal(i10DenyWins2.code, 1);
+  assert.ok(JSON.parse(i10DenyWins2.stdout.trim()).error.includes("--no-fs"));
+
+  const i10AllowOk = await runCliAsync(["eval", "--allow-import-dir", i10Root, "--json"], 'p = load("ok.glb")');
+  assert.equal(i10AllowOk.code, 0, i10AllowOk.stderr + i10AllowOk.stdout);
+
+  for (const badLoad of [`p = load("${i10SecretGlb}")`, 'p = load("../ab/secret.glb")', 'p = load("link_escape.glb")', 'p = load("broken_escape.glb")']) {
+    const r = await runCliAsync(["eval", "--allow-import-dir", i10Root, "--json"], badLoad);
+    assert.equal(r.code, 1, `expected exit 1 for ${badLoad}`);
+    assert.ok(JSON.parse(r.stdout.trim()).error.includes("sandbox violation"), r.stdout);
+  }
+
+  // JS MCP fused eval+export, delta observe, inline PNG, and --root sandbox
+  const i10McpReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "base = box(40, 24, 4, z0=0)\nboss = cyl(8, 6, at=(-10, 0, 4), z0=4)\ncap = cyl(8, 4, at=(10, 0, 4), z0=4)", export: ["out.3mf", { path: "scene.glb", scene: true }, { path: "cap.step", part: "cap", unit: "cm" }, { path: "prev.png", scene: true, size: 128 }, "bp.svg"], inline: true } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: "cap = cap | bevel(top_rim, 0.6) | cut(cyl(3, 20, at=(10, 0, 0)))" } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "inspect", arguments: {} } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { inline: true, size: 160 } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "eval", arguments: { code: 'p = load("../ab/secret.glb")' } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: "../ab/evil.glb" } } },
+    { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "export", arguments: { path: "broken_escape.glb" } } },
+    { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "export", arguments: { path: "newdir/../../ab/evil2.glb" } } },
+    { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "eval", arguments: { code: "s = 1\nb = box(s, 2, 2)", variants: ["s=2"], out_dir: "../ab/var_escape" } } },
+    { jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "tx", arguments: { action: "reset" } } },
+    { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "eval", arguments: { code: 'p = load("link_escape.glb")' } } },
+    { jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "eval", arguments: { code: 'p = load(yup=true, path="bounce_escape.glb")' } } },
+    { jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "export", arguments: { path: "bounce_escape.glb" } } },
+  ];
+  const i10McpResps = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "mcp", "--root", i10Root], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, MMCAD_MCP_ROOT: "/definitely/missing/env/root" },
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => (code !== 0 ? reject(new Error(`JS MCP exited ${code}: ${err}`)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+    child.stdin.write(i10McpReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  assert.equal(i10McpResps[0].result.isError, false, JSON.stringify(i10McpResps[0]));
+  assert.equal(i10McpResps[0].result.content.length, 2);
+  assert.equal(i10McpResps[0].result.content[1].type, "image");
+  assert.equal(i10McpResps[0].result.content[1].mimeType, "image/png");
+  const jsInlinePng = Buffer.from(i10McpResps[0].result.content[1].data, "base64");
+  assert.deepEqual([...jsInlinePng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(jsInlinePng.readUInt32BE(16), 128);
+  assert.equal(jsInlinePng.readUInt32BE(20), 128);
+  assert.ok(existsSync(join(i10Root, "out.3mf")) && existsSync(join(i10Root, "scene.glb")) && existsSync(join(i10Root, "cap.step")) && existsSync(join(i10Root, "prev.png")) && existsSync(join(i10Root, "bp.svg")));
+  assert.ok(i10McpResps[1].result.content[0].text.includes("(delta: +0 ~1 -0 =2)"));
+  assert.ok(i10McpResps[2].result.content[0].text.includes("(unchanged: base, boss, cap)"));
+  assert.equal(i10McpResps[3].result.content[1].type, "image");
+  const jsPathlessPng = Buffer.from(i10McpResps[3].result.content[1].data, "base64");
+  assert.equal(jsPathlessPng.readUInt32BE(16), 160);
+  for (const idx of [4, 5, 6, 7, 8, 10, 11, 12]) {
+    assert.equal(i10McpResps[idx].result.isError, true, `expected sandbox error idx=${idx}`);
+    assert.ok(i10McpResps[idx].result.content[0].text.includes("sandbox violation"), `idx=${idx}: ${i10McpResps[idx].result.content[0].text}`);
+  }
+  assert.equal(existsSync(join(i10Spoof, "evil.glb")), false);
+  assert.equal(existsSync(join(i10Spoof, "evil2.glb")), false);
+  assert.equal(existsSync(join(i10Spoof, "var_escape")), false);
+
+  // MMCAD_MCP_ROOT fail-closed on empty env var
+  const i10EnvFail = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "mmcad-mcp.mjs")], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, MMCAD_MCP_ROOT: "" },
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve(code));
+  });
+  assert.equal(i10EnvFail, 1);
+
+  console.log("PASS 12/12: Issue #10 Draft-07 schema, fused eval+export, delta observe, inline PNG, --no-fs/--allow-import-dir/--root");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

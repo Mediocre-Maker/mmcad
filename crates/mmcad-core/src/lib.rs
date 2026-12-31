@@ -26,6 +26,8 @@ pub mod ops;
 pub mod primitives;
 pub mod remesh;
 pub mod render;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod sandbox;
 pub mod scene;
 pub mod selector;
 pub mod spatial;

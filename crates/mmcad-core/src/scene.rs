@@ -88,6 +88,11 @@ pub struct Scene {
     pub unit: LengthUnit,
     pub strict_manifold: bool,
     pub allow_fs_import: bool,
+    pub fs_disabled_reason: Option<&'static str>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fs_import_root: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fs_root_strict_relative: bool,
     pub max_faces_per_part: usize,
     pub max_statements: usize,
     pub assets: Vec<(String, Vec<u8>)>,
@@ -118,6 +123,11 @@ impl Scene {
             unit: LengthUnit::Mm,
             strict_manifold: false,
             allow_fs_import: true,
+            fs_disabled_reason: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fs_import_root: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fs_root_strict_relative: false,
             max_faces_per_part: 200_000,
             max_statements: 4_096,
             assets: Vec::new(),
@@ -221,9 +231,35 @@ impl Scene {
             crate::import::import_mesh_bytes_with_meta(bytes, ext, yup)?
         } else {
             if !self.allow_fs_import {
+                if self.fs_disabled_reason == Some("--no-fs") {
+                    return Err(format!(
+                        "filesystem access disabled by --no-fs: cannot load '{path_or_key}'"
+                    ));
+                }
                 return Err(format!(
                     "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
                 ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref root) = self.fs_import_root {
+                let resolved = crate::sandbox::resolve_confined_path(
+                    root,
+                    path_or_key,
+                    false,
+                    !self.fs_root_strict_relative,
+                    true,
+                )?;
+                return crate::import::import_mesh_with_meta(&resolved, yup).and_then(
+                    |(mut mesh, detected_unit)| {
+                        if let Some(src_unit) = detected_unit {
+                            let factor = src_unit.to_mm() / self.unit.to_mm();
+                            if factor.is_finite() && (factor - 1.0).abs() > 1e-12 {
+                                mesh.scale(Vec3::splat(factor));
+                            }
+                        }
+                        Ok(mesh)
+                    },
+                );
             }
             crate::import::import_mesh_with_meta(Path::new(path_or_key), yup)?
         };
@@ -262,10 +298,37 @@ impl Scene {
             b.clone()
         } else {
             if !self.allow_fs_import {
+                if self.fs_disabled_reason == Some("--no-fs") {
+                    return Err(format!(
+                        "filesystem access disabled by --no-fs: cannot load '{path_or_key}'"
+                    ));
+                }
                 return Err(format!(
                     "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
                 ));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ref root) = self.fs_import_root {
+                let resolved = crate::sandbox::resolve_confined_path(
+                    root,
+                    path_or_key,
+                    false,
+                    !self.fs_root_strict_relative,
+                    true,
+                )?;
+                crate::import::read_file_bounded(
+                    &resolved,
+                    crate::import::MAX_IMPORT_BYTES,
+                    "mesh file",
+                )?
+            } else {
+                crate::import::read_file_bounded(
+                    Path::new(path_or_key),
+                    crate::import::MAX_IMPORT_BYTES,
+                    "mesh file",
+                )?
+            }
+            #[cfg(target_arch = "wasm32")]
             crate::import::read_file_bounded(
                 Path::new(path_or_key),
                 crate::import::MAX_IMPORT_BYTES,

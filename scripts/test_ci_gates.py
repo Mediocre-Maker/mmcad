@@ -246,15 +246,52 @@ def _test_budget_gate(encoding) -> None:
     )
 
     ok_tools = [
-        {"name": f"t{i}", "description": "d", "inputSchema": {"type": "object"}}
+        {"name": f"t{i}", "description": "d", "inputSchema": {"type": "object", "properties": {}}}
         for i in range(check_budgets.EXPECTED_MCP_TOOLS)
     ]
     ok_wire = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": ok_tools}}, separators=(",", ":"))
     errs, _ = check_budgets.check_mcp_budget(ok_tools, ok_wire, ok_tools, ok_wire, encoding)
     _assert(not errs, f"expected clean MCP schema to pass, got {errs}")
 
+    # Draft-07 strict negative checks (2020-12 keywords, items: false, missing type on items/properties)
+    bad_cases = [
+        ("$schema", {"type": "object", "$schema": "https://json-schema.org/draft/2020-12/schema", "properties": {}}),
+        ("items: false", {"type": "object", "properties": {"a": {"type": "array", "items": False}}}),
+        ("prefixItems", {"type": "object", "properties": {"a": {"type": "array", "prefixItems": [{"type": "string"}]}}}),
+        ("unevaluatedProperties", {"type": "object", "properties": {}, "unevaluatedProperties": False}),
+        ("unevaluatedItems", {"type": "object", "properties": {"a": {"type": "array", "unevaluatedItems": False}}}),
+        ("dependentSchemas", {"type": "object", "properties": {}, "dependentSchemas": {}}),
+        ("minContains", {"type": "object", "properties": {"a": {"type": "array", "minContains": 1}}}),
+        ("maxContains", {"type": "object", "properties": {"a": {"type": "array", "maxContains": 2}}}),
+        ("$defs", {"type": "object", "properties": {}, "$defs": {}}),
+        ("items_without_array_type", {"type": "object", "properties": {"a": {"items": {"type": "string"}}}}),
+        ("required_missing_prop", {"type": "object", "properties": {}, "required": ["ghost"]}),
+        ("enum_type_mismatch", {"type": "object", "properties": {"a": {"type": "string", "enum": [1]}}}),
+    ]
+    for label, bad_schema in bad_cases:
+        derrs = check_budgets.validate_draft07_input_schema("t0", bad_schema)
+        _assert(bool(derrs), f"expected Draft-07 validator to reject {label}")
+
+    # Positive check for anyOf array/string/object schema used by fused eval.export
+    fused_ok = {
+        "type": "object",
+        "properties": {
+            "export": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "object"},
+                    {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
+                ]
+            }
+        },
+    }
+    _assert(
+        not check_budgets.validate_draft07_input_schema("eval", fused_ok),
+        "expected fused eval.export Draft-07 schema to pass",
+    )
+
     # 5th tool must fail.
-    five_tools = ok_tools + [{"name": "extra", "description": "d", "inputSchema": {"type": "object"}}]
+    five_tools = ok_tools + [{"name": "extra", "description": "d", "inputSchema": {"type": "object", "properties": {}}}]
     five_wire = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": five_tools}}, separators=(",", ":"))
     errs, _ = check_budgets.check_mcp_budget(five_tools, five_wire, five_tools, five_wire, encoding)
     _assert(any("tool count" in e for e in errs), f"expected 5th tool error, got {errs}")

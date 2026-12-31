@@ -101,6 +101,7 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--variant"
             | "--batch"
             | "--out-dir"
+            | "--allow-import-dir"
             | "-t"
             | "--topic"
     )
@@ -436,11 +437,11 @@ fn print_help(bin: &str) {
          \n\
          USAGE:\n\
            {bin} schema [--json]\n\
-           {bin} eval [-e SCRIPT | file | -] [--batch FILE|-] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--variant 'k=v;...']... [--out-dir DIR] [--print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--json]\n\
-           {bin} check|lint [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
+           {bin} eval [-e SCRIPT | file | -] [--batch FILE|-] [--dialect pipe|compact] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--unit mm|cm|m|in] [--variant 'k=v;...']... [--out-dir DIR] [--print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--out FILE] [--render PNG] [--draw SVG] [--size N] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--json]\n\
+           {bin} check|lint [-e SCRIPT | file | -] [--dialect pipe|compact] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--no-print-check] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--unit mm|cm|m|in] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--json]\n\
            {bin} inspect <file.(glb|3mf|stl|obj)> [--unit mm|cm|m|in] [--print-check] [--strict] [--intent manufacture|asset|scene] [--max-tris N] [--save-baseline FILE] [--baseline FILE] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--yup|--no-yup] [--json]\n\
-           {bin} render [-e SCRIPT | file | -] --out preview.png [--size 512] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
-           {bin} draw [-e SCRIPT | file | -] --out blueprint.svg [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--json]\n\
+           {bin} render [-e SCRIPT | file | -] --out preview.png [--size 512] [--view NAME] [--zoom Z] [--focus X,Y,Z] [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--unit mm|cm|m|in] [--json]\n\
+           {bin} draw [-e SCRIPT | file | -] --out blueprint.svg [--scene] [--dialect pipe|compact] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--unit mm|cm|m|in] [--json]\n\
            {bin} spec [<op>] [--dialect pipe|compact] [--gbnf] [--topic NAME] [--json]\n\
            {bin} version [--json]\n\
          \n\
@@ -461,8 +462,26 @@ const SCHEMA_JSON_TEMPLATE: &str = r#"{"commands":[{"args":[],"examples":["mmcad
 fn build_schema_json() -> Value {
     let mut v: Value = serde_json::from_str(SCHEMA_JSON_TEMPLATE).expect("valid schema json");
     v["version"] = Value::String(VERSION.to_string());
-    #[cfg(feature = "compare")]
     if let Some(commands) = v["commands"].as_array_mut() {
+        for cmd in commands.iter_mut() {
+            let name = cmd["name"].as_str().unwrap_or("");
+            if matches!(name, "eval" | "check" | "render" | "draw") {
+                if let Some(flags) = cmd["flags"].as_array_mut() {
+                    flags.push(json!({
+                        "default": false,
+                        "description": "Block all script load()/import() filesystem reads (overrides --allow-import-dir).",
+                        "name": "--no-fs",
+                        "type": "boolean"
+                    }));
+                    flags.push(json!({
+                        "description": "Confine script load()/import() filesystem reads inside this existing directory.",
+                        "name": "--allow-import-dir",
+                        "type": "path"
+                    }));
+                }
+            }
+        }
+        #[cfg(feature = "compare")]
         commands.push(compare::schema());
     }
     v
@@ -747,6 +766,8 @@ impl ScriptMode {
 fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     let mut dialect = Dialect::Pipe;
     let mut strict = true;
+    let mut no_fs = false;
+    let mut allow_import_dir: Option<PathBuf> = None;
     let mut export_scene = false;
     let mut quantize = false;
     let mut cli_unit: Option<LengthUnit> = None;
@@ -815,6 +836,22 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
                 }
                 strict = false;
                 i += 1;
+            }
+            "--no-fs" => {
+                if inline.is_some() {
+                    exit_error(as_json, EXIT_ERROR, "--no-fs does not take a value");
+                }
+                no_fs = true;
+                i += 1;
+            }
+            "--allow-import-dir" => {
+                if allow_import_dir.is_some() {
+                    exit_error(as_json, EXIT_ERROR, "duplicate --allow-import-dir flag");
+                }
+                let val = take_val(args, &mut i, inline, flag, "existing directory path", as_json);
+                let canon = mmcad_core::sandbox::canonicalize_existing_dir(&val, "--allow-import-dir")
+                    .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+                allow_import_dir = Some(canon);
             }
             "--json" => {
                 if inline.is_some() {
@@ -1003,6 +1040,8 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
             batch::BatchDefaults {
                 dialect,
                 strict,
+                no_fs,
+                allow_import_dir,
                 cli_unit,
                 export_scene,
                 quantize,
@@ -1043,6 +1082,8 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
             &variants,
             dialect,
             strict,
+            no_fs,
+            allow_import_dir.as_deref(),
             cli_unit,
             export_scene,
             quantize,
@@ -1062,6 +1103,12 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     scene.strict_manifold = strict && intent == VerifyIntent::Manufacture;
     scene.defer_trap_errors = true;
     scene.unit = cli_unit.unwrap_or(LengthUnit::Mm);
+    if no_fs {
+        scene.allow_fs_import = false;
+        scene.fs_disabled_reason = Some("--no-fs");
+    } else if let Some(ref root) = allow_import_dir {
+        scene.fs_import_root = Some(root.clone());
+    }
 
     let mut obs = match eval_script(&mut scene, dialect, &src) {
         Ok(o) => o,
@@ -1289,6 +1336,8 @@ fn run_variant_sweep(
     raw_variants: &[String],
     dialect: Dialect,
     strict: bool,
+    no_fs: bool,
+    allow_import_dir: Option<&Path>,
     unit: Option<LengthUnit>,
     export_scene: bool,
     quantize: bool,
@@ -1358,6 +1407,12 @@ fn run_variant_sweep(
         scene.strict_manifold = strict && intent == VerifyIntent::Manufacture;
         scene.defer_trap_errors = true;
         scene.unit = unit.unwrap_or(LengthUnit::Mm);
+        if no_fs {
+            scene.allow_fs_import = false;
+            scene.fs_disabled_reason = Some("--no-fs");
+        } else if let Some(root) = allow_import_dir {
+            scene.fs_import_root = Some(root.to_path_buf());
+        }
 
         let mut row = Map::new();
         row.insert("variant".into(), Value::String(v.raw.clone()));

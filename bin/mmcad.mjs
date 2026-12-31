@@ -9,22 +9,39 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
+import { canonicalizeExistingDir, extractScriptLoadPaths, resolveConfinedPath } from "../lib/sandbox.mjs";
 
 const VERSION = "0.4.1";
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
 const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const CLI_COMMANDS = ["eval", "render", "draw", "spec", "mcp", "version"];
 
-async function preloadReferencedAssets(session, src) {
-  const re = /(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
-  const seen = new Set();
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    const rawPath = m[1];
-    if (!rawPath || seen.has(rawPath)) continue;
-    seen.add(rawPath);
+async function preloadReferencedAssets(session, src, { noFs = false, allowImportDir = null } = {}) {
+  const blocked = new Map();
+  if (noFs) {
+    return blocked;
+  }
+  const refs = extractScriptLoadPaths(src);
+  for (const rawPath of refs) {
+    let full;
+    if (allowImportDir) {
+      try {
+        full = resolveConfinedPath(allowImportDir, rawPath, {
+          allowNonexistent: false,
+          allowCwdRelative: true,
+          rejectRootItself: true,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!err || err.code !== "ENOENT") {
+          blocked.set(rawPath, msg);
+        }
+        continue;
+      }
+    } else {
+      full = resolve(process.cwd(), rawPath);
+    }
     try {
-      const full = resolve(process.cwd(), rawPath);
       const st = await stat(full);
       if (!st.isFile() || st.size > MAX_ASSET_BYTES) continue;
       const bytes = await readFile(full);
@@ -33,6 +50,29 @@ async function preloadReferencedAssets(session, src) {
       // Leave missing/unreadable assets for Rust to emit canonical error & exit code 1.
     }
   }
+  return blocked;
+}
+
+function rewriteSandboxLoadError(msg, src, { noFs = false, blocked = null } = {}) {
+  if (noFs) {
+    const m = /filesystem import disabled in sandboxed mode; upload '([^']+)'/.exec(msg);
+    if (m) {
+      return `filesystem access disabled by --no-fs: cannot load '${m[1]}'`;
+    }
+    for (const rawPath of extractScriptLoadPaths(src)) {
+      if (msg.includes(rawPath)) {
+        return `filesystem access disabled by --no-fs: cannot load '${rawPath}'`;
+      }
+    }
+  }
+  if (blocked && blocked.size > 0) {
+    for (const [rawPath, reason] of blocked.entries()) {
+      if (msg.includes(rawPath)) {
+        return reason;
+      }
+    }
+  }
+  return msg;
 }
 
 process.stdout.on("error", (err) => {
@@ -64,11 +104,11 @@ function printHelp(asJson = false) {
   process.stdout.write(
     `mmcad ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
-      `  mmcad eval [--dialect pipe|compact] [--strict|--no-strict] [--unit mm|cm|m|in] [--variant 'k=v;...']... [--out-dir DIR] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
-      `  mmcad render [--size 512] [--view NAME] [--scene] --out preview.png [file|-]\n` +
-      `  mmcad draw [--scene] --out blueprint.svg [file|-]\n` +
+      `  mmcad eval [--dialect pipe|compact] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--unit mm|cm|m|in] [--variant 'k=v;...']... [--out-dir DIR] [--print-check] [--min-wall MM] [--max-overhang DEG] [--bed WxDxH] [--scene] [--quantize] [--json] [--out path.(glb|obj|stl|3mf|step)] [--render preview.png] [--draw blueprint.svg] [--view quad|iso|front|right|top|back|left|bottom] [file|-]\n` +
+      `  mmcad render [--no-fs] [--allow-import-dir DIR] [--size 512] [--view NAME] [--scene] --out preview.png [file|-]\n` +
+      `  mmcad draw [--no-fs] [--allow-import-dir DIR] [--scene] --out blueprint.svg [file|-]\n` +
       `  mmcad spec [<op>] [--topic NAME] [--dialect pipe|compact] [--gbnf]\n` +
-      `  mmcad mcp\n` +
+      `  mmcad mcp [--root DIR]\n` +
       `  mmcad --version\n`
   );
 }
@@ -195,6 +235,11 @@ async function main() {
   }
 
   const cmd = args[0];
+  if (cmd === "mcp") {
+    await import("./mmcad-mcp.mjs");
+    return;
+  }
+
   if (args.slice(1).some((a) => a === "-h" || a === "--help")) {
     printHelp(asJson);
     return;
@@ -206,11 +251,6 @@ async function main() {
         ? JSON.stringify({ ok: true, exit_code: 0, tool: "mmcad", version: VERSION, license: "MIT" }) + "\n"
         : `mmcad ${VERSION}\n`
     );
-    return;
-  }
-
-  if (cmd === "mcp") {
-    await import("./mmcad-mcp.mjs");
     return;
   }
 
@@ -253,6 +293,8 @@ async function main() {
 
   let dialect = "pipe";
   let strict = true;
+  let noFs = false;
+  let allowImportDir = null;
   let cliUnit = null;
   let printCheckFlag = false;
   let minWall = 0.8;
@@ -336,6 +378,23 @@ async function main() {
       strict = true;
     } else if (a === "--no-strict") {
       strict = false;
+    } else if (a === "--no-fs") {
+      noFs = true;
+    } else if (a.startsWith("--no-fs=")) {
+      exitCliError(1, "--no-fs does not take a value", asJson);
+    } else if (a === "--allow-import-dir" || a.startsWith("--allow-import-dir=")) {
+      if (allowImportDir !== null) {
+        exitCliError(1, "duplicate --allow-import-dir flag", asJson);
+      }
+      const rawDir = a.startsWith("--allow-import-dir=") ? a.slice("--allow-import-dir=".length) : args[++i];
+      if (!rawDir || !rawDir.trim()) {
+        exitCliError(1, "--allow-import-dir requires existing directory path", asJson);
+      }
+      try {
+        allowImportDir = canonicalizeExistingDir(rawDir, "--allow-import-dir");
+      } catch (err) {
+        exitCliError(1, err instanceof Error ? err.message : String(err), asJson);
+      }
     } else if (a === "--json") {
       asJson = true;
     } else {
@@ -398,8 +457,9 @@ async function main() {
     const t0 = performance.now();
     for (const vspec of variants) {
       const s = engine.createSession();
+      let blocked = null;
       try {
-        await preloadReferencedAssets(s, src);
+        blocked = await preloadReferencedAssets(s, src, { noFs, allowImportDir });
         if (cliUnit) s.setUnit(cliUnit);
         const obs = s.evalVariant(src, vspec, { strict });
         if (cliUnit) {
@@ -443,7 +503,8 @@ async function main() {
         const sizeTail = inv ? ` size=[${inv.size.map((x) => x.toFixed(2)).join(",")}]` : "";
         lines.push(`- ${vspec}: OK${inv ? ` part=${lastName} V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} B=${inv.boundary_edges} g=${inv.genus} vol=${inv.volume.toFixed(3)}${sizeTail}${openTail}` : ""}${outFile ? ` out=${outFile}` : ""}`);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const msg = rewriteSandboxLoadError(rawMsg, src, { noFs, blocked });
         const lower = msg.toLowerCase();
         const isAssert = lower.includes("assertion failed");
         const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");
@@ -477,8 +538,9 @@ async function main() {
   }
   const session = engine.createSession();
   const t0 = performance.now();
+  let blocked = null;
   try {
-    await preloadReferencedAssets(session, src);
+    blocked = await preloadReferencedAssets(session, src, { noFs, allowImportDir });
     if (cliUnit) {
       session.setUnit(cliUnit);
     }
@@ -577,7 +639,8 @@ async function main() {
       process.exit(exitCode);
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const msg = rewriteSandboxLoadError(rawMsg, src, { noFs, blocked });
     const lower = msg.toLowerCase();
     const isAssert = lower.includes("assertion failed");
     const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");
