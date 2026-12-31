@@ -275,3 +275,105 @@ fn test_issue20_eval_batch_json_toml_pathlist_and_exit_codes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_issue_6_preserve_scene_roundtrip_strict_overlap_and_errors() {
+    let dir = temp_dir("i6_preserve_scene");
+    let joint_glb = dir.join("joint_scene.glb");
+    let reloaded_glb = dir.join("reloaded.glb");
+    let preview_png = dir.join("preview.png");
+    let blueprint_svg = dir.join("blueprint.svg");
+
+    let build_src = "\
+part_a = box(10, 10, 10)
+  | mat(\"steel\", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
+  | mat_extras(finish=\"brushed\")
+  | extras(part_id=\"A\")
+part_b = box(10, 10, 10, at=(9.985, 0, 0))
+  | mat(\"copper\", color=(0.82, 0.45, 0.30), metallic=0.85, roughness=0.35)
+  | extras(part_id=\"B\")
+socket(\"mount_top\", pos=(5, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
+";
+    let build_res = run_cli(&[
+        "eval",
+        "--strict",
+        "--scene",
+        "-e",
+        build_src,
+        "--out",
+        joint_glb.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        build_res.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&build_res.stderr)
+    );
+    assert_eq!(parse_single_json(&build_res)["ok"], true);
+
+    let reload_expr = format!("load(\"{}\", preserve_scene=true)", joint_glb.to_str().unwrap());
+    let reload_res = run_cli(&[
+        "eval",
+        "--strict",
+        "--scene",
+        "-e",
+        &reload_expr,
+        "--out",
+        reloaded_glb.to_str().unwrap(),
+        "--render",
+        preview_png.to_str().unwrap(),
+        "--draw",
+        blueprint_svg.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(
+        reload_res.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&reload_res.stdout),
+        String::from_utf8_lossy(&reload_res.stderr)
+    );
+    let rj = parse_single_json(&reload_res);
+    assert_eq!(rj["ok"], true);
+    assert_eq!(rj["exit_code"], 0);
+    let parts = rj["parts"].as_object().unwrap();
+    assert_eq!(parts.len(), 2);
+    assert!(parts.contains_key("part_a") && parts.contains_key("part_b"));
+
+    let gltf = parse_glb_json(&reloaded_glb);
+    assert_eq!(gltf["materials"].as_array().unwrap().len(), 2);
+    let nodes = gltf["nodes"].as_array().unwrap();
+    let na = nodes.iter().find(|n| n["name"] == "part_a").unwrap();
+    assert_eq!(na["extras"]["part_id"], "A");
+    let nb = nodes.iter().find(|n| n["name"] == "part_b").unwrap();
+    assert_eq!(nb["extras"]["part_id"], "B");
+    let ns = nodes.iter().find(|n| n["name"] == "mount_top").unwrap();
+    assert!(ns.get("mesh").is_none());
+    assert_eq!(ns["extras"]["mmcad_socket"], true);
+    assert_eq!(ns["extras"]["tier"], 2);
+    assert_eq!(gltf["materials"][0]["extras"]["finish"], "brushed");
+
+    let png_bytes = std::fs::read(&preview_png).unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n") && png_bytes.len() > 200);
+    let svg_text = std::fs::read_to_string(&blueprint_svg).unwrap();
+    assert!(svg_text.contains("<svg") && svg_text.len() > 200);
+
+    // Exit code 1 checks in both human and --json modes
+    for bad in [
+        format!("x = load(\"{}\", preserve_scene=true)", joint_glb.to_str().unwrap()),
+        format!("load(\"{}\", preserve_scene=true) | move(1, 0, 0)", joint_glb.to_str().unwrap()),
+        "load(\"missing.stl\", preserve_scene=true)".to_string(),
+        format!("load(\"{}\", preserve_scenes=true)", joint_glb.to_str().unwrap()),
+    ] {
+        let j_out = run_cli(&["eval", "--strict", "-e", &bad, "--json"]);
+        assert_eq!(j_out.status.code(), Some(1), "bad={bad}");
+        let jj = parse_single_json(&j_out);
+        assert_eq!(jj["ok"], false);
+        assert_eq!(jj["exit_code"], 1);
+        let h_out = run_cli(&["eval", "--strict", "-e", &bad]);
+        assert_eq!(h_out.status.code(), Some(1), "human bad={bad}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

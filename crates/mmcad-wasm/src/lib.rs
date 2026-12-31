@@ -425,6 +425,38 @@ pub extern "C" fn mmcad_session_export_opts(
     })
 }
 
+/// Attach an in-memory binary asset (e.g. `.glb`, `.3mf`, `.obj`, `.stl`) to a session
+/// for zero-disk `load("name")` / `load("name", preserve_scene=true)` in WASM.
+#[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn mmcad_session_insert_asset(
+    id: u32,
+    name_ptr: *const u8,
+    name_len: usize,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> u32 {
+    let name = match unsafe { read_utf8(name_ptr, name_len) } {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => return STATE.with(|st| st.borrow_mut().set_err("asset name must not be empty")),
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    let data = if data_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data_ptr, data_len) }.to_vec()
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.get_mut(id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.insert_asset(name, data);
+        s.set_ok_str("ok")
+    })
+}
+
 /// Set the scene's modeling length unit (`mm`, `cm`, `m`, `in`).
 #[no_mangle]
 // C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.

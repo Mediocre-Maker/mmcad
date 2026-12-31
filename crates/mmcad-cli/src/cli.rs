@@ -1086,7 +1086,23 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
     }
 
     let traps = scene.take_authoring_traps();
-    let empty_parts = scene.part_names().is_empty();
+    let no_parts = scene.part_names().is_empty();
+    let out_is_png_or_svg = out_path.as_ref().is_some_and(|p| {
+        p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("svg"))
+    });
+    let empty_parts = if matches!(mode, ScriptMode::Render | ScriptMode::Draw) {
+        no_parts
+    } else {
+        no_parts
+            && !(mode == ScriptMode::Eval
+                && export_scene
+                && !scene.scene_sockets.is_empty()
+                && render_path.is_none()
+                && draw_path.is_none()
+                && !out_is_png_or_svg)
+    };
     let mut violations: Vec<DfmIssue> = Vec::new();
     for &(code, ref msg) in &traps {
         violations.push(DfmIssue {

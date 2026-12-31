@@ -684,6 +684,61 @@ socket("mount_top", pos=(0, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
     }
   }
   console.log("PASS 10/10: Issues #8 & #20 WASM spec, rot_local/pivot, standalone socket & Native == WASM parity");
+
+  // 11. Issue #6 (2A): Statement-level load("multi_part.glb", preserve_scene=true) + Native == WASM parity
+  const sceneTopic = await getSpec({ topic: "scene" });
+  assert.ok(sceneTopic.includes("preserve_scene=true"), "scene topic must document preserve_scene=true");
+  const i6Build = `
+part_a = box(10, 10, 10) | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25) | mat_extras(finish="brushed") | extras(part_id="A")
+part_b = box(10, 10, 10, at=(9.985, 0, 0)) | mat("copper", color=(0.82, 0.45, 0.30), metallic=0.85, roughness=0.35) | extras(part_id="B")
+socket("mount_top", pos=(5, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
+`;
+  const i6Glb = await exportMesh(i6Build, "glb", { strict: true, scene: true });
+  const i6GlbPath = join(tmp, "joint_scene.glb");
+  fsMod.writeFileSync(i6GlbPath, i6Glb);
+  const i6ReloadKey = 'load("joint_scene.glb", preserve_scene=true)';
+  const i6WasmObs = await evalPipe(i6ReloadKey, { strict: true, assets: { "joint_scene.glb": i6Glb } });
+  assert.equal(i6WasmObs.ok, true);
+  assert.deepEqual(Object.keys(i6WasmObs.parts).sort(), ["part_a", "part_b"]);
+
+  const i6ReloadDisk = `load("${i6GlbPath}", preserve_scene=true)`;
+  const i6CliOut = join(tmp, "i6_cli_reloaded.glb");
+  const i6CliRes = await runCliAsync(["eval", "--strict", "--scene", "--out", i6CliOut, "--json"], i6ReloadDisk);
+  assert.equal(i6CliRes.code, 0, `stderr=${i6CliRes.stderr} stdout=${i6CliRes.stdout}`);
+  const i6CliJson = JSON.parse(i6CliRes.stdout.trim());
+  assert.equal(i6CliJson.ok, true);
+  assert.deepEqual(Object.keys(i6CliJson.parts).sort(), ["part_a", "part_b"]);
+
+  if (existsSync(nativeBin)) {
+    for (const quant of [false, true]) {
+      const wBytes = await exportMesh(i6ReloadKey, "glb", {
+        strict: true,
+        scene: true,
+        quantize: quant,
+        assets: { "joint_scene.glb": i6Glb },
+      });
+      const nPath = join(tmp, quant ? "i6_nq.glb" : "i6_nr.glb");
+      const nArgs = ["eval", "--strict", "--scene", "--out", nPath];
+      if (quant) nArgs.push("--quantize");
+      execFileSync(nativeBin, nArgs, { input: i6ReloadDisk, encoding: "utf-8" });
+      const nBytes = readFileSync(nPath);
+      const hw = crypto.createHash("sha256").update(wBytes).digest("hex");
+      const hn = crypto.createHash("sha256").update(nBytes).digest("hex");
+      assert.equal(hw, hn, `Issue #6 preserve_scene parity mismatch (quant=${quant})`);
+    }
+  }
+  for (const badExpr of [
+    `x = load("${i6GlbPath}", preserve_scene=true)`,
+    `load("${i6GlbPath}", preserve_scene=true) | move(1, 0, 0)`,
+    `load("${i6GlbPath}", preserve_scenes=true)`,
+  ]) {
+    const r = await runCliAsync(["eval", "--strict", "--json"], badExpr);
+    assert.equal(r.code, 1, `expected exit 1 for ${badExpr}, got ${r.code}: ${r.stdout} ${r.stderr}`);
+    const j = JSON.parse(r.stdout.trim());
+    assert.equal(j.ok, false);
+    assert.equal(j.exit_code, 1);
+  }
+  console.log("PASS 11/11: Issue #6 preserve_scene=true WASM asset, CLI preload, Native == WASM parity & exit-code 1 guards");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

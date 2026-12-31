@@ -396,6 +396,7 @@ enum Val {
     Frame(Box<mmcad_core::nature::Frame>),
     Frames(Vec<mmcad_core::nature::Frame>),
     Field(Box<mmcad_core::nature::NoiseField>),
+    SceneLoaded,
 }
 
 /// Pre-parsed inline parametric `--variant 'k=v;...'` binding overrides.
@@ -516,6 +517,10 @@ impl Val {
         match self {
             Val::Mesh(m) => Ok((**m).clone()),
             Val::Inst(iv) => Ok((*iv.baked).clone()),
+            Val::SceneLoaded => err_msg(
+                ctx,
+                "load(..., preserve_scene=true) populates scene parts directly and cannot be piped or used as a single mesh expression",
+            ),
             _ => err_msg(ctx, "expected mesh"),
         }
     }
@@ -877,7 +882,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "on_hull" => &["az", "azimuth", "el", "elevation", "out", "offset", "center", "at", "radius", "r", "crown_volume", "top_lift"],
         "on_hull_normal" => &["az", "azimuth", "el", "elevation", "center", "at", "radius", "r", "crown_volume", "top_lift"],
         "text3d" | "text" => &["text", "size", "h", "height", "depth", "d", "t", "rot", "rotate", "at", "center", "z0"],
-        "load" | "import" => &["path", "file", "yup", "rot", "rotate", "at", "center", "z0"],
+        "load" | "import" => &["path", "file", "yup", "preserve_scene", "rot", "rotate", "at", "center", "z0"],
         "intent" => &["part", "note", "kind", "with", "target"],
         // 6 Procedural Nature Principles
         "noise" | "fbm" | "ridged" | "strata" => &["freq", "scale", "octaves", "warp", "lacunarity", "gain", "seed", "at"],
@@ -1009,6 +1014,8 @@ struct Parser<'a> {
     pending_overrides: Vec<String>,
     last_witness: Option<([f64; 3], String)>,
     last_cmp: Option<String>,
+    in_bare_stmt_root: bool,
+    can_preserve_scene_here: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1229,13 +1236,16 @@ impl<'a> Parser<'a> {
     fn eval_span(&mut self, start: usize, end: usize) -> Result<Val, String> {
         let saved_pos = self.pos;
         let saved_end = self.end;
+        let saved_bare = self.in_bare_stmt_root;
         self.pos = start;
         self.end = end;
+        self.in_bare_stmt_root = false;
         let res = self.parse_expr();
         let final_pos = self.pos;
         let err_span = self.span();
         self.pos = saved_pos;
         self.end = saved_end;
+        self.in_bare_stmt_root = saved_bare;
         let val = res?;
         if final_pos != end {
             return err_fmt(
@@ -1471,6 +1481,7 @@ impl<'a> Parser<'a> {
 
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_stmt(&mut self) -> Result<(), String> {
+        self.in_bare_stmt_root = false;
         if let Tok::Ident(name) = self.peek().clone() {
             if name == "def" {
                 return self.parse_def();
@@ -1541,6 +1552,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 let val = self.parse_expr()?;
+                if matches!(val, Val::SceneLoaded) {
+                    return Err(format!(
+                        "line {stmt_line}: load(..., preserve_scene=true) populates scene parts directly and cannot be assigned to '{name}'"
+                    ));
+                }
                 if name.starts_with('_') {
                     // Local `_`-prefixed binding: keep in evaluation scope only, excluded from scene.parts
                     let val = match val {
@@ -1631,9 +1647,12 @@ impl<'a> Parser<'a> {
                 self.line()
             ));
         }
+        self.in_bare_stmt_root = true;
         let val = self.parse_expr()?;
+        self.in_bare_stmt_root = false;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
         match val {
+            Val::SceneLoaded => {}
             Val::Mesh(m) => {
                 if self.scene.part_names().is_empty() {
                     self.scene
@@ -1681,6 +1700,7 @@ impl<'a> Parser<'a> {
     fn parse_assert(&mut self) -> Result<(), String> {
         let line = self.line();
         self.bump(); // 'assert'
+        self.in_bare_stmt_root = false;
         self.last_witness = None;
         self.last_cmp = None;
         let mut label: Option<String> = None;
@@ -1977,11 +1997,13 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Val, String> {
         self.enter()?;
         let res = if matches!(self.peek(), Tok::Minus) {
+            self.in_bare_stmt_root = false;
             let op_ctx = &Ctx::bare(self.span());
             self.bump();
             let v = self.parse_unary()?;
             Ok(Val::Num(check_finite(-v.as_num(op_ctx)?, op_ctx)?))
         } else if matches!(self.peek(), Tok::Plus) {
+            self.in_bare_stmt_root = false;
             let op_ctx = &Ctx::bare(self.span());
             self.bump();
             let v = self.parse_unary()?;
@@ -2050,6 +2072,7 @@ impl<'a> Parser<'a> {
             Tok::Num(n) => Ok(Val::Num(n)),
             Tok::Str(s) => Ok(Val::Str(s)),
             Tok::LParen => {
+                self.in_bare_stmt_root = false;
                 if matches!(self.peek(), Tok::RParen) {
                     self.bump();
                     return Ok(Val::List(Vec::new()));
@@ -2072,6 +2095,7 @@ impl<'a> Parser<'a> {
                 }
             }
             Tok::LBracket => {
+                self.in_bare_stmt_root = false;
                 if matches!(self.peek(), Tok::RBracket) {
                     self.bump();
                     return Ok(Val::List(Vec::new()));
@@ -2197,8 +2221,16 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
+                    let was_stmt_root = self.in_bare_stmt_root;
+                    self.in_bare_stmt_root = false;
                     let (pos_args, kw_args) = self.parse_call_args()?;
-                    return self.eval_call(&id, pos_args, kw_args, sp);
+                    let prev_can = self.can_preserve_scene_here;
+                    self.can_preserve_scene_here = was_stmt_root
+                        && self.local_frames.is_empty()
+                        && matches!(self.peek(), Tok::Newline | Tok::Eof);
+                    let call_res = self.eval_call(&id, pos_args, kw_args, sp);
+                    self.can_preserve_scene_here = prev_can;
+                    return call_res;
                 }
                 match id.as_str() {
                     "true" | "True" => Ok(Val::Bool(true)),
@@ -3337,6 +3369,48 @@ impl<'a> Parser<'a> {
                 let yup = ac.pick(1, &["yup"])?
                     .map(|v| v.as_bool(ctx))
                     .transpose()?;
+                let preserve_scene = ac.kw(&["preserve_scene"])?
+                    .map(|v| v.as_bool(ctx))
+                    .transpose()?
+                    .unwrap_or(false);
+                if preserve_scene {
+                    if !self.can_preserve_scene_here {
+                        return err_msg(
+                            ctx,
+                            "load(..., preserve_scene=true) is a top-level scene statement and cannot be assigned, piped, or used in an expression (omit preserve_scene=true for single-mesh load)",
+                        );
+                    }
+                    if kw.contains_key("rot")
+                        || kw.contains_key("rotate")
+                        || kw.contains_key("at")
+                        || kw.contains_key("center")
+                        || kw.contains_key("z0")
+                    {
+                        return err_msg(
+                            ctx,
+                            "load(..., preserve_scene=true) preserves per-node scene transforms and cannot be combined with at=/rot=/z0=",
+                        );
+                    }
+                    let (loaded_parts, loaded_sockets) =
+                        map_err_ctx(self.scene.load_asset_scene_with_opts(path_or_key, yup), ctx)?;
+                    for pname in loaded_parts {
+                        if let Ok(m) = self.scene.get_part(&pname) {
+                            self.globals.insert(pname, Val::Mesh(Arc::clone(m)));
+                        }
+                    }
+                    for sname in loaded_sockets {
+                        if let Ok(idx) = self
+                            .scene
+                            .scene_sockets
+                            .binary_search_by(|(k, _)| k.as_str().cmp(sname.as_str()))
+                        {
+                            let (ref k, ref sock) = self.scene.scene_sockets[idx];
+                            self.globals
+                                .insert(k.clone(), Val::Socket(k.clone(), sock.clone()));
+                        }
+                    }
+                    return Ok(Val::SceneLoaded);
+                }
                 map_err_ctx(self.scene.load_asset_mesh_with_opts(path_or_key, yup), ctx)?
             }
             "hull" | "branches" | "tufts" => self.eval_nature_mesh_call(name, &pos, &kw, op_id, ctx)?,
@@ -3403,6 +3477,12 @@ impl<'a> Parser<'a> {
         sp: Span,
     ) -> Result<Val, String> {
         let ctx = &Ctx::pipe(sp, op_name);
+        if matches!(cur, Val::SceneLoaded) {
+            return err_msg(
+                ctx,
+                "load(..., preserve_scene=true) populates scene parts directly and cannot be piped or used as a single mesh expression",
+            );
+        }
         let ac = &Args { pos: &pos, kw: &kw, ctx };
         if let Some(allowed) = allowed_pipe_kwargs(op_name) {
             check_allowed_kwargs(&kw, allowed, ctx)?;
@@ -6008,6 +6088,8 @@ pub fn parse_variant_spec(spec: &str) -> Result<ParsedVariant, String> {
             pending_overrides: Vec::new(),
             last_witness: None,
             last_cmp: None,
+            in_bare_stmt_root: false,
+            can_preserve_scene_here: false,
         };
         let val = p
             .parse_expr()
@@ -6063,6 +6145,8 @@ fn eval_pipe_inner(
         pending_overrides,
         last_witness: None,
         last_cmp: None,
+        in_bare_stmt_root: false,
+        can_preserve_scene_here: false,
     };
     p.run()
 }

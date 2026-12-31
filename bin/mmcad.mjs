@@ -5,14 +5,35 @@
  */
 
 import { createReadStream } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, extname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
 
 const VERSION = "0.4.1";
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
+const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const CLI_COMMANDS = ["eval", "render", "draw", "spec", "mcp", "version"];
+
+async function preloadReferencedAssets(session, src) {
+  const re = /(?:load|import)\s*\(\s*(?:(?:path|file)\s*=\s*)?["']([^"']+)["']/g;
+  const seen = new Set();
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    const rawPath = m[1];
+    if (!rawPath || seen.has(rawPath)) continue;
+    seen.add(rawPath);
+    try {
+      const full = resolve(process.cwd(), rawPath);
+      const st = await stat(full);
+      if (!st.isFile() || st.size > MAX_ASSET_BYTES) continue;
+      const bytes = await readFile(full);
+      session.insertAsset(rawPath, bytes);
+    } catch {
+      // Leave missing/unreadable assets for Rust to emit canonical error & exit code 1.
+    }
+  }
+}
 
 process.stdout.on("error", (err) => {
   if (err && err.code === "EPIPE") process.exit(0);
@@ -378,6 +399,7 @@ async function main() {
     for (const vspec of variants) {
       const s = engine.createSession();
       try {
+        await preloadReferencedAssets(s, src);
         if (cliUnit) s.setUnit(cliUnit);
         const obs = s.evalVariant(src, vspec, { strict });
         if (cliUnit) {
@@ -456,6 +478,7 @@ async function main() {
   const session = engine.createSession();
   const t0 = performance.now();
   try {
+    await preloadReferencedAssets(session, src);
     if (cliUnit) {
       session.setUnit(cliUnit);
     }

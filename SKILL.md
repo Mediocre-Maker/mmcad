@@ -85,14 +85,14 @@ EOF
 | `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Spherical-to-ellipsoid surface point helper (`Z`-up, `-Y` front at `az=0°`, `+X` right at `az=+90°`, `+Y` back at `az=±180°`, `+Z` crown at `el=+90°`, `el` in `-90..90°`; `crown_volume`/`top_lift` ramp smoothly via cubic smoothstep over `el=20..70°`) |
 | `on_hull_normal(az, el, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` | Analytic unit outward normal matching `on_hull` (accounts for `crown_volume` and `top_lift` slopes) |
 | `text3d("TEXT", height=0.3, depth=0.08)` | Watertight 3D extruded vector text |
-| `load("path.glb\|obj\|stl")` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key in `mmcad-server`) |
+| `load("path.glb\|obj\|stl", yup=, preserve_scene=false)` | Import existing `.glb`, `.obj`, or `.stl` mesh (or uploaded asset key). Top-level statement `load("multi_part.glb", preserve_scene=true)` preserves glTF node boundaries, transforms, sanitized names, PBR materials, node/material extras, and empty socket nodes into `Scene::parts` and `Scene::scene_sockets` |
 
 ### Operations & Selectors
 - **Booleans:** `add(b, at=)`, `cut(b, at=, tag=)` (tags removed surfaces `"hole"` + custom tag), `intersect(b)` — `at=[...]` runs fast batch CSG.
 - **Assertions & Scene Graph:**
   - `assert <expr> [, "label"]` — native parametric checks with operators `== != < <= > >=` (exit code `2` CLI / `isError: true` MCP with witness coords `(x, y, z)`)
   - `clearance(a, b)` (signed gap/flush/penetration), `connected(target="scene")`, `grounded(target="scene", z=0, tol=1e-3)`, `wall_around_hole(part, selector="", at=)`
-  - `pivot(x, y, z)`, `socket(name, at=, rot=)` / `marker(...)`, standalone `socket("name", pos=, rot=)` (root empty glTF transform node), `extras(k=v, ...)`, `mat_extras(k=v, ...)` preserved across `inst()` and `--quantize` `.glb` (always physical meters: `1 mm = 0.001 m`, `units(m)` = `1.0x`); `component(...)` nests sub-assemblies accurately
+  - `pivot(x, y, z)`, `socket(name, at=, rot=)` / `marker(...)`, standalone `socket("name", pos=, rot=)` (root empty glTF transform node), `extras(k=v, ...)`, `mat_extras(k=v, ...)` preserved across `inst()` and `--quantize` `.glb` (always physical meters: `1 mm = 0.001 m`, `units(m)` = `1.0x`); `component(...)` nests sub-assemblies accurately; top-level `load("multi_part.glb", preserve_scene=true)` round-trips multi-part assemblies and sockets without flattening (expression/pipe use exits `1`)
 - **Features:**
   - `bevel(edges, w, segs=1, angle=)` — semantic selectors: `vertical`, `top_rim`, `bottom_rim`, `outer_rim`, `sharp`, `all` (`angle` in `10..=80` deg).
   - `crease(angle=35, weighted=true)` | `smooth(angle=35)` | `flat()` — dihedral smoothing groups & hard-edge split `NORMAL`s in GLB.

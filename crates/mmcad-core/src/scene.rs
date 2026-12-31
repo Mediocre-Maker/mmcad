@@ -241,6 +241,81 @@ impl Scene {
         self.load_asset_mesh_with_opts(path_or_key, None)
     }
 
+    /// Load a multi-node `.glb` asset while preserving per-node boundaries, transforms,
+    /// sanitized/disambiguated names, PBR materials, `node.extras`, `material.extras`,
+    /// and empty socket nodes into `self.parts` and `self.scene_sockets`.
+    #[cfg_attr(not(target_arch = "wasm32"), cold)]
+    #[inline(never)]
+    pub fn load_asset_scene_with_opts(
+        &mut self,
+        path_or_key: &str,
+        yup: Option<bool>,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        if let Some(ext) = Path::new(path_or_key).extension().and_then(|s| s.to_str()) {
+            if !ext.eq_ignore_ascii_case("glb") {
+                return Err(format!(
+                    "load(preserve_scene=true) requires a .glb scene asset (got '.{ext}')"
+                ));
+            }
+        }
+        let bytes = if let Some((_, b)) = self.assets.iter().find(|(k, _)| k == path_or_key) {
+            b.clone()
+        } else {
+            if !self.allow_fs_import {
+                return Err(format!(
+                    "filesystem import disabled in sandboxed mode; upload '{path_or_key}' in request assets"
+                ));
+            }
+            crate::import::read_file_bounded(
+                Path::new(path_or_key),
+                crate::import::MAX_IMPORT_BYTES,
+                "mesh file",
+            )?
+        };
+        let imported = crate::import::read_glb_scene_bytes_with_opts(&bytes, yup)?;
+        let factor = LengthUnit::M.to_mm() / self.unit.to_mm();
+        let scale_needed = factor.is_finite() && (factor - 1.0).abs() > 1e-12;
+
+        let mut used: std::collections::BTreeSet<String> = self.parts.keys().cloned().collect();
+        for (k, _) in &self.scene_sockets {
+            used.insert(k.clone());
+        }
+        let disambiguate = |base: &str, used: &mut std::collections::BTreeSet<String>| -> String {
+            if used.insert(base.to_string()) {
+                return base.to_string();
+            }
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{base}_{n}");
+                if used.insert(cand.clone()) {
+                    return cand;
+                }
+                n += 1;
+            }
+        };
+
+        let mut loaded_parts = Vec::with_capacity(imported.parts.len());
+        for (base_name, mut mesh) in imported.parts {
+            if scale_needed {
+                mesh.scale(Vec3::splat(factor));
+            }
+            let name = disambiguate(&base_name, &mut used);
+            self.set_part(name.clone(), mesh).map_err(|e| e.to_string())?;
+            loaded_parts.push(name);
+        }
+        let mut loaded_sockets = Vec::with_capacity(imported.sockets.len());
+        for (base_sname, mut sock) in imported.sockets {
+            if scale_needed {
+                sock.position = sock.position * factor;
+            }
+            let sname = disambiguate(&base_sname, &mut used);
+            self.set_scene_socket(sname.clone(), sock)
+                .map_err(|e| e.to_string())?;
+            loaded_sockets.push(sname);
+        }
+        Ok((loaded_parts, loaded_sockets))
+    }
+
     pub fn push_note(&mut self, note: impl Into<String>) {
         self.query_notes.push(note.into());
     }

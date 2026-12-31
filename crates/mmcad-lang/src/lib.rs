@@ -178,7 +178,7 @@ const SYMBOL_SPECS: &[(&str, &str)] = &[
     ("decimate|lod", "part | decimate(ratio=0.5, strict=true, preserve_creases=true, preserve_uv=true) — QEM LOD."),
     ("remesh", "part | remesh(voxel_size=0.08) — Surface Nets manifold remesh."),
     ("bisect", "part | bisect(normal=(0,0,1), offset=0, clear_inner=false) — exact plane cut + cap."),
-    ("load|import", "load(\"path.glb|3mf|obj|stl\", yup=) — import external mesh scaled into scene unit."),
+    ("load|import", "load(\"path.glb|3mf|obj|stl\", yup=, preserve_scene=false) — import external mesh scaled into scene unit. Top-level statement `load(\"multi_part.glb\", preserve_scene=true)` preserves node boundaries, transforms, sanitized names, PBR materials, node/material extras, and empty socket nodes into Scene::parts and Scene::scene_sockets."),
     ("move|translate", "part | move(x, y, z) — translate by vector."),
     ("rot|rotate", "part | rot(rx, ry, rz, pivot=\"center\"|(px,py,pz)) — rotate by Euler degrees (default world origin (0,0,0))."),
     ("rot_local", "part | rot_local(rx, ry, rz) — rotate by Euler degrees around part authored pivot or bbox center."),
@@ -290,11 +290,11 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Mmcad-Pipe // Remesh, Bisect & Import:\n\
              - `remesh(voxel_size=0.08)` — pure-Rust Surface Nets voxel remesh (heals dirty/multi-shell meshes to watertight)\n\
              - `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — exact watertight half-space plane cut + planar cap\n\
-             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or in-memory asset key)"
+             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or in-memory asset key); top-level statement `load(\"multi_part.glb\", preserve_scene=true)` preserves per-node scene parts, PBR materials, extras, and empty socket nodes"
         ),
         "scene" => Ok(
             "Mmcad-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\
-             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes in physical meters (`1 mm = 0.001 m`, `units(m)` = `1.0x`), rejecting non-finite `f32` values prior to serialization. Use `_`-prefixed locals or `del(\"name\")` (quoted string required) to exclude intermediate helpers; standalone `socket(\"name\", pos=(...), rot=(...))` emits root empty glTF transform nodes. `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v,...)`, and `mat_extras(k=v,...)` are preserved across `inst()` and `--quantize`; `component(...)` nests sub-assemblies accurately.\n\
+             - `--scene` / MCP `export(..., scene=true)` exports all public parts (excluding `_`-locals) as separate glTF 2.0 nodes in physical meters (`1 mm = 0.001 m`, `units(m)` = `1.0x`), rejecting non-finite `f32` values prior to serialization. Use `_`-prefixed locals or `del(\"name\")` (quoted string required) to exclude intermediate helpers; standalone `socket(\"name\", pos=(...), rot=(...))` emits root empty glTF transform nodes. `pivot(x,y,z)`, `socket(name, at=, rot=)`, `extras(k=v,...)`, and `mat_extras(k=v,...)` are preserved across `inst()` and `--quantize`; `component(...)` nests sub-assemblies accurately. Top-level statement `load(\"multi_part.glb\", preserve_scene=true)` reloads node boundaries, transforms, sanitized/disambiguated names, PBR materials (`sRGB<->linear`, `material.extras`), `node.extras`, and empty socket nodes into `Scene::parts` and `Scene::scene_sockets` (expression/pipe use fails with exit `1`).\n\
              - `--view <quad|iso|front|right|top|back|left|bottom>` selects single-view or 2x2 studio PNG framing (isometric PNG matches SVG `ISOMETRIC 3/4` orientation).\n\
              - `mat(name, color=(r,g,b)|(r,g,b,a), alpha=, faces=, ...)` and `color(r,g,b)` expect sRGB `[0..1]` values; `.glb` export converts RGB to linear glTF 2.0 `baseColorFactor` (IEC 61966-2-1), emits `alphaMode: BLEND` when `alpha < 1`, deduplicates identical materials across scene parts, and warns + deterministically disambiguates (`name_2`, ...) on conflicting same-name parameters. `material_slot(name, faces=)` (alias `slot`) splits glTF `primitives[]` deterministically in `BTreeMap` order without clobbering PBR values."
         ),
@@ -995,5 +995,267 @@ del("removed_sock")
         let gltf_only: serde_json::Value = serde_json::from_slice(&glb_only[20..20 + jlen]).unwrap();
         assert!(gltf_only.get("meshes").is_none() && gltf_only.get("buffers").is_none());
         assert_eq!(gltf_only["nodes"][0]["name"], "anchor");
+    }
+
+    fn make_raw_glb(gltf: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(gltf).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut bin_padded = bin.to_vec();
+        while bin_padded.len() % 4 != 0 {
+            bin_padded.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + if bin_padded.is_empty() { 0 } else { 8 + bin_padded.len() };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        out.extend_from_slice(&json_bytes);
+        if !bin_padded.is_empty() {
+            out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+            out.extend_from_slice(&bin_padded);
+        }
+        out
+    }
+
+    #[test]
+    fn test_issue_6_load_preserve_scene_roundtrip() {
+        let src = r#"
+housing = box(20, 12, 6, at=(10, -4, 3))
+  | rot(0, 0, 30, pivot="center")
+  | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.88, roughness=0.24)
+  | mat_extras(finish="brushed", tier=1)
+  | extras(part_no="H-100", tags=["cnc", 2])
+  | socket("bolt_a", at=(4, 2, 1), rot=(0, 0, 45))
+lid = box(18, 10, 2, at=(10, -4, 7))
+  | mat("seal", color=(0.82, 0.22, 0.18), metallic=0.05, roughness=0.65)
+  | mat_extras(finish="matte")
+  | extras(part_no="L-200")
+socket("mount_top", pos=(5, -3, 12), rot=(15, 25, 35)) | extras(tier=2, role="anchor")
+"#;
+        let mut orig = Scene::new();
+        orig.strict_manifold = true;
+        let obs_orig = eval_script(&mut orig, Dialect::Pipe, src).unwrap();
+        assert!(obs_orig.ok, "orig={}", obs_orig.text);
+
+        for quant in [false, true] {
+            let (glb, _) = orig
+                .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, quant)
+                .unwrap();
+
+            let mut reloaded = Scene::new();
+            reloaded.strict_manifold = true;
+            reloaded.insert_asset("multi_part.glb", glb);
+            let obs = eval_script(
+                &mut reloaded,
+                Dialect::Pipe,
+                "load(\"multi_part.glb\", preserve_scene=true)",
+            )
+            .unwrap();
+            assert!(obs.ok, "quant={quant} obs={}", obs.text);
+            assert_eq!(reloaded.part_names(), vec!["housing", "lid"]);
+
+            let h_orig = orig.get_part("housing").unwrap();
+            let h_rel = reloaded.get_part("housing").unwrap();
+            let vol_orig = h_orig.signed_volume();
+            let vol_rel = h_rel.signed_volume();
+            let vol_tol = if quant { 0.2 } else { 1e-2 };
+            assert!(
+                (vol_orig - vol_rel).abs() < vol_tol,
+                "quant={quant} orig={vol_orig} rel={vol_rel}"
+            );
+            let h_c0 = h_orig.aabb().center();
+            let h_c1 = h_rel.aabb().center();
+            assert!((h_c0 - h_c1).len() < 1e-3, "quant={quant} orig={h_c0:?} rel={h_c1:?}");
+
+            assert_eq!(h_rel.materials.len(), 1);
+            let h_mat = &h_rel.materials[0];
+            assert_eq!(h_mat.name, "steel");
+            assert!((h_mat.color[0] - 0.55).abs() < 2e-3, "h_mat={h_mat:?}");
+            assert!((h_mat.color[1] - 0.68).abs() < 2e-3, "h_mat={h_mat:?}");
+            assert!((h_mat.color[2] - 0.85).abs() < 2e-3, "h_mat={h_mat:?}");
+            assert!((h_mat.metallic - 0.88).abs() < 1e-3);
+            assert!((h_mat.roughness - 0.24).abs() < 1e-3);
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&h_mat.extras, "finish"),
+                Some(&mmcad_core::mesh::ExtraVal::Str("brushed".into()))
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&h_rel.node_extras, "part_no"),
+                Some(&mmcad_core::mesh::ExtraVal::Str("H-100".into()))
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&h_rel.node_extras, "tags"),
+                Some(&mmcad_core::mesh::ExtraVal::Arr(vec![
+                    mmcad_core::mesh::ExtraVal::Str("cnc".into()),
+                    mmcad_core::mesh::ExtraVal::Num(2.0),
+                ]))
+            );
+            assert_eq!(h_rel.sockets.len(), 1);
+            assert_eq!(h_rel.sockets[0].0, "bolt_a");
+            let bolt_orig = &h_orig.sockets[0].1;
+            let bolt_rel = &h_rel.sockets[0].1;
+            assert!(
+                (bolt_rel.position - bolt_orig.position).len() < 1e-3,
+                "quant={quant} orig={:?} rel={:?}",
+                bolt_orig.position,
+                bolt_rel.position
+            );
+            assert!(
+                (bolt_rel.rotation_deg - bolt_orig.rotation_deg).len() < 1e-2,
+                "quant={quant} orig={:?} rel={:?}",
+                bolt_orig.rotation_deg,
+                bolt_rel.rotation_deg
+            );
+
+            let l_rel = reloaded.get_part("lid").unwrap();
+            assert_eq!(l_rel.materials[0].name, "seal");
+            assert!((l_rel.materials[0].color[0] - 0.82).abs() < 2e-3);
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&l_rel.materials[0].extras, "finish"),
+                Some(&mmcad_core::mesh::ExtraVal::Str("matte".into()))
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&l_rel.node_extras, "part_no"),
+                Some(&mmcad_core::mesh::ExtraVal::Str("L-200".into()))
+            );
+
+            assert_eq!(reloaded.scene_sockets.len(), 1);
+            let (ref sname, ref sock) = reloaded.scene_sockets[0];
+            assert_eq!(sname, "mount_top");
+            assert!((sock.position - mmcad_core::math::Vec3::new(5.0, -3.0, 12.0)).len() < 1e-3);
+            assert!(
+                (sock.rotation_deg - mmcad_core::math::Vec3::new(15.0, 25.0, 35.0)).len() < 1e-2,
+                "quant={quant} got={:?}",
+                sock.rotation_deg
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&sock.extras, "mmcad_socket"),
+                None,
+                "internal mmcad_socket marker should be stripped on reload"
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&sock.extras, "tier"),
+                Some(&mmcad_core::mesh::ExtraVal::Num(2.0))
+            );
+            assert_eq!(
+                mmcad_core::mesh::extras_get(&sock.extras, "role"),
+                Some(&mmcad_core::mesh::ExtraVal::Str("anchor".into()))
+            );
+
+            // Re-export --scene GLB and render composited PNG preview
+            let (re_glb, _) = reloaded
+                .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, quant)
+                .unwrap();
+            let jlen = u32::from_le_bytes([re_glb[12], re_glb[13], re_glb[14], re_glb[15]]) as usize;
+            let gltf: serde_json::Value = serde_json::from_slice(&re_glb[20..20 + jlen]).unwrap();
+            assert_eq!(gltf["materials"].as_array().unwrap().len(), 2);
+            assert_eq!(gltf["nodes"].as_array().unwrap().len(), 4); // housing, bolt_a, lid, mount_top
+            let png = reloaded
+                .render_scene_preview_bytes(128, mmcad_core::RenderView::Iso)
+                .unwrap();
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() > 200);
+        }
+
+        // Verify node-name sanitization (_-prefix, punctuation) & duplicate disambiguation
+        let (base_glb, _) = orig
+            .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, false)
+            .unwrap();
+        let jlen = u32::from_le_bytes([base_glb[12], base_glb[13], base_glb[14], base_glb[15]]) as usize;
+        let mut gltf: serde_json::Value = serde_json::from_slice(&base_glb[20..20 + jlen]).unwrap();
+        let bin = &base_glb[20 + jlen + 8..];
+        gltf["nodes"][0]["name"] = serde_json::json!("_hidden_node");
+        gltf["nodes"][2]["name"] = serde_json::json!("Housing-Top.001");
+        let n_dup = serde_json::json!({"name": "Housing-Top.001", "mesh": 1, "translation": [0.02, 0.0, 0.0]});
+        let dup_idx = gltf["nodes"].as_array().unwrap().len();
+        gltf["nodes"].as_array_mut().unwrap().push(n_dup);
+        gltf["scenes"][0]["nodes"].as_array_mut().unwrap().push(serde_json::json!(dup_idx));
+        let mutated_glb = make_raw_glb(&gltf, bin);
+        let mut s_mut = Scene::new();
+        s_mut.strict_manifold = true;
+        s_mut.insert_asset("names.glb", mutated_glb);
+        eval_script(&mut s_mut, Dialect::Pipe, "load(\"names.glb\", preserve_scene=true)").unwrap();
+        assert_eq!(s_mut.part_names(), vec!["hidden_node", "Housing_Top_001", "Housing_Top_001_2"]);
+    }
+
+    #[test]
+    fn test_issue_6_load_preserve_scene_strict_joint_overlap() {
+        let mut orig = Scene::new();
+        orig.strict_manifold = true;
+        eval_script(
+            &mut orig,
+            Dialect::Pipe,
+            "part_a = box(10, 10, 10)\npart_b = box(10, 10, 10, at=(9.985, 0, 0))\n",
+        )
+        .unwrap();
+        let (glb, _) = orig
+            .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, false)
+            .unwrap();
+
+        // Flat single-solid load under --strict still catches overlapping multi-shell mesh
+        let mut s_flat = Scene::new();
+        s_flat.strict_manifold = true;
+        s_flat.insert_asset("joint.glb", glb.clone());
+        let flat_err = eval_script(&mut s_flat, Dialect::Pipe, "x = load(\"joint.glb\")").unwrap_err();
+        assert!(flat_err.contains("overlap"), "flat_err={flat_err}");
+
+        // Preserved multi-part scene load passes --strict cleanly and exposes both parts to queries
+        let mut s_pres = Scene::new();
+        s_pres.strict_manifold = true;
+        s_pres.insert_asset("joint.glb", glb);
+        let obs = eval_script(
+            &mut s_pres,
+            Dialect::Pipe,
+            "load(\"joint.glb\", preserve_scene=true)\nassert clearance(part_a, part_b) < 0\n",
+        )
+        .unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(s_pres.part_names(), vec!["part_a", "part_b"]);
+    }
+
+    #[test]
+    fn test_issue_6_load_preserve_scene_errors_and_backcompat() {
+        let mut orig = Scene::new();
+        eval_script(&mut orig, Dialect::Pipe, "a = box(4, 4, 4)\nb = box(4, 4, 4, at=(10, 0, 0))\n").unwrap();
+        let (glb, _) = orig
+            .export_scene_glb_with_opts(true, mmcad_core::LengthUnit::Mm, false)
+            .unwrap();
+
+        // Backward-compatible flat Val::Mesh load (omitted and explicit preserve_scene=false)
+        let mut s_ok = Scene::new();
+        s_ok.strict_manifold = true;
+        s_ok.insert_asset("pair.glb", glb.clone());
+        let obs = eval_script(
+            &mut s_ok,
+            Dialect::Pipe,
+            "m1 = load(\"pair.glb\")\nm2 = load(\"pair.glb\", preserve_scene=false) | move(0, 0, 20)\n",
+        )
+        .unwrap();
+        assert!(obs.ok, "obs={}", obs.text);
+        assert_eq!(s_ok.part_names(), vec!["m1", "m2"]);
+
+        for (label, bad_script, needle) in [
+            ("assign", "x = load(\"pair.glb\", preserve_scene=true)", "top-level scene statement"),
+            ("private_assign", "_x = load(\"pair.glb\", preserve_scene=true)", "top-level scene statement"),
+            ("pipe", "load(\"pair.glb\", preserve_scene=true) | move(1, 0, 0)", "top-level scene statement"),
+            ("multiline_pipe", "load(\"pair.glb\", preserve_scene=true)\n  | move(1, 0, 0)", "top-level scene statement"),
+            ("list_expr", "[load(\"pair.glb\", preserve_scene=true)]", "top-level scene statement"),
+            ("macro_body", "def bad() = load(\"pair.glb\", preserve_scene=true)\nbad()", "top-level scene statement"),
+            ("non_glb", "load(\"part.stl\", preserve_scene=true)", "requires a .glb"),
+            ("unknown_kw", "load(\"pair.glb\", preserve_scenes=true)", "did you mean 'preserve_scene'"),
+        ] {
+            let mut s = Scene::new();
+            s.strict_manifold = true;
+            s.insert_asset("pair.glb", glb.clone());
+            eval_script(&mut s, Dialect::Pipe, "keep = box(2, 2, 2)").unwrap();
+            let err = eval_script(&mut s, Dialect::Pipe, bad_script)
+                .expect_err(&format!("{label} should fail"));
+            assert!(err.contains(needle), "{label}: expected '{needle}' in '{err}'");
+            assert_eq!(s.part_names(), vec!["keep"], "{label}: failed eval must roll back scene");
+        }
     }
 }

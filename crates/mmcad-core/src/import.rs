@@ -473,10 +473,173 @@ fn count_glb_split_edges(tri_verts: &[usize], tri_nrms: &[f32], tri_has_nrm: &[u
     split_cnt
 }
 
-/// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
+/// Preserved multi-node scene imported from a glTF 2.0 binary `.glb` asset.
+pub struct ImportedGlbScene {
+    pub parts: Vec<(String, PolyMesh)>,
+    pub sockets: Vec<(String, crate::mesh::SocketAnchor)>,
+}
+
+fn json_to_extra_val(v: &Value) -> Option<crate::mesh::ExtraVal> {
+    match v {
+        Value::Null => Some(crate::mesh::ExtraVal::Null),
+        Value::Bool(b) => Some(crate::mesh::ExtraVal::Bool(*b)),
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite() && (*f as f32).is_finite())
+            .map(|f| crate::mesh::ExtraVal::Num(crate::det_math::canon_f64(f))),
+        Value::String(s) => Some(crate::mesh::ExtraVal::Str(s.clone())),
+        Value::Array(arr) => Some(crate::mesh::ExtraVal::Arr(
+            arr.iter().filter_map(json_to_extra_val).collect(),
+        )),
+        Value::Object(_) => None,
+    }
+}
+
+fn json_obj_to_extras_map(v: Option<&Value>, skip_mmcad_socket: bool) -> crate::mesh::ExtrasMap {
+    let mut out = crate::mesh::ExtrasMap::new();
+    let Some(obj) = v.and_then(|x| x.as_object()) else {
+        return out;
+    };
+    for (k, val) in obj {
+        if skip_mmcad_socket && k == "mmcad_socket" {
+            continue;
+        }
+        if let Some(ev) = json_to_extra_val(val) {
+            crate::mesh::extras_insert(&mut out, k.clone(), ev);
+        }
+    }
+    out
+}
+
+fn sanitize_scene_node_name(raw: &str, fallback_prefix: &str) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    let mut last_us = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            if ch == '_' {
+                if !last_us {
+                    clean.push('_');
+                    last_us = true;
+                }
+            } else {
+                clean.push(ch);
+                last_us = false;
+            }
+        } else if !last_us {
+            clean.push('_');
+            last_us = true;
+        }
+    }
+    let trimmed = clean.trim_matches('_');
+    if trimmed.is_empty() {
+        return fallback_prefix.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let starts_digit = trimmed.as_bytes()[0].is_ascii_digit();
+    let is_kw = matches!(
+        trimmed,
+        "def"
+            | "assert"
+            | "for"
+            | "in"
+            | "all"
+            | "true"
+            | "True"
+            | "false"
+            | "False"
+            | "none"
+            | "None"
+            | "pi"
+            | "PI"
+    ) || matches!(lower.as_str(), "inf" | "infinity" | "nan");
+    if starts_digit || is_kw {
+        format!("{fallback_prefix}_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn disambiguate_socket_name(base: &str, existing: &crate::mesh::SocketMap) -> String {
+    if existing.binary_search_by(|(k, _)| k.as_str().cmp(base)).is_err() {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base}_{n}");
+        if existing
+            .binary_search_by(|(k, _)| k.as_str().cmp(cand.as_str()))
+            .is_err()
+        {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn mat3_mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut o = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            o[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    o
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+fn extract_world_zup_euler_deg(world_m: &[[f64; 4]; 4], convert_yup: bool) -> Vec3 {
+    const Z_TO_Y: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]];
+    const Y_TO_Z: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]];
+    let mut r_raw = [[0.0f64; 3]; 3];
+    for c in 0..3 {
+        let x = world_m[0][c];
+        let y = world_m[1][c];
+        let z = world_m[2][c];
+        let len = (x * x + y * y + z * z).sqrt();
+        if len > 1e-12 {
+            r_raw[0][c] = x / len;
+            r_raw[1][c] = y / len;
+            r_raw[2][c] = z / len;
+        } else {
+            r_raw[c][c] = 1.0;
+        }
+    }
+    let det = r_raw[0][0] * (r_raw[1][1] * r_raw[2][2] - r_raw[1][2] * r_raw[2][1])
+        - r_raw[0][1] * (r_raw[1][0] * r_raw[2][2] - r_raw[1][2] * r_raw[2][0])
+        + r_raw[0][2] * (r_raw[1][0] * r_raw[2][1] - r_raw[1][1] * r_raw[2][0]);
+    if det < 0.0 {
+        for r in &mut r_raw {
+            r[0] = -r[0];
+        }
+    }
+    let r_z = if convert_yup {
+        mat3_mul(Y_TO_Z, mat3_mul(r_raw, Z_TO_Y))
+    } else {
+        r_raw
+    };
+    let sin_y = (-r_z[2][0]).clamp(-1.0, 1.0);
+    let ry = crate::det_math::asin(sin_y);
+    let cos_y = crate::det_math::hypot(r_z[0][0], r_z[1][0]);
+    let (rx, rz) = if cos_y > 1e-6 {
+        (
+            crate::det_math::atan2(r_z[2][1], r_z[2][2]),
+            crate::det_math::atan2(r_z[1][0], r_z[0][0]),
+        )
+    } else if sin_y >= 0.0 {
+        (crate::det_math::atan2(r_z[0][1], r_z[1][1]), 0.0)
+    } else {
+        (crate::det_math::atan2(-r_z[0][1], r_z[1][1]), 0.0)
+    };
+    let snap = |rad: f64| {
+        let d = crate::det_math::to_degrees(rad);
+        if d.abs() < 1e-11 { 0.0 } else { crate::det_math::canon_f64(d) }
+    };
+    Vec3::new(snap(rx), snap(ry), snap(rz))
+}
+
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
 #[inline(never)]
-pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
+fn parse_glb_root(bytes: &[u8], yup_override: Option<bool>) -> Result<(Value, Option<&[u8]>, bool), String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
     }
@@ -527,7 +690,6 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
             }
         }
     }
-    let bin = bin_slice.ok_or("GLB missing BIN chunk")?;
 
     // Determine whether to convert glTF Y-up -> Mmcad Z-up: (x, y, z) -> (x, -z, y).
     // Standard glTF 2.0 is strictly Y-up; legacy mmcad-core 0.2/0.4 GLBs without `asset.extras.mmcad_yup`
@@ -549,7 +711,260 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
             .unwrap_or("");
         !(gen.starts_with("mmcad-core 0.2") || gen.starts_with("mmcad-core 0.4"))
     };
+    Ok((gltf, bin_slice, convert_yup))
+}
 
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+fn append_glb_mesh_primitives(
+    out: &mut PolyMesh,
+    mat_map: &mut HashMap<usize, u16>,
+    mobj: &Value,
+    world_m: &[[f64; 4]; 4],
+    convert_yup: bool,
+    accessors: &[Value],
+    buffer_views: &[Value],
+    mats_arr: Option<&Vec<Value>>,
+    bin: &[u8],
+    #[cfg(not(target_arch = "wasm32"))] is_mmcad_gen: bool,
+    #[cfg(not(target_arch = "wasm32"))] has_textures: bool,
+    #[cfg(not(target_arch = "wasm32"))] tri_verts: &mut Vec<usize>,
+    #[cfg(not(target_arch = "wasm32"))] tri_nrms: &mut Vec<f32>,
+    #[cfg(not(target_arch = "wasm32"))] tri_has_nrm: &mut Vec<u8>,
+) -> Result<(), String> {
+    let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    let flip_winding = mat4_det3(world_m) < 0.0;
+    // Scope vertex welding per leaf mesh instance so touching components never fuse.
+    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    for prim in prims {
+        // Mode defaults to 4 (TRIANGLES)
+        let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+        if mode != 4 {
+            continue;
+        }
+        let Some(pos_acc_i) = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let pos_acc = accessors.get(pos_acc_i as usize).ok_or("GLB POSITION accessor OOB")?;
+        let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
+        let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
+        let pos_count = pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let pos_ctype = pos_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
+        let pos_norm = pos_acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
+        let pos_elem_sz = match pos_ctype {
+            5120 | 5121 => 3usize,
+            5122 | 5123 => 6usize,
+            5126 => 12usize,
+            other => return Err(format!("GLB unsupported POSITION componentType {other}")),
+        };
+        let pos_off = pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+            + pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let pos_stride = pos_bv
+            .get("byteStride")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(pos_elem_sz as u64) as usize;
+        if pos_stride < pos_elem_sz || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + pos_elem_sz > bin.len() {
+            return Err("GLB POSITION buffer slice out of bounds".into());
+        }
+
+        let comp_step = match pos_ctype {
+            5120 | 5121 => 1usize,
+            5122 | 5123 => 2usize,
+            _ => 4usize,
+        };
+
+        let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
+        for i in 0..pos_count {
+            let p_off = pos_off + i * pos_stride;
+            let x = decode_glb_comp(bin, p_off, pos_ctype, pos_norm);
+            let y = decode_glb_comp(bin, p_off + comp_step, pos_ctype, pos_norm);
+            let z = decode_glb_comp(bin, p_off + 2 * comp_step, pos_ctype, pos_norm);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                return Err("GLB contains non-finite vertex".into());
+            }
+            let wp_raw = mat4_transform_pt(world_m, Vec3::new(x, y, z));
+            let wp = if convert_yup {
+                Vec3::new(wp_raw.x, -wp_raw.z, wp_raw.y)
+            } else {
+                wp_raw
+            };
+            let vi = *weld.entry(weld_key(wp)).or_insert_with(|| out.add_vert(wp));
+            local_v.push(vi);
+        }
+
+        // Optional PBR material
+        let mat_slot: Option<u16> = prim
+            .get("material")
+            .and_then(|v| v.as_u64())
+            .map(|mi| mi as usize)
+            .and_then(|mi| {
+                if let Some(&slot) = mat_map.get(&mi) {
+                    return Some(slot);
+                }
+                let mval = mats_arr?.get(mi)?;
+                let pbr = mval.get("pbrMetallicRoughness");
+                let col = pbr
+                    .and_then(|p| p.get("baseColorFactor"))
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() >= 3)
+                    .map(|a| {
+                        crate::export::linear_rgba_to_srgb([
+                            a[0].as_f64().unwrap_or(0.7) as f32,
+                            a[1].as_f64().unwrap_or(0.7) as f32,
+                            a[2].as_f64().unwrap_or(0.7) as f32,
+                            a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                        ])
+                    })
+                    .unwrap_or([0.72, 0.75, 0.80, 1.0]);
+                let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
+                let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
+                let extras = json_obj_to_extras_map(mval.get("extras"), false);
+                let slot = out.materials.len() as u16;
+                out.materials.push(Material {
+                    name,
+                    color: col,
+                    metallic,
+                    roughness,
+                    shader: None,
+                    extras,
+                });
+                mat_map.insert(mi, slot);
+                Some(slot)
+            });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let attrs = prim.get("attributes").unwrap();
+        #[cfg(not(target_arch = "wasm32"))]
+        let raw_uvs = read_glb_vec_attr(attrs, "TEXCOORD_0", 2, accessors, buffer_views, bin, pos_count);
+        #[cfg(not(target_arch = "wasm32"))]
+        let raw_nrms = read_glb_vec_attr(attrs, "NORMAL", 3, accessors, buffer_views, bin, pos_count);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut raw_ixs: Vec<usize> = Vec::new();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let keep_uvs = match &raw_uvs {
+            None => false,
+            Some(_) if !is_mmcad_gen || has_textures => true,
+            Some(uvs) => {
+                // Reject synthetic fallback triplanar_uv(p, n) on untextured mmcad-core GLBs
+                !(0..pos_count).all(|k| {
+                    let p = out.verts[local_v[k]];
+                    let tol = 5e-4 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
+                    let (u, v) = (uvs[k * 2], uvs[k * 2 + 1]);
+                    ((u - p.x).abs() < tol && (v - p.y).abs() < tol)
+                        || ((u - p.y).abs() < tol && (v - p.z).abs() < tol)
+                        || ((u - p.x).abs() < tol && (v - p.z).abs() < tol)
+                })
+            }
+        };
+
+        // Read triangle indices (or non-indexed triples)
+        let indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
+            let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
+            let idx_bv_i = idx_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB indices missing bufferView")? as usize;
+            let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
+            let count = idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let ctype = idx_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5123);
+            let ioff = idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
+                + idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let elem_sz = match ctype {
+                5121 => 1usize,
+                5123 => 2usize,
+                5125 => 4usize,
+                other => return Err(format!("GLB unsupported index componentType {other}")),
+            };
+            let istride = idx_bv
+                .get("byteStride")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(elem_sz as u64) as usize;
+            if istride < elem_sz || count == 0 || ioff + (count - 1) * istride + elem_sz > bin.len() {
+                return Err("GLB indices buffer out of bounds".into());
+            }
+            let mut v = Vec::with_capacity(count);
+            #[cfg(not(target_arch = "wasm32"))]
+            raw_ixs.reserve(count);
+            for i in 0..count {
+                let o = ioff + i * istride;
+                let ix = match ctype {
+                    5121 => bin[o] as usize,
+                    5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as usize,
+                    5125 => u32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]) as usize,
+                    _ => 0,
+                };
+                if ix >= local_v.len() {
+                    return Err("GLB index exceeds POSITION count".into());
+                }
+                v.push(local_v[ix]);
+                #[cfg(not(target_arch = "wasm32"))]
+                raw_ixs.push(ix);
+            }
+            v
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            raw_ixs.extend(0..local_v.len());
+            local_v
+        };
+
+        for (ti, tri) in indices.chunks_exact(3).enumerate() {
+            let _ = ti;
+            if out.faces.len() >= MAX_IMPORT_FACES {
+                return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+            }
+            if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
+                let ordered = if flip_winding {
+                    [tri[0], tri[2], tri[1]]
+                } else {
+                    [tri[0], tri[1], tri[2]]
+                };
+                let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
+                if let Some(slot) = mat_slot {
+                    out.faces[fi].mat_id = slot;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let r0 = raw_ixs[ti * 3];
+                    let r1 = raw_ixs[ti * 3 + 1];
+                    let r2 = raw_ixs[ti * 3 + 2];
+                    let r_ord = if flip_winding { [r0, r2, r1] } else { [r0, r1, r2] };
+                    if keep_uvs {
+                        if let Some(ref uvs) = raw_uvs {
+                            for &r in &r_ord {
+                                out.faces[fi].uvs.push([uvs[r * 2] as f32, uvs[r * 2 + 1] as f32]);
+                            }
+                        }
+                    }
+                    tri_verts.extend_from_slice(&[ordered[0], ordered[1], ordered[2], r_ord[0], r_ord[1], r_ord[2]]);
+                    if let Some(ref ns) = raw_nrms {
+                        for &r in &r_ord {
+                            let v = Vec3::new(ns[r * 3], ns[r * 3 + 1], ns[r * 3 + 2]).normalized();
+                            tri_nrms.push(v.x as f32);
+                            tri_nrms.push(v.y as f32);
+                            tri_nrms.push(v.z as f32);
+                        }
+                        tri_has_nrm.push(1);
+                    } else {
+                        tri_nrms.resize(tri_nrms.len() + 9, 0.0);
+                        tri_has_nrm.push(0);
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = indices;
+    }
+    Ok(())
+}
+
+/// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
+    let (gltf, bin_opt, convert_yup) = parse_glb_root(bytes, yup_override)?;
+    let bin = bin_opt.ok_or("GLB missing BIN chunk")?;
     let accessors = gltf.get("accessors").and_then(|v| v.as_array()).ok_or("GLB missing accessors")?;
     let buffer_views = gltf.get("bufferViews").and_then(|v| v.as_array()).ok_or("GLB missing bufferViews")?;
     let meshes_arr = gltf.get("meshes").and_then(|v| v.as_array()).ok_or("GLB missing meshes")?;
@@ -640,226 +1055,27 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
 
     for (mesh_idx, world_m) in mesh_instances {
         let Some(mobj) = meshes_arr.get(mesh_idx) else { continue };
-        let Some(prims) = mobj.get("primitives").and_then(|v| v.as_array()) else { continue };
-        let flip_winding = mat4_det3(&world_m) < 0.0;
-        // Scope vertex welding per leaf mesh instance so touching components never fuse.
-        let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
-        for prim in prims {
-            // Mode defaults to 4 (TRIANGLES)
-            let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
-            if mode != 4 {
-                continue;
-            }
-            let Some(pos_acc_i) = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let pos_acc = accessors.get(pos_acc_i as usize).ok_or("GLB POSITION accessor OOB")?;
-            let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
-            let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
-            let pos_count = pos_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_ctype = pos_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5126);
-            let pos_norm = pos_acc.get("normalized").and_then(|v| v.as_bool()).unwrap_or(false);
-            let pos_elem_sz = match pos_ctype {
-                5120 | 5121 => 3usize,
-                5122 | 5123 => 6usize,
-                5126 => 12usize,
-                other => return Err(format!("GLB unsupported POSITION componentType {other}")),
-            };
-            let pos_off = pos_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                + pos_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let pos_stride = pos_bv
-                .get("byteStride")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(pos_elem_sz as u64) as usize;
-            if pos_stride < pos_elem_sz || pos_count == 0 || pos_off + (pos_count - 1) * pos_stride + pos_elem_sz > bin.len() {
-                return Err("GLB POSITION buffer slice out of bounds".into());
-            }
-
-            let comp_step = match pos_ctype {
-                5120 | 5121 => 1usize,
-                5122 | 5123 => 2usize,
-                _ => 4usize,
-            };
-
-            let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
-            for i in 0..pos_count {
-                let p_off = pos_off + i * pos_stride;
-                let x = decode_glb_comp(bin, p_off, pos_ctype, pos_norm);
-                let y = decode_glb_comp(bin, p_off + comp_step, pos_ctype, pos_norm);
-                let z = decode_glb_comp(bin, p_off + 2 * comp_step, pos_ctype, pos_norm);
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    return Err("GLB contains non-finite vertex".into());
-                }
-                let wp_raw = mat4_transform_pt(&world_m, Vec3::new(x, y, z));
-                let wp = if convert_yup {
-                    Vec3::new(wp_raw.x, -wp_raw.z, wp_raw.y)
-                } else {
-                    wp_raw
-                };
-                let vi = *weld.entry(weld_key(wp)).or_insert_with(|| out.add_vert(wp));
-                local_v.push(vi);
-            }
-
-            // Optional PBR material
-            let mat_slot: Option<u16> = prim
-                .get("material")
-                .and_then(|v| v.as_u64())
-                .map(|mi| mi as usize)
-                .and_then(|mi| {
-                    if let Some(&slot) = mat_map.get(&mi) {
-                        return Some(slot);
-                    }
-                    let mval = mats_arr?.get(mi)?;
-                    let pbr = mval.get("pbrMetallicRoughness");
-                    let col = pbr
-                        .and_then(|p| p.get("baseColorFactor"))
-                        .and_then(|v| v.as_array())
-                        .filter(|a| a.len() >= 3)
-                        .map(|a| {
-                            crate::export::linear_rgba_to_srgb([
-                                a[0].as_f64().unwrap_or(0.7) as f32,
-                                a[1].as_f64().unwrap_or(0.7) as f32,
-                                a[2].as_f64().unwrap_or(0.7) as f32,
-                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-                            ])
-                        })
-                        .unwrap_or([0.72, 0.75, 0.80, 1.0]);
-                    let metallic = pbr.and_then(|p| p.get("metallicFactor")).and_then(|v| v.as_f64()).unwrap_or(0.1) as f32;
-                    let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-                    let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
-                    let slot = out.materials.len() as u16;
-                    out.materials.push(Material {
-                        name,
-                        color: col,
-                        metallic,
-                        roughness,
-                        shader: None,
-                        extras: Vec::new(),
-                    });
-                    mat_map.insert(mi, slot);
-                    Some(slot)
-                });
-
+        append_glb_mesh_primitives(
+            &mut out,
+            &mut mat_map,
+            mobj,
+            &world_m,
+            convert_yup,
+            accessors,
+            buffer_views,
+            mats_arr,
+            bin,
             #[cfg(not(target_arch = "wasm32"))]
-            let attrs = prim.get("attributes").unwrap();
+            is_mmcad_gen,
             #[cfg(not(target_arch = "wasm32"))]
-            let raw_uvs = read_glb_vec_attr(attrs, "TEXCOORD_0", 2, accessors, buffer_views, bin, pos_count);
+            has_textures,
             #[cfg(not(target_arch = "wasm32"))]
-            let raw_nrms = read_glb_vec_attr(attrs, "NORMAL", 3, accessors, buffer_views, bin, pos_count);
+            &mut tri_verts,
             #[cfg(not(target_arch = "wasm32"))]
-            let mut raw_ixs: Vec<usize> = Vec::new();
-
+            &mut tri_nrms,
             #[cfg(not(target_arch = "wasm32"))]
-            let keep_uvs = match &raw_uvs {
-                None => false,
-                Some(_) if !is_mmcad_gen || has_textures => true,
-                Some(uvs) => {
-                    // Reject synthetic fallback triplanar_uv(p, n) on untextured mmcad-core GLBs
-                    !(0..pos_count).all(|k| {
-                        let p = out.verts[local_v[k]];
-                        let tol = 5e-4 * p.x.abs().max(p.y.abs()).max(p.z.abs()).max(1.0);
-                        let (u, v) = (uvs[k * 2], uvs[k * 2 + 1]);
-                        ((u - p.x).abs() < tol && (v - p.y).abs() < tol)
-                            || ((u - p.y).abs() < tol && (v - p.z).abs() < tol)
-                            || ((u - p.x).abs() < tol && (v - p.z).abs() < tol)
-                    })
-                }
-            };
-
-            // Read triangle indices (or non-indexed triples)
-            let indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
-                let idx_acc = accessors.get(idx_acc_i as usize).ok_or("GLB indices accessor OOB")?;
-                let idx_bv_i = idx_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB indices missing bufferView")? as usize;
-                let idx_bv = buffer_views.get(idx_bv_i).ok_or("GLB indices bufferView OOB")?;
-                let count = idx_acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let ctype = idx_acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(5123);
-                let ioff = idx_bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize
-                    + idx_acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let elem_sz = match ctype {
-                    5121 => 1usize,
-                    5123 => 2usize,
-                    5125 => 4usize,
-                    other => return Err(format!("GLB unsupported index componentType {other}")),
-                };
-                let istride = idx_bv
-                    .get("byteStride")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(elem_sz as u64) as usize;
-                if istride < elem_sz || count == 0 || ioff + (count - 1) * istride + elem_sz > bin.len() {
-                    return Err("GLB indices buffer out of bounds".into());
-                }
-                let mut v = Vec::with_capacity(count);
-                #[cfg(not(target_arch = "wasm32"))]
-                raw_ixs.reserve(count);
-                for i in 0..count {
-                    let o = ioff + i * istride;
-                    let ix = match ctype {
-                        5121 => bin[o] as usize,
-                        5123 => u16::from_le_bytes([bin[o], bin[o + 1]]) as usize,
-                        5125 => u32::from_le_bytes([bin[o], bin[o + 1], bin[o + 2], bin[o + 3]]) as usize,
-                        _ => 0,
-                    };
-                    if ix >= local_v.len() {
-                        return Err("GLB index exceeds POSITION count".into());
-                    }
-                    v.push(local_v[ix]);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    raw_ixs.push(ix);
-                }
-                v
-            } else {
-                #[cfg(not(target_arch = "wasm32"))]
-                raw_ixs.extend(0..local_v.len());
-                local_v
-            };
-
-            for (ti, tri) in indices.chunks_exact(3).enumerate() {
-                let _ = ti;
-                if out.faces.len() >= MAX_IMPORT_FACES {
-                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
-                }
-                if tri[0] != tri[1] && tri[1] != tri[2] && tri[2] != tri[0] {
-                    let ordered = if flip_winding {
-                        [tri[0], tri[2], tri[1]]
-                    } else {
-                        [tri[0], tri[1], tri[2]]
-                    };
-                    let fi = out.add_face(SmallVec::from_slice(&ordered), 0, Some("imported"));
-                    if let Some(slot) = mat_slot {
-                        out.faces[fi].mat_id = slot;
-                    }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let r0 = raw_ixs[ti * 3];
-                        let r1 = raw_ixs[ti * 3 + 1];
-                        let r2 = raw_ixs[ti * 3 + 2];
-                        let r_ord = if flip_winding { [r0, r2, r1] } else { [r0, r1, r2] };
-                        if keep_uvs {
-                            if let Some(ref uvs) = raw_uvs {
-                                for &r in &r_ord {
-                                    out.faces[fi].uvs.push([uvs[r * 2] as f32, uvs[r * 2 + 1] as f32]);
-                                }
-                            }
-                        }
-                        tri_verts.extend_from_slice(&[ordered[0], ordered[1], ordered[2], r_ord[0], r_ord[1], r_ord[2]]);
-                        if let Some(ref ns) = raw_nrms {
-                            for &r in &r_ord {
-                                let v = Vec3::new(ns[r * 3], ns[r * 3 + 1], ns[r * 3 + 2]).normalized();
-                                tri_nrms.push(v.x as f32);
-                                tri_nrms.push(v.y as f32);
-                                tri_nrms.push(v.z as f32);
-                            }
-                            tri_has_nrm.push(1);
-                        } else {
-                            tri_nrms.resize(tri_nrms.len() + 9, 0.0);
-                            tri_has_nrm.push(0);
-                        }
-                    }
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = indices;
-        }
+            &mut tri_has_nrm,
+        )?;
     }
 
     if out.faces.is_empty() {
@@ -871,6 +1087,250 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
     }
     ensure_outward_winding_if_closed(&mut out);
     Ok(out)
+}
+
+/// Import a glTF 2.0 binary `.glb` scene preserving per-node mesh boundaries, transforms,
+/// sanitized names, PBR materials, `node.extras`, `material.extras`, and empty socket nodes.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn read_glb_scene_bytes_with_opts(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+) -> Result<ImportedGlbScene, String> {
+    let (gltf, bin_opt, convert_yup) = parse_glb_root(bytes, yup_override)?;
+    let accessors = gltf.get("accessors").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let buffer_views = gltf.get("bufferViews").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let meshes_arr = gltf.get("meshes").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let mats_arr = gltf.get("materials").and_then(|v| v.as_array());
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_mmcad_gen = gltf
+        .get("asset")
+        .and_then(|a| a.get("generator"))
+        .and_then(|g| g.as_str())
+        .is_some_and(|g| g.starts_with("mmcad-core"));
+    #[cfg(not(target_arch = "wasm32"))]
+    let has_textures = gltf
+        .get("textures")
+        .and_then(|t| t.as_array())
+        .is_some_and(|a| !a.is_empty());
+
+    let mut parts: Vec<(String, PolyMesh)> = Vec::new();
+    let mut sockets: Vec<(String, crate::mesh::SocketAnchor)> = Vec::new();
+    let mut total_faces = 0usize;
+
+    if let Some(nodes) = gltf.get("nodes").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        let mut stack: Vec<(usize, [[f64; 4]; 4], usize, Option<usize>)> = Vec::new();
+        let active_scene_idx = gltf.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        if let Some(root_nodes) = gltf
+            .get("scenes")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(active_scene_idx).or_else(|| arr.first()))
+            .and_then(|sc| sc.get("nodes"))
+            .and_then(|v| v.as_array())
+        {
+            for rn in root_nodes.iter().rev() {
+                if let Some(ri) = rn.as_u64().map(|x| x as usize) {
+                    if ri < nodes.len() {
+                        stack.push((ri, mat4_identity(), 0, None));
+                    }
+                }
+            }
+        }
+        if stack.is_empty() {
+            let mut has_parent = vec![false; nodes.len()];
+            for n in nodes {
+                if let Some(ch) = n.get("children").and_then(|v| v.as_array()) {
+                    for c in ch {
+                        if let Some(ci) = c.as_u64().map(|x| x as usize) {
+                            if ci < has_parent.len() {
+                                has_parent[ci] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            for (i, &hp) in has_parent.iter().enumerate().rev() {
+                if !hp {
+                    stack.push((i, mat4_identity(), 0, None));
+                }
+            }
+        }
+
+        let mut visited = vec![false; nodes.len()];
+        while let Some((ni, parent_m, depth, parent_part_idx)) = stack.pop() {
+            if depth > 64 || ni >= nodes.len() || visited[ni] {
+                continue;
+            }
+            visited[ni] = true;
+            let node = &nodes[ni];
+            let world_m = mat4_mul(&parent_m, &node_local_matrix(node));
+            let next_parent = if let Some(mi) = node.get("mesh").and_then(|v| v.as_u64()).map(|x| x as usize) {
+                let bin = bin_opt.ok_or("GLB missing BIN chunk")?;
+                let mobj = meshes_arr.get(mi).ok_or("GLB node mesh index out of bounds")?;
+                let mut part_mesh = PolyMesh::new();
+                let mut mat_map: HashMap<usize, u16> = HashMap::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut tri_verts: Vec<usize> = Vec::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut tri_nrms: Vec<f32> = Vec::new();
+                #[cfg(not(target_arch = "wasm32"))]
+                let mut tri_has_nrm: Vec<u8> = Vec::new();
+                append_glb_mesh_primitives(
+                    &mut part_mesh,
+                    &mut mat_map,
+                    mobj,
+                    &world_m,
+                    convert_yup,
+                    accessors,
+                    buffer_views,
+                    mats_arr,
+                    bin,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    is_mmcad_gen,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    has_textures,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut tri_verts,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut tri_nrms,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    &mut tri_has_nrm,
+                )?;
+                total_faces += part_mesh.faces.len();
+                if total_faces > MAX_IMPORT_FACES {
+                    return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+                }
+                if !part_mesh.faces.is_empty() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        part_mesh.imported_split_edges =
+                            count_glb_split_edges(&tri_verts, &tri_nrms, &tri_has_nrm);
+                    }
+                    part_mesh.node_extras = json_obj_to_extras_map(node.get("extras"), true);
+                    ensure_outward_winding_if_closed(&mut part_mesh);
+                    let raw_name = node
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            mobj.get("name")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .unwrap_or("part");
+                    let clean_name = sanitize_scene_node_name(raw_name, "part");
+                    let pidx = parts.len();
+                    parts.push((clean_name, part_mesh));
+                    Some(pidx)
+                } else {
+                    None
+                }
+            } else {
+                let has_children = node
+                    .get("children")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+                let is_mmcad_socket = node
+                    .get("extras")
+                    .and_then(|e| e.get("mmcad_socket"))
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
+                let is_camera = node.get("camera").is_some();
+                if !is_camera && (is_mmcad_socket || !has_children) {
+                    let wp_raw = mat4_transform_pt(&world_m, Vec3::ZERO);
+                    let position = if convert_yup {
+                        Vec3::new(wp_raw.x, -wp_raw.z, wp_raw.y)
+                    } else {
+                        wp_raw
+                    };
+                    let rotation_deg = extract_world_zup_euler_deg(&world_m, convert_yup);
+                    let extras = json_obj_to_extras_map(node.get("extras"), true);
+                    let raw_sname = node
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("socket");
+                    let clean_sname = sanitize_scene_node_name(raw_sname, "socket");
+                    let anchor = crate::mesh::SocketAnchor {
+                        position,
+                        rotation_deg,
+                        extras,
+                    };
+                    if let Some(pidx) = parent_part_idx.filter(|_| !has_children) {
+                        let sname = disambiguate_socket_name(&clean_sname, &parts[pidx].1.sockets);
+                        crate::mesh::sockets_insert(&mut parts[pidx].1.sockets, sname, anchor);
+                    } else {
+                        sockets.push((clean_sname, anchor));
+                    }
+                }
+                None
+            };
+            if let Some(ch) = node.get("children").and_then(|v| v.as_array()) {
+                for c in ch.iter().rev() {
+                    if let Some(ci) = c.as_u64() {
+                        stack.push((ci as usize, world_m, depth + 1, next_parent));
+                    }
+                }
+            }
+        }
+    } else if !meshes_arr.is_empty() {
+        let bin = bin_opt.ok_or("GLB missing BIN chunk")?;
+        for mobj in meshes_arr {
+            let mut part_mesh = PolyMesh::new();
+            let mut mat_map: HashMap<usize, u16> = HashMap::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut tri_verts: Vec<usize> = Vec::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut tri_nrms: Vec<f32> = Vec::new();
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut tri_has_nrm: Vec<u8> = Vec::new();
+            append_glb_mesh_primitives(
+                &mut part_mesh,
+                &mut mat_map,
+                mobj,
+                &mat4_identity(),
+                convert_yup,
+                accessors,
+                buffer_views,
+                mats_arr,
+                bin,
+                #[cfg(not(target_arch = "wasm32"))]
+                is_mmcad_gen,
+                #[cfg(not(target_arch = "wasm32"))]
+                has_textures,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut tri_verts,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut tri_nrms,
+                #[cfg(not(target_arch = "wasm32"))]
+                &mut tri_has_nrm,
+            )?;
+            total_faces += part_mesh.faces.len();
+            if total_faces > MAX_IMPORT_FACES {
+                return Err(format!("GLB exceeds max face budget ({MAX_IMPORT_FACES})"));
+            }
+            if !part_mesh.faces.is_empty() {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    part_mesh.imported_split_edges =
+                        count_glb_split_edges(&tri_verts, &tri_nrms, &tri_has_nrm);
+                }
+                ensure_outward_winding_if_closed(&mut part_mesh);
+                let raw_name = mobj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("part");
+                let clean_name = sanitize_scene_node_name(raw_name, "part");
+                parts.push((clean_name, part_mesh));
+            }
+        }
+    }
+
+    if parts.is_empty() && sockets.is_empty() {
+        return Err("GLB contained no triangle meshes or transform sockets".into());
+    }
+    Ok(ImportedGlbScene { parts, sockets })
 }
 
 // --- Pure-Rust RFC 1951 DEFLATE + ZIP + 3MF XML importer (0 external crates) ---
