@@ -199,7 +199,7 @@ Under `--json`, `mmcad` always emits **exactly one valid JSON object to `stdout`
 
 #### Opt-in: `mmcad compare`
 
-Compares a `.glb` with a reference `.glb` as region maps from several orthographic cameras, and reports outline, region-boundary and width errors per view, with limits and waivers (exit `2` on failure). It is a cargo feature that is off by default, so default binaries and the npm package do not contain it:
+Compares a `.glb` with a reference `.glb`, or with colour-coded label pictures, as region maps from several orthographic cameras, and reports outline, region-boundary, position and width errors per view, with limits and waivers (exit `2` on failure). Morph weights and visibility may depend on the view angle, and a sweep over a full turn finds the steps at which something jumps. It is a cargo feature that is off by default, so default binaries and the npm package do not contain it:
 
 ```bash
 cargo build --release -p mmcad-cli --features compare

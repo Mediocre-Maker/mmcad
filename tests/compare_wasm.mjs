@@ -69,7 +69,39 @@ cap = sphere(8.6) | scale(1, 1.15, 1.25) | cut(box(40, 40, 40, z0=-40) | rot(18,
     assert.equal(w.mmcad_result_is_err(), 0);
     assert.ok(result().equals(readFileSync(join(dir, `${name}.png`))), `overlay ${name} differs`);
   }
-  console.log(`PASS compare: Native == WASM (JSON ${json.length} bytes, 4 overlays)`);
+
+  // Label pictures instead of the reference, a part hidden by yaw, and a sweep.
+  const more = JSON.parse(views);
+  Object.assign(more, {
+    measure: 0.02,
+    frame: { center: [0, 0, 0], height: 0.03 },
+    colors: { empty: ["#ffffff"], hair: ["#332211"], skin: ["#ddbb99"], other: ["#000000"] },
+  });
+  writeFileSync(join(dir, "views.json"), JSON.stringify(more));
+  const drawn = run("compare", join(dir, "ref.glb"), "--ref", join(dir, "ref.glb"), "--views", join(dir, "views.json"), "--labels", join(dir, "shown"), "--json");
+  assert.equal(drawn.status, 0, drawn.stdout);
+  more.views.forEach((v) => (v.ref = `shown/${v.name}.png`));
+  more.hidden = [{ parts: ["*"], from: 200, to: 230 }];
+  more.sweep = { size: 200, step: 2 };
+  writeFileSync(join(dir, "views.json"), JSON.stringify(more));
+  const pictured = run("compare", join(dir, "model.glb"), "--views", join(dir, "views.json"), "--json");
+  assert.equal(pictured.status, 0, pictured.stdout + pictured.stderr);
+  assert.equal(JSON.parse(pictured.stdout).sweep.jumps.length, 2);
+  for (const v of more.views) {
+    w.mmcad_compare_picture(...put(v.ref), ...put(readFileSync(join(dir, v.ref))));
+    assert.equal(w.mmcad_result_is_err(), 0);
+  }
+  const job = [readFileSync(join(dir, "model.glb")), "", JSON.stringify(more), ""].map((x) => (x.length ? put(x) : [0, 0]));
+  w.mmcad_compare(...job.flat());
+  const again = result().toString("utf8");
+  assert.equal(w.mmcad_result_is_err(), 0, again);
+  assert.equal(again, pictured.stdout.trim());
+  // The pictures were for that call only.
+  w.mmcad_compare(...job.flat());
+  assert.equal(w.mmcad_result_is_err(), 1);
+  assert.match(result().toString("utf8"), /was not given/);
+
+  console.log(`PASS compare: Native == WASM (JSON ${json.length} and ${again.length} bytes, 4 overlays, 4 pictures, a sweep)`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

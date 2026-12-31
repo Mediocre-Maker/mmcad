@@ -129,3 +129,51 @@ pub fn head_glb(lift: f64) -> Vec<u8> {
     mmcad_lang::eval_script(&mut scene, mmcad_lang::Dialect::Pipe, &head(lift)).unwrap();
     scene.export_scene_glb_with_opts(true, scene.unit, false).unwrap().0
 }
+
+/// A PNG written by hand: `pixel` gives the samples of one pixel, and every row uses `filter`.
+/// Below 8 bits there is one sample per pixel.
+pub fn png(kind: u8, depth: usize, w: usize, h: usize, chunks: &[(&[u8; 4], &[u8])], filter: u8, pixel: impl Fn(usize, usize) -> Vec<u8>) -> Vec<u8> {
+    let bpp = (pixel(0, 0).len() * depth).div_ceil(8);
+    let (mut raw, mut above) = (Vec::new(), Vec::new());
+    for y in 0..h {
+        let samples: Vec<u8> = (0..w).flat_map(|x| pixel(x, y)).collect();
+        let row: Vec<u8> = match depth {
+            8 => samples,
+            _ => samples.chunks(8 / depth).map(|c| (0..8 / depth).fold(0, |b, i| b << depth | c.get(i).unwrap_or(&0))).collect(),
+        };
+        above.resize(row.len(), 0);
+        raw.push(filter);
+        for (i, &v) in row.iter().enumerate() {
+            let before = |r: &[u8]| if i < bpp { 0 } else { r[i - bpp] as i32 };
+            let (a, b, c) = (before(&row), above[i] as i32, before(&above));
+            let nearest = [a, b, c].into_iter().min_by_key(|n| (a + b - c - n).abs()).unwrap();
+            raw.push(v.wrapping_sub([0, a, b, (a + b) / 2, nearest][filter as usize] as u8));
+        }
+        above = row;
+    }
+    // zlib with stored blocks.
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.chunks(60_000).count();
+    for (i, block) in raw.chunks(60_000).enumerate() {
+        zlib.push(u8::from(i + 1 == blocks));
+        zlib.extend((block.len() as u16).to_le_bytes());
+        zlib.extend((!(block.len() as u16)).to_le_bytes());
+        zlib.extend(block);
+    }
+    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &v| ((a + v as u32) % 65521, (b + (a + v as u32) % 65521) % 65521));
+    zlib.extend((b << 16 | a).to_be_bytes());
+    let head = [&(w as u32).to_be_bytes()[..], &(h as u32).to_be_bytes(), &[depth as u8, kind, 0, 0, 0]].concat();
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let all = [(b"IHDR", &head[..])].into_iter().chain(chunks.iter().copied()).chain([(b"IDAT", &zlib[..]), (b"IEND", &[])]);
+    for (name, body) in all {
+        out.extend((body.len() as u32).to_be_bytes());
+        out.extend(name);
+        out.extend(body);
+        out.extend([0; 4]);
+    }
+    out
+}
+
+pub fn rgb_png(w: usize, h: usize, colour: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {
+    png(2, 8, w, h, &[], 0, |x, y| colour(x, y).to_vec())
+}

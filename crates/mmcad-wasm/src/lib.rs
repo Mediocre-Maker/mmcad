@@ -514,10 +514,25 @@ pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_le
 #[cfg(feature = "compare")]
 thread_local! {
     static OVERLAYS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+    static PICTURES: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Compare two `.glb` buffers (`mmcad compare`); sets the result buffer to the JSON report.
-/// `limits_len == 0` means no limits. Overlay PNGs are then read with `mmcad_compare_overlay`.
+/// Hand over a label picture for the next `mmcad_compare`, under the name the views file uses.
+#[cfg(feature = "compare")]
+#[no_mangle]
+pub extern "C" fn mmcad_compare_picture(name_ptr: *const u8, name_len: usize, ptr: *const u8, len: usize) -> u32 {
+    let name = unsafe { read_utf8(name_ptr, name_len) };
+    let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
+    let name = name.map(|name| PICTURES.with(|p| p.borrow_mut().push((name, data))));
+    STATE.with(|st| match name {
+        Ok(()) => st.borrow_mut().set_ok_str(String::new()),
+        Err(e) => st.borrow_mut().set_err(e),
+    })
+}
+
+/// Compare a `.glb` buffer with a reference (`mmcad compare`); sets the result buffer to the JSON
+/// report. `ref_len == 0` means no reference model and `limits_len == 0` no limits. The pictures
+/// handed over before are used up. Overlay PNGs are then read with `mmcad_compare_overlay`.
 #[cfg(feature = "compare")]
 #[no_mangle]
 pub extern "C" fn mmcad_compare(
@@ -537,7 +552,15 @@ pub extern "C" fn mmcad_compare(
             _ => unsafe { std::slice::from_raw_parts(ptr, len) },
         };
         let limits = (!limits.is_empty()).then_some(limits.as_str());
-        mmcad_render::compare(bytes(model_ptr, model_len), bytes(ref_ptr, ref_len), &views, limits, true)
+        mmcad_render::compare(&mmcad_render::Job {
+            model: bytes(model_ptr, model_len),
+            reference: (ref_len > 0).then(|| bytes(ref_ptr, ref_len)),
+            pictures: &PICTURES.with(|p| p.take()),
+            views: &views,
+            limits,
+            overlays: true,
+            labels: false,
+        })
     };
     let result = run();
     STATE.with(|st| match result {

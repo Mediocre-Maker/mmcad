@@ -6,9 +6,12 @@
 use mmcad_core::{det_math, math::Vec3};
 use std::ops::RangeInclusive;
 
-const MAX_VISITS: u64 = 8_000_000_000;
-/// Fixed cost of a triangle in pixel visits.
+/// 0 is empty, other values name a region or a material.
+pub type Label = u16;
+
+/// Fixed cost of a triangle, and of each image row it reaches, in pixel visits.
 const TRIANGLE_VISITS: u64 = 8;
+const ROW_VISITS: u64 = 4;
 
 const SUB: i64 = 256;
 /// Largest snapped coordinate; keeps every edge function inside `i64`.
@@ -18,7 +21,9 @@ pub struct Camera {
     pub right: Vec3,
     pub up: Vec3,
     pub fwd: Vec3,
+    /// Point of the model that is shown at the pixel position `at`.
     pub center: Vec3,
+    pub at: (f64, f64),
     /// Pixels per model unit.
     pub scale: f64,
     /// Image width and height in pixels.
@@ -35,14 +40,52 @@ impl Camera {
         let fwd = Vec3::new(-sy * cp, cy * cp, -sp);
         let right = Vec3::new(cy, sy, 0.0);
         let up = Vec3::new(-sy * sp, cy * sp, cp);
-        Self { right: right * cr + up * sr, up: up * cr - right * sr, fwd, center, scale, size }
+        let half = size as f64 * 0.5;
+        Self { right: right * cr + up * sr, up: up * cr - right * sr, fwd, center, at: (half, half), scale, size }
     }
 
     /// Pixel position (x right, y down) and depth (smaller is nearer).
     fn project(&self, p: Vec3) -> (f64, f64, f64) {
         let d = p - self.center;
-        let half = self.size as f64 * 0.5;
-        (half + d.dot(self.right) * self.scale, half - d.dot(self.up) * self.scale, d.dot(self.fwd))
+        (self.at.0 + d.dot(self.right) * self.scale, self.at.1 - d.dot(self.up) * self.scale, d.dot(self.fwd))
+    }
+
+    /// Snapped corners, and whether each lies outside the image.
+    fn corners(&self, verts: &[Vec3]) -> Result<Vec<(Corner, bool)>, String> {
+        let max = (self.size as i64 * SUB) as f64;
+        let corner = |&v: &Vec3| {
+            let (x, y, z) = self.project(v);
+            let (x, y) = ((x * SUB as f64).round(), (y * SUB as f64).round());
+            // Written so that NaN is rejected as well.
+            if !(x.abs() <= FAR && y.abs() <= FAR && z.is_finite()) {
+                return Err("geometry lies far outside the reference frame; check the units of both files".into());
+            }
+            Ok((Corner { x: x as i64, y: y as i64, z }, x < 0.0 || y < 0.0 || x > max || y > max))
+        };
+        verts.iter().map(corner).collect()
+    }
+
+    /// Pixel visits that drawing these triangles takes: every row they reach and the pixels they cover.
+    pub fn visits(&self, verts: &[Vec3], tris: &[[u32; 3]]) -> Result<u64, String> {
+        let pts = self.corners(verts)?;
+        let cost = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| pts[i as usize].0);
+            let (cols, rows) = self.pixels(a, b, c);
+            let (w, h) = (cols.count() as u64, rows.count() as u64);
+            let covered = edge(a, b, c.x, c.y).unsigned_abs() / (2 * SUB * SUB) as u64;
+            TRIANGLE_VISITS + h * ROW_VISITS + (covered + h).min(w * h)
+        };
+        Ok(tris.iter().map(cost).sum())
+    }
+
+    /// Columns and rows whose pixel centres can lie inside the triangle, in the image and in the
+    /// ring of one pixel around it (-1 and `size`).
+    fn pixels(&self, a: Corner, b: Corner, c: Corner) -> (RangeInclusive<i64>, RangeInclusive<i64>) {
+        let ring = self.size as i64;
+        let first_px = |lo: i64| (lo - SUB / 2 + SUB - 1).div_euclid(SUB).max(-1);
+        let last_px = |hi: i64| (hi - SUB / 2).div_euclid(SUB).min(ring);
+        let range = |a: i64, b: i64, c: i64| first_px(a.min(b).min(c))..=last_px(a.max(b).max(c));
+        (range(a.x, b.x, c.x), range(a.y, b.y, c.y))
     }
 }
 
@@ -50,27 +93,29 @@ impl Camera {
 /// tool busy without end.
 pub struct Budget {
     left: u64,
+    refusal: &'static str,
 }
 
 impl Budget {
-    pub fn new() -> Self {
-        Self { left: MAX_VISITS }
+    pub fn new(visits: u64, refusal: &'static str) -> Self {
+        Self { left: visits, refusal }
     }
 
     pub fn spend(&mut self, visits: u64) -> Result<(), String> {
-        self.left = self.left.checked_sub(visits).ok_or_else(|| {
-            format!("the run needs more than {MAX_VISITS} pixel visits; use fewer views, a smaller 'size' or a simpler model")
-        })?;
+        self.left = self.left.checked_sub(visits).ok_or(self.refusal)?;
         Ok(())
     }
 }
 
-/// Label image: 0 is empty, other values are region labels.
+/// Label image with the depth of each pixel.
 pub struct Canvas {
     pub size: usize,
-    pub labels: Vec<u8>,
+    pub labels: Vec<Label>,
     /// Part of the model lies outside the image.
     pub clipped: bool,
+    /// Borders the figure crosses: left, right, top, bottom. It does so when it covers a pixel of
+    /// the ring around the image; touching the border from inside is not enough.
+    pub crosses: [bool; 4],
     depth: Vec<f64>,
 }
 
@@ -93,62 +138,30 @@ fn owns_edge(a: Corner, b: Corner) -> bool {
 
 impl Canvas {
     pub fn new(size: usize) -> Self {
-        Self { size, labels: vec![0; size * size], clipped: false, depth: vec![f64::INFINITY; size * size] }
+        let depth = vec![f64::INFINITY; size * size];
+        Self { size, labels: vec![0; size * size], clipped: false, crosses: [false; 4], depth }
     }
 
-    /// Snapped corners, and whether each lies outside the image.
-    fn project(&self, cam: &Camera, verts: &[Vec3]) -> Result<Vec<(Corner, bool)>, String> {
-        let max = (self.size as i64 * SUB) as f64;
-        let corner = |&v: &Vec3| {
-            let (x, y, z) = cam.project(v);
-            let (x, y) = ((x * SUB as f64).round(), (y * SUB as f64).round());
-            // Written so that NaN is rejected as well.
-            if !(x.abs() <= FAR && y.abs() <= FAR && z.is_finite()) {
-                return Err("geometry lies far outside the reference frame; check the units of both files".into());
-            }
-            Ok((Corner { x: x as i64, y: y as i64, z }, x < 0.0 || y < 0.0 || x > max || y > max))
-        };
-        verts.iter().map(corner).collect()
+    /// A finished label image. A picture says nothing about what lies outside of it, so a figure
+    /// that touches a border counts as crossing it.
+    pub fn from_labels(size: usize, labels: Vec<Label>) -> Self {
+        let any = |at: &dyn Fn(usize) -> usize| (0..size).any(|i| labels[at(i)] != 0);
+        let last = size - 1;
+        let crosses = [any(&|i| i * size), any(&|i| i * size + last), any(&|i| i), any(&|i| last * size + i)];
+        Self { size, labels, clipped: crosses.contains(&true), crosses, depth: Vec::new() }
     }
 
-    /// Pixel visits that drawing these triangles takes.
-    pub fn visits(&self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]]) -> Result<u64, String> {
-        let pts = self.project(cam, verts)?;
-        let cost = |t: &[u32; 3]| {
-            let [a, b, c] = t.map(|i| pts[i as usize].0);
-            let (x, y) = self.pixels(a, b, c);
-            TRIANGLE_VISITS + x.count() as u64 * y.count() as u64
-        };
-        Ok(tris.iter().map(cost).sum())
-    }
-
-    pub fn draw(&mut self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]], label: u8) -> Result<(), String> {
-        let pts = self.project(cam, verts)?;
+    pub fn draw(&mut self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]], label: Label) -> Result<(), String> {
+        let pts = cam.corners(verts)?;
         for t in tris {
             let [a, b, c] = t.map(|i| pts[i as usize]);
             self.clipped |= a.1 || b.1 || c.1;
-            self.triangle(a.0, b.0, c.0, label);
+            self.triangle(cam, a.0, b.0, c.0, label);
         }
         Ok(())
     }
 
-    /// Columns and rows of the image whose pixel centres can lie inside the triangle.
-    fn pixels(&self, a: Corner, b: Corner, c: Corner) -> (RangeInclusive<i64>, RangeInclusive<i64>) {
-        let last = self.size as i64 - 1;
-        let first_px = |lo: i64| (lo - SUB / 2 + SUB - 1).div_euclid(SUB).max(0);
-        let last_px = |hi: i64| (hi - SUB / 2).div_euclid(SUB).min(last);
-        let range = |a: i64, b: i64, c: i64| first_px(a.min(b).min(c))..=last_px(a.max(b).max(c));
-        (range(a.x, b.x, c.x), range(a.y, b.y, c.y))
-    }
-
-    /// Image borders that the figure touches: left, right, top, bottom.
-    pub fn borders(&self) -> [bool; 4] {
-        let n = self.size;
-        let any = |at: &dyn Fn(usize) -> usize| (0..n).any(|i| self.labels[at(i)] != 0);
-        [any(&|i| i * n), any(&|i| i * n + n - 1), any(&|i| i), any(&|i| (n - 1) * n + i)]
-    }
-
-    fn triangle(&mut self, a: Corner, mut b: Corner, mut c: Corner, label: u8) {
+    fn triangle(&mut self, cam: &Camera, a: Corner, mut b: Corner, mut c: Corner, label: Label) {
         let mut area = edge(a, b, c.x, c.y);
         if area == 0 {
             return;
@@ -157,22 +170,45 @@ impl Canvas {
             std::mem::swap(&mut b, &mut c);
             area = -area;
         }
-        let (cols, rows) = self.pixels(a, b, c);
-        let min = |p: Corner, q: Corner| if owns_edge(p, q) { 0 } else { 1 };
-        let (ma, mb, mc) = (min(b, c), min(c, a), min(a, b));
+        let (cols, rows) = cam.pixels(a, b, c);
+        // Edge function, its change from one pixel to the next, and the least value that is inside.
+        let edges = [(b, c), (c, a), (a, b)].map(|(p, q)| (p, q, (p.y - q.y) * SUB, i64::from(!owns_edge(p, q))));
+        let ring = self.size as i64;
         for py in rows {
-            for px in cols.clone() {
-                let (x, y) = (px * SUB + SUB / 2, py * SUB + SUB / 2);
-                let (wa, wb, wc) = (edge(b, c, x, y), edge(c, a, x, y), edge(a, b, x, y));
-                if wa < ma || wb < mb || wc < mc {
-                    continue;
+            let y = py * SUB + SUB / 2;
+            let (mut from, mut to) = (*cols.start(), *cols.end());
+            let mut w = edges.map(|(p, q, ..)| edge(p, q, SUB / 2, y));
+            for (&(_, _, step, least), &at0) in edges.iter().zip(&w) {
+                match step {
+                    0 if at0 < least => to = -2,
+                    0 => {}
+                    1.. => from = from.max(-(at0 - least).div_euclid(step)),
+                    _ => to = to.min((at0 - least).div_euclid(-step)),
                 }
-                let z = (wa as f64 * a.z + wb as f64 * b.z + wc as f64 * c.z) / area as f64;
+            }
+            if from > to {
+                continue;
+            }
+            if py < 0 || py == ring {
+                self.crosses[2 + usize::from(py == ring)] |= from < ring && to >= 0;
+                continue;
+            }
+            self.crosses[0] |= from < 0;
+            self.crosses[1] |= to == ring;
+            let (from, to) = (from.max(0), to.min(ring - 1));
+            for (w, (_, _, step, _)) in w.iter_mut().zip(&edges) {
+                *w += step * from;
+            }
+            for px in from..=to {
+                let z = (w[0] as f64 * a.z + w[1] as f64 * b.z + w[2] as f64 * c.z) / area as f64;
                 let i = py as usize * self.size + px as usize;
                 // Equal depth goes to the lower label, so triangle order never matters.
                 if z < self.depth[i] || (z == self.depth[i] && label < self.labels[i]) {
                     self.depth[i] = z;
                     self.labels[i] = label;
+                }
+                for (w, (_, _, step, _)) in w.iter_mut().zip(&edges) {
+                    *w += step;
                 }
             }
         }
@@ -210,7 +246,7 @@ mod tests {
     #[test]
     fn equal_depth_does_not_depend_on_order() {
         let quad = [Vec3::new(-5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0)];
-        let draw = |order: [u8; 2]| {
+        let draw = |order: [Label; 2]| {
             let mut c = Canvas::new(16);
             for l in order {
                 c.draw(&front(16), &quad, &[[0, 1, 2]], l).unwrap();

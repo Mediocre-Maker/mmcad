@@ -6,8 +6,9 @@
 
 use mmcad_core::math::Vec3;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 // glTF lets many nodes share one mesh, skin or accessor, so a small file can describe a huge
 // scene. These limits are on what the file expands to, and are checked before anything is copied.
@@ -16,6 +17,7 @@ const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TRIS: usize = 2_000_000;
 const MAX_VERTS: usize = 4_000_000;
 const MAX_PARTS: usize = 100_000;
+const MAX_MORPH_VERTS: usize = 16_000_000;
 const MAX_JOINTS: usize = 500_000;
 const MAX_JOINT_SETS: usize = 4;
 const MAX_NAME_BYTES: usize = 4096;
@@ -24,20 +26,58 @@ type Mat4 = [[f64; 4]; 4];
 
 const IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
+/// A morph target (shape key) of one part.
+pub struct Morph {
+    pub name: Arc<str>,
+    /// Weight stored in the file.
+    weight: f64,
+    /// Vertices that move, and how far at weight 1.
+    moves: Vec<(u32, [f32; 3])>,
+}
+
+impl Morph {
+    /// Number of vertices that move.
+    pub fn len(&self) -> usize {
+        self.moves.len()
+    }
+}
+
 /// One glTF primitive placed in the world, with the names it can be selected by.
 pub struct Part {
-    pub material: Rc<str>,
-    pub mesh: Rc<str>,
-    pub node: Rc<str>,
-    /// Only vertices that belong to a triangle.
+    pub material: Arc<str>,
+    pub mesh: Arc<str>,
+    pub node: Arc<str>,
+    /// Only vertices that belong to a triangle, with the morph weights stored in the file.
     pub verts: Vec<Vec3>,
     pub tris: Vec<[u32; 3]>,
+    pub morphs: Vec<Morph>,
+}
+
+impl Part {
+    /// Vertices with other morph weights. A morph that `weight` does not know keeps its own.
+    pub fn posed(&self, weight: impl Fn(&str) -> Option<f64>) -> Cow<'_, [Vec3]> {
+        let mut out = Cow::Borrowed(self.verts.as_slice());
+        for m in &self.morphs {
+            let by = weight(&m.name).map_or(0.0, |w| w - m.weight);
+            if by != 0.0 {
+                move_by(out.to_mut(), &m.moves, by);
+            }
+        }
+        out
+    }
+}
+
+fn move_by(verts: &mut [Vec3], moves: &[(u32, [f32; 3])], by: f64) {
+    for &(i, [x, y, z]) in moves {
+        let v = &mut verts[i as usize];
+        *v = *v + Vec3::new(x as f64, y as f64, z as f64) * by;
+    }
 }
 
 pub struct Model {
     pub parts: Vec<Part>,
     /// Named nodes with their world position (for `measure: {from, to}`).
-    pub nodes: Vec<(Rc<str>, Vec3)>,
+    pub nodes: Vec<(Arc<str>, Vec3)>,
 }
 
 impl Model {
@@ -137,8 +177,20 @@ fn indices(v: &Value, key: &str) -> Result<Vec<usize>, String> {
     list(v, key)?.iter().map(|x| whole(x, key)).collect()
 }
 
-fn name(v: &Value) -> Result<Rc<str>, String> {
-    let s = v.get("name").and_then(Value::as_str).unwrap_or("");
+fn name(v: &Value) -> Result<Arc<str>, String> {
+    checked_name(v.get("name").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// Exporters keep the names of morph targets in `extras.targetNames`. Without them a target is
+/// called by its position: "0", "1", ...
+fn target_name(names: &Value, k: usize) -> Result<Arc<str>, String> {
+    match names.get(k).and_then(Value::as_str) {
+        Some(s) => checked_name(s),
+        None => Ok(k.to_string().into()),
+    }
+}
+
+fn checked_name(s: &str) -> Result<Arc<str>, String> {
     if s.len() > MAX_NAME_BYTES {
         return Err(format!("a name is longer than {MAX_NAME_BYTES} bytes"));
     }
@@ -154,6 +206,25 @@ struct Accessor<'a> {
     width: usize,
     ctype: usize,
     norm: bool,
+    sparse: Option<Box<Sparse<'a>>>,
+}
+
+/// Elements that replace those of the accessor they belong to.
+struct Sparse<'a> {
+    at: Accessor<'a>,
+    values: Accessor<'a>,
+}
+
+impl Sparse<'_> {
+    /// Position of `element` in the list of replaced elements, which is sorted.
+    fn find(&self, element: usize) -> Option<usize> {
+        let (mut lo, mut hi) = (0, self.at.count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if (self.at.uint(mid, 0) as usize) < element { lo = mid + 1 } else { hi = mid }
+        }
+        (lo < self.at.count && self.at.uint(lo, 0) as usize == element).then_some(lo)
+    }
 }
 
 impl Accessor<'_> {
@@ -175,8 +246,17 @@ impl Accessor<'_> {
     fn floats(&self, elements: impl Iterator<Item = usize>) -> Result<Vec<f64>, String> {
         let mut out = Vec::with_capacity(elements.size_hint().0 * self.comps);
         for e in elements {
+            let (from, e) = match self.sparse.as_deref().and_then(|s| Some((&s.values, s.find(e)?))) {
+                Some(replaced) => replaced,
+                // Without data of its own, a sparse accessor starts from zeros.
+                None if self.bytes.is_empty() => {
+                    out.resize(out.len() + self.comps, 0.0);
+                    continue;
+                }
+                None => (self, e),
+            };
             for c in 0..self.comps {
-                let b = self.at(e, c);
+                let b = from.at(e, c);
                 let (v, max) = match self.ctype {
                     5120 => (b[0] as i8 as f64, 127.0),
                     5121 => (b[0] as f64, 255.0),
@@ -244,9 +324,6 @@ impl<'a> Doc<'a> {
 
     fn accessor(&self, i: usize, comps: usize) -> Result<Accessor<'a>, String> {
         let acc = list(&self.json, "accessors")?.get(i).ok_or_else(|| format!("accessor {i} does not exist"))?;
-        if acc.get("sparse").is_some() {
-            return Err(format!("accessor {i} is sparse, which is not supported"));
-        }
         let kind = acc.get("type").and_then(Value::as_str).unwrap_or("");
         let have = match kind {
             "SCALAR" => 1,
@@ -260,36 +337,59 @@ impl<'a> Doc<'a> {
             return Err(format!("accessor {i} has type '{kind}', expected {comps} components"));
         }
         let ctype = index(acc, "componentType")?.unwrap_or(0);
+        let norm = acc.get("normalized").and_then(Value::as_bool).unwrap_or(false);
+        let count = index(acc, "count")?.unwrap_or(0);
+        let mut out = match (acc.get("bufferView"), acc.get("sparse")) {
+            (None, Some(_)) => Accessor { bytes: &[], count, stride: 0, comps, width: 0, ctype, norm, sparse: None },
+            _ => self.elements(acc, count, comps, ctype, norm).map_err(|e| format!("accessor {i} {e}"))?,
+        };
+        if let Some(sparse) = acc.get("sparse") {
+            let at = |e: String| format!("accessor {i}, sparse part, {e}");
+            let part = |key: &str| sparse.get(key).unwrap_or(&Value::Null);
+            let changed = index(sparse, "count")?.unwrap_or(0);
+            let kind = index(part("indices"), "componentType")?.unwrap_or(0);
+            let list = self.elements(part("indices"), changed, 1, kind, false).map_err(at)?;
+            let values = self.elements(part("values"), changed, comps, ctype, norm).map_err(at)?;
+            let sorted = (1..changed).all(|k| list.uint(k - 1, 0) < list.uint(k, 0));
+            if !matches!(kind, 5121 | 5123 | 5125) || !sorted || list.uint(changed - 1, 0) as usize >= count {
+                return Err(format!("accessor {i}: the sparse indices must be unsigned, rising and inside the accessor"));
+            }
+            out.sparse = Some(Box::new(Sparse { at: list, values }));
+        }
+        Ok(out)
+    }
+
+    /// `count` elements in the buffer view that `place` names, checked against the binary chunk.
+    fn elements(&self, place: &Value, count: usize, comps: usize, ctype: usize, norm: bool) -> Result<Accessor<'a>, String> {
         let width = match ctype {
             5120 | 5121 => 1usize,
             5122 | 5123 => 2,
             5125 | 5126 => 4,
-            other => return Err(format!("accessor {i} has unknown componentType {other}")),
+            other => return Err(format!("has unknown componentType {other}")),
         };
-        let view = index(acc, "bufferView")?.ok_or_else(|| format!("accessor {i} has no bufferView"))?;
-        let view = list(&self.json, "bufferViews")?
-            .get(view)
-            .ok_or_else(|| format!("accessor {i} names a bufferView that does not exist"))?;
+        let view = index(place, "bufferView")?.ok_or("has no bufferView")?;
+        let view = list(&self.json, "bufferViews")?.get(view).ok_or("names a bufferView that does not exist")?;
         if index(view, "buffer")?.unwrap_or(0) != 0 {
-            return Err(format!("accessor {i} uses an external buffer; only the embedded one is supported"));
+            return Err("uses an external buffer; only the embedded one is supported".into());
         }
-        let count = index(acc, "count")?.unwrap_or(0);
         let elem = width * comps;
         let stride = index(view, "byteStride")?.unwrap_or(elem);
-        let start = index(view, "byteOffset")?.unwrap_or(0).checked_add(index(acc, "byteOffset")?.unwrap_or(0));
+        let start = index(view, "byteOffset")?.unwrap_or(0).checked_add(index(place, "byteOffset")?.unwrap_or(0));
         let end = (count.max(1) - 1).checked_mul(stride).and_then(|n| n.checked_add(elem)).zip(start);
         let end = end.and_then(|(n, s)| n.checked_add(s));
         let (Some(start), true) = (start, count > 0 && stride >= elem && end.is_some_and(|e| e <= self.bin.len()))
         else {
-            return Err(format!("accessor {i} is empty or reaches outside the binary chunk"));
+            return Err("is empty or reaches outside the binary chunk".into());
         };
-        let norm = acc.get("normalized").and_then(Value::as_bool).unwrap_or(false);
-        Ok(Accessor { bytes: &self.bin[start..], count, stride, comps, width, ctype, norm })
+        Ok(Accessor { bytes: &self.bin[start..], count, stride, comps, width, ctype, norm, sparse: None })
     }
 
     /// Accessor of vertex or joint indices.
     fn uint_accessor(&self, i: usize, comps: usize) -> Result<Accessor<'a>, String> {
         let a = self.accessor(i, comps)?;
+        if a.sparse.is_some() {
+            return Err(format!("accessor {i} holds indices and is sparse, which is not supported"));
+        }
         match a.ctype {
             5121 | 5123 | 5125 => Ok(a),
             other => Err(format!("accessor {i} holds indices, which must be unsigned integers (componentType {other})")),
@@ -332,8 +432,9 @@ impl<'a> Doc<'a> {
     }
 
     /// Joint matrices of a skin at the pose stored in the file.
-    fn joint_matrices(&self, skin: usize, world: &HashMap<usize, Mat4>) -> Result<Vec<Mat4>, String> {
+    fn joint_matrices(&self, skin: usize, world: &HashMap<usize, Mat4>, total: &mut usize) -> Result<Vec<Mat4>, String> {
         let skin = list(&self.json, "skins")?.get(skin).ok_or("mesh node names a skin that does not exist")?;
+        grow(total, list(skin, "joints")?.len(), MAX_JOINTS, "skin joints")?;
         let joints = indices(skin, "joints")?;
         let ibm = index(skin, "inverseBindMatrices")?.map(|a| self.accessor(a, 16)).transpose()?;
         if ibm.as_ref().is_some_and(|a| a.count < joints.len()) {
@@ -413,7 +514,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     let meshes = list(&doc.json, "meshes")?;
     let names = |key: &str| list(&doc.json, key)?.iter().map(name).collect::<Result<Vec<_>, _>>();
     let (node_names, mesh_names, material_names) = (names("nodes")?, names("meshes")?, names("materials")?);
-    let unnamed: Rc<str> = "".into();
+    let unnamed: Arc<str> = "".into();
 
     // Same rule as mmcad_core::import: glTF is Y-up, except for early mmcad exports without the flag.
     let asset = doc.json.get("asset");
@@ -439,7 +540,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     let world: HashMap<usize, Mat4> = placed_nodes.into_iter().collect();
 
     let mut skins: HashMap<usize, Vec<Mat4>> = HashMap::new();
-    let (mut n_parts, mut n_tris, mut n_verts, mut n_joints) = (0, 0, 0, 0);
+    let (mut n_parts, mut n_tris, mut n_verts, mut n_joints, mut n_morph) = (0, 0, 0, 0, 0);
     for (node_i, mesh_i, m) in uses {
         let node = node_i.map_or(&Value::Null, |i| &nodes[i]);
         let mesh = meshes.get(mesh_i).ok_or_else(|| format!("mesh {mesh_i} does not exist"))?;
@@ -447,15 +548,11 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
         if node.get("extensions").is_some_and(|e| e.get("EXT_mesh_gpu_instancing").is_some()) {
             return Err(at("EXT_mesh_gpu_instancing is not supported".into()));
         }
-        let weights = node.get("weights").or_else(|| mesh.get("weights"));
-        if weights.and_then(Value::as_array).is_some_and(|w| w.iter().any(|x| x.as_f64() != Some(0.0))) {
-            return Err(at("non-zero default morph weights are not supported yet".into()));
-        }
+        let weights = list(if node.get("weights").is_some() { node } else { mesh }, "weights")?;
+        let targets = mesh.get("extras").and_then(|e| e.get("targetNames")).unwrap_or(&Value::Null);
         let skin = index(node, "skin")?;
         if let Some(s) = skin.filter(|s| !skins.contains_key(s)) {
-            let mats = doc.joint_matrices(s, &world).map_err(at)?;
-            grow(&mut n_joints, mats.len(), MAX_JOINTS, "skin joints")?;
-            skins.insert(s, mats);
+            skins.insert(s, doc.joint_matrices(s, &world, &mut n_joints).map_err(at)?);
         }
         for prim in list(mesh, "primitives")? {
             grow(&mut n_parts, 1, MAX_PARTS, "mesh parts")?;
@@ -488,10 +585,37 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
             }
             let count = pos.count;
             let pos = pos.floats(used.iter().map(|&v| v as usize)).map_err(at)?;
-            let placed: Vec<[f64; 3]> = match skin.map(|s| &skins[&s]) {
-                Some(joints) => doc.skinned(prim, joints, &used, count, &pos, &m).map_err(at)?,
-                None => pos.chunks_exact(3).map(|p| apply(&m, [p[0], p[1], p[2]])).collect(),
+            let put = |pos: &[f64]| -> Result<Vec<Vec3>, String> {
+                let placed: Vec<[f64; 3]> = match skin.map(|s| &skins[&s]) {
+                    Some(joints) => doc.skinned(prim, joints, &used, count, pos, &m).map_err(at)?,
+                    None => pos.chunks_exact(3).map(|p| apply(&m, [p[0], p[1], p[2]])).collect(),
+                };
+                Ok(placed.into_iter().map(place).collect())
             };
+            let rest = put(&pos)?;
+            let mut morphs = Vec::new();
+            for (k, target) in list(prim, "targets")?.iter().enumerate() {
+                let Some(moved) = index(target, "POSITION")? else { continue };
+                grow(&mut n_morph, used.len(), MAX_MORPH_VERTS, "morph target vertices")?;
+                let moved = doc.accessor(moved, 3).map_err(at)?;
+                if moved.count != count {
+                    return Err(at("the count of a morph target differs from POSITION".into()));
+                }
+                let moved = moved.floats(used.iter().map(|&v| v as usize)).map_err(at)?;
+                let sum: Vec<f64> = pos.iter().zip(&moved).map(|(p, d)| p + d).collect();
+                let moves = put(&sum)?.into_iter().zip(&rest).zip(moved.chunks_exact(3)).enumerate();
+                let moves = moves.filter(|(_, (_, d))| d.iter().any(|&d| d != 0.0)).map(|(v, ((p, &q), _))| {
+                    let d = p - q;
+                    (v as u32, [d.x as f32, d.y as f32, d.z as f32])
+                });
+                let weight = weights.get(k).map(|w| w.as_f64().filter(|w| w.is_finite()));
+                let weight = weight.unwrap_or(Some(0.0)).ok_or_else(|| at("'weights' must hold numbers".into()))?;
+                morphs.push(Morph { name: target_name(targets, k)?, weight, moves: moves.collect() });
+            }
+            let mut verts = rest;
+            for m in morphs.iter().filter(|m| m.weight != 0.0) {
+                move_by(&mut verts, &m.moves, m.weight);
+            }
             let material = match index(prim, "material")? {
                 Some(i) => material_names.get(i).ok_or_else(|| at(format!("material {i} does not exist")))?,
                 None => &unnamed,
@@ -500,8 +624,9 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 material: material.clone(),
                 mesh: mesh_names[mesh_i].clone(),
                 node: node_i.map_or(&unnamed, |i| &node_names[i]).clone(),
-                verts: placed.into_iter().map(place).collect(),
+                verts,
                 tris,
+                morphs,
             });
         }
     }

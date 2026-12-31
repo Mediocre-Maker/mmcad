@@ -10,3 +10,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 smallvec = { version = "1.16", features = ["serde"] }
+
+[features]
+# Lets the opt-in `mmcad-render` crate share the deflate reader.
+inflate = []

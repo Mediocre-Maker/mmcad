@@ -3,8 +3,13 @@
 mod common;
 
 use common::*;
-use mmcad_render::{compare, Report};
+use mmcad_render::{Job, Report};
 use serde_json::{json, Value};
+
+/// Compare with a reference model, without pictures.
+fn compare(model: &[u8], reference: &[u8], views: &str, limits: Option<&str>, overlays: bool) -> Result<Report, String> {
+    mmcad_render::compare(&Job { model, reference: Some(reference), views, limits, overlays, ..Job::default() })
+}
 
 fn front() -> Value {
     json!({ "size": 512, "views": [{ "name": "front" }] })
@@ -293,7 +298,7 @@ fn minimum_limits_work() {
 }
 
 #[test]
-fn values_that_are_not_supported_yet_or_misspelt_are_errors() {
+fn misspelt_or_impossible_values_are_errors() {
     let m = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
     let view = |extra: Value| {
         let mut v = json!({ "name": "front" });
@@ -301,9 +306,38 @@ fn values_that_are_not_supported_yet_or_misspelt_are_errors() {
         json!({ "views": [v] })
     };
     for (views, want) in [
-        (view(json!({ "ref": "front.png" })), "'ref'"),
-        (view(json!({ "morphs": { "turn": 1.0 } })), "'morphs'"),
-        (view(json!({ "ref": null })), "not supported yet"),
+        (view(json!({ "ref": "front.png" })), "needs 'colors'"),
+        (view(json!({ "ref": null })), "'ref'"),
+        (view(json!({ "morphs": { "turn": 1.0 } })), "no file has a morph target named 'turn'"),
+        (view(json!({ "morphs": { "turn": "1" } })), "must be a number"),
+        (view(json!({ "morphs": [] })), "'morphs' must be an object"),
+        (view(json!({ "camera": { "origin": [0, 0, 0] } })), "positive 'scale'"),
+        (view(json!({ "camera": { "scale": 9, "origin": [0, 0] } })), "'origin'"),
+        (view(json!({ "camera": { "scale": 9, "at": [0, "1"] } })), "'at'"),
+        (view(json!({ "clip": [0, 0, 1025, 9] })), "'clip'"),
+        (view(json!({ "clip": [9, 0, 9, 9] })), "'clip'"),
+        (view(json!({ "clip": [0, 0, 9.5, 9] })), "'clip'"),
+        (json!({ "colors": { "a": ["#000000"] }, "views": [{ "name": "a" }] }), "not a region"),
+        (json!({ "colors": { "empty": ["#00000"] }, "views": [{ "name": "a" }] }), "not a colour"),
+        (json!({ "colors": { "empty": ["#+00000"] }, "views": [{ "name": "a" }] }), "not a colour"),
+        (json!({ "colors": { "empty": ["#00aa00"], "other": ["#00AA00"] }, "views": [{ "name": "a" }] }), "given twice"),
+        (json!({ "colors": { "empty": [] }, "views": [{ "name": "a" }] }), "array of colours"),
+        (json!({ "regions": { "empty": ["box"] }, "views": [{ "name": "a" }] }), "not allowed"),
+        (json!({ "morphs": [{ "name": "m", "at": [] }], "views": [{ "name": "a" }] }), "rising yaw"),
+        (json!({ "morphs": [{ "name": "m", "at": [[9, 0], [8, 0]] }], "views": [{ "name": "a" }] }), "rising yaw"),
+        (json!({ "morphs": [{ "name": "m", "at": [[-1, 0]] }], "views": [{ "name": "a" }] }), "rising yaw"),
+        (json!({ "morphs": [{ "name": "m", "at": [[1, 0, 0]] }], "views": [{ "name": "a" }] }), "rising yaw"),
+        (json!({ "morphs": [{ "name": "m", "at": [[0, 0]] }, { "name": "m", "at": [[0, 0]] }], "views": [{ "name": "a" }] }), "two tables"),
+        (json!({ "morphs": [{ "name": "m", "at": [[0, 0]] }], "views": [{ "name": "a" }] }), "no file has a morph target"),
+        (json!({ "hidden": [{ "parts": ["bx*"] }], "views": [{ "name": "a" }] }), "'bx*' matches no node"),
+        (json!({ "hidden": [{ "parts": ["box*"], "from": 90, "to": 90 }], "views": [{ "name": "a" }] }), "larger than 'from'"),
+        (json!({ "hidden": [{ "from": 0, "to": 90 }], "views": [{ "name": "a" }] }), "'parts'"),
+        (json!({ "sweep": { "step": 0 } }), "whole steps"),
+        (json!({ "sweep": { "step": 7 } }), "whole steps"),
+        (json!({ "sweep": { "from": 0, "to": 3 } }), "whole steps"),
+        (json!({ "sweep": { "step": 0.01 } }), "whole steps"),
+        (json!({ "sweep": { "size": 8 } }), "'size'"),
+        (json!({ "sweep": { "min": 0 } }), "'min'"),
         (view(json!({ "yav": 90 })), "unknown key 'yav'"),
         (view(json!({ "yaw": "90" })), "'yaw' must be a number"),
         (view(json!({ "name": "../x" })), "view name"),
@@ -326,11 +360,16 @@ fn values_that_are_not_supported_yet_or_misspelt_are_errors() {
         (json!({ "view": "side", "metric": "outline_max", "max": 1 }), "matches no view"),
         (json!({ "view": "front", "metric": "outline_max" }), "'max' or 'min'"),
         (json!({ "view": "front", "metric": "outline_max", "maximum": 1 }), "unknown key"),
+        (json!({ "view": "front", "metric": "top:figure", "max": 1 }), "unknown metric"),
+        (json!({ "view": "front", "metric": "outline_max", "max": 1, "min_px": 5 }), "'min_px' is for"),
+        (json!({ "view": "front", "metric": "iou:figure", "min": 1, "min_px": 5 }), "'min_px' is for"),
+        (json!({ "view": "front", "metric": "iou:other", "min": 1, "min_px": -5 }), "non-negative"),
     ] {
         let e = error(&m, &m, &front(), Some(json!({ "limits": [limit] })));
         assert!(e.contains(want), "{limit}: {e}");
     }
     assert!(error(&m, &m, &front(), Some(json!({ "limits": [] }))).contains("at least one"));
+    assert!(error(&m, &m, &front(), Some(json!({ "max_jumps": 0 }))).contains("needs a 'sweep'"));
     let crossed = json!({ "limits": [{ "view": "front", "metric": "iou:figure", "min": 90, "max": 10 }] });
     assert!(error(&m, &m, &front(), Some(crossed)).contains("larger than"));
 }
@@ -474,18 +513,6 @@ fn a_skinned_mesh_is_measured_where_its_joints_put_it() {
 }
 
 #[test]
-fn morph_targets_at_rest_are_fine_but_default_weights_are_refused() {
-    let with = |weights: Value| {
-        let mut s = cuboid("box", [-1.0; 3], [1.0; 3]);
-        s.mesh = json!({ "weights": weights });
-        glb_with(&[s], |doc, _| doc["meshes"][0]["primitives"][0]["targets"] = json!([{ "POSITION": 0 }]))
-    };
-    let rest = with(json!([0.0]));
-    assert_eq!(run(&rest, &rest, &front(), None).exit_code, 0);
-    assert!(error(&with(json!([0.5])), &rest, &front(), None).contains("morph weights"));
-}
-
-#[test]
 fn a_model_that_leaves_the_frame_fails_unless_the_frame_was_chosen() {
     let reference = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
     let model = glb(&[cuboid("box", [-5.0; 3], [5.0; 3])]);
@@ -509,6 +536,17 @@ fn a_model_that_leaves_the_frame_fails_unless_the_frame_was_chosen() {
     assert!(num(&r.json["views"]["v"]["iou"]["figure"]) > 50.0);
     assert_eq!((r.exit_code, &r.json["violations"][0]["code"]), (2, &json!("compare_clipped")));
     assert_eq!(run(&reference, &wide, &whole, None).exit_code, 0);
+    // Touching the border is not leaving it: a model that ends where the image ends is measured whole.
+    let filled = glb(&[cuboid("box", [-2.0; 3], [2.0; 3])]);
+    let r = run(&filled, &reference, &whole, None);
+    assert_eq!((r.exit_code, &r.json["violations"]), (0, &json!([])));
+    for (lo, hi) in [([-2.1, -1.0, -1.0], [1.0; 3]), ([-1.0; 3], [2.1, 1.0, 1.0]), ([-1.0; 3], [1.0, 1.0, 2.1]), ([-1.0, -1.0, -2.1], [1.0; 3])] {
+        let r = run(&glb(&[cuboid("box", lo, hi)]), &reference, &whole, None);
+        assert_eq!((r.exit_code, &r.json["violations"][0]["code"]), (2, &json!("compare_clipped")), "{lo:?} {hi:?}");
+    }
+    // The reference leaves on the left; that does not excuse the model on the right.
+    let right = glb(&[cuboid("box", [-1.0; 3], [2.1, 1.0, 1.0])]);
+    assert_eq!(run(&right, &wide, &whole, None).json["violations"][0]["code"], "compare_clipped");
     // Metres against millimetres.
     let huge = glb(&[cuboid("box", [-1e9; 3], [1e9; 3])]);
     assert!(error(&huge, &reference, &front(), None).contains("units"));
@@ -609,12 +647,26 @@ fn small_files_cannot_expand_without_limit() {
     assert!(error(&shared(loose.clone(), 70), &good, &small, None).contains("vertices"));
     assert!(error(&shared(loose, 101), &good, &small, None).contains("vertices"));
     assert!(error(&shared(cuboid("box", [-1.0; 3], [1.0; 3]), 100_001), &good, &small, None).contains("parts"));
+    // Every morph target is decoded for every use of the mesh.
+    let morphs = glb_with(&[cuboid("box", [-1.0; 3], [1.0; 3])], |doc, _| {
+        doc["meshes"][0]["primitives"][0]["targets"] = json!(vec![json!({ "POSITION": 0 }); 30_000]);
+        doc["nodes"] = json!(vec![json!({ "mesh": 0 }); 70]);
+        doc["scenes"][0]["nodes"] = json!((0..70).collect::<Vec<_>>());
+    });
+    assert!(error(&morphs, &good, &small, None).contains("morph target vertices"));
+    // The joint list is counted before it is read: its entries are not even numbers.
+    let joints = glb_with(&[cuboid("box", [-1.0; 3], [1.0; 3])], |doc, _| {
+        doc["nodes"][0]["skin"] = json!(0);
+        doc["skins"] = json!([{ "joints": vec!["x"; 500_001] }]);
+    });
+    assert!(error(&joints, &good, &small, None).contains("skin joints"));
 }
 
 #[test]
 fn large_skins_are_read_quickly() {
-    // 20,000 joints used by 50 primitives. Searching the node list for every joint took 14 s.
-    let joints = 20_000;
+    // 100,000 joints used by 50 primitives. Searching the node list for every joint would take
+    // minutes; the limit below leaves a slow machine a hundred times what a common one needs.
+    let joints = 100_000;
     let mut s = cuboid("box", [-1.0; 3], [1.0; 3]);
     s.node = json!({ "skin": 0 });
     let file = glb_with(&[s], |doc, bin| {
@@ -637,7 +689,7 @@ fn large_skins_are_read_quickly() {
     let good = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
     let r = run(&file, &good, &json!({ "size": 64, "views": [{ "name": "v" }] }), None).json;
     assert_eq!(num(&r["views"]["v"]["iou"]["figure"]), 100.0);
-    assert!(start.elapsed().as_secs_f64() < 4.0, "took {:?}", start.elapsed());
+    assert!(start.elapsed().as_secs_f64() < 60.0, "took {:?}", start.elapsed());
 }
 
 #[test]
@@ -646,12 +698,30 @@ fn drawing_work_and_view_count_have_a_limit() {
     let views = |n: usize| json!({ "size": 16, "views": (0..n).map(|i| json!({ "name": format!("v{i}"), "yaw": i })).collect::<Vec<_>>() });
     assert_eq!(run(&good, &good, &views(512), None).exit_code, 0);
     assert!(error(&good, &good, &views(513), None).contains("at most 512 views"));
-    // Many triangles that each cover most of a large image. The error comes before drawing them.
-    let start = std::time::Instant::now();
-    let stacked = shared(cuboid("box", [-1.0; 3], [1.0; 3]), 1000);
-    let e = error(&stacked, &good, &json!({ "size": 4096, "views": [{ "name": "v" }] }), None);
+    // Many triangles that each cover most of a large image, but only in the last view. The error
+    // comes before anything is drawn: the first view would already fail for its missing picture.
+    let stacked = shared(cuboid("box", [-1.0; 3], [1.0; 3]), 10_000);
+    let frame = json!({ "center": [0, 0, 0], "height": 2 });
+    let mut views = json!({ "size": 4096, "frame": frame, "colors": { "empty": ["#000000"] },
+        "views": [{ "name": "a", "ref": "none.png", "camera": { "scale": 1 } }, { "name": "b" }] });
+    let e = error(&stacked, &good, &views, None);
     assert!(e.contains("pixel visits"), "{e}");
-    assert!(start.elapsed().as_secs_f64() < 10.0, "took {:?}", start.elapsed());
+    views["views"][1]["camera"] = json!({ "scale": 1 });
+    assert!(error(&stacked, &good, &views, None).contains("none.png"));
+    // The same for a sweep.
+    let e = error(&stacked, &good, &json!({ "frame": frame, "sweep": { "size": 4096 } }), None);
+    assert!(e.contains("pixel visits"), "{e}");
+}
+
+#[test]
+fn many_touching_regions_do_not_exhaust_a_run() {
+    // 24 regions side by side in 72 views, which used to be refused after most of the work.
+    let bars: Vec<Shape> = (0..24).map(|i| cuboid(&format!("r{i:02}"), [i as f64, 0.0, 0.0], [i as f64 + 1.0, 9.0, 24.0])).collect();
+    let file = glb(&bars);
+    let regions: serde_json::Map<_, _> = (0..24).map(|i| (format!("r{i:02}"), json!([format!("r{i:02}")]))).collect();
+    let views: Vec<Value> = (0..72).map(|i| json!({ "name": format!("v{i}"), "yaw": 5 * i })).collect();
+    let limits = json!({ "limits": [{ "view": "*", "metric": "inner_max:r00|r01", "max": 0 }] });
+    assert_eq!(run(&file, &file, &json!({ "size": 1024, "regions": regions, "views": views }), Some(limits)).exit_code, 0);
 }
 
 #[test]
