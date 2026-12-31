@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install tiktoken
+        run: python3 -m pip install --disable-pip-version-check tiktoken
+
+      - name: Test default core workspace members
+        run: cargo test --release --locked -- --test-threads=1
+
+      - name: Test all workspace members including opt-in crates
+        run: cargo test --workspace --release --locked -- --test-threads=1
+
+      - name: Test opt-in compare CLI feature
+        run: cargo test --release --locked -p mmcad-cli --features compare --test compare_cli -- --test-threads=1
+
+      - name: Clippy strict (clean and new crates/tests)
+        run: |
+          cargo clippy --no-deps --locked -p mmcad-ir -p mmcad-model -p mmcad-mesh -p mmcad-rig -p mmcad-mech -p mmcad-mcp -p mmcad-server --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p mmcad-lang --test input_boundary_hardening -- -D warnings
+          cargo clippy --no-deps --locked -p mmcad-cli --test boundary_cli -- -D warnings
+
+      - name: Clippy workspace (advisory on pre-existing lints)
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Build release binaries
+        run: cargo build --release --locked
+
+      - name: Build WASM bundle
+        run: npm run build:wasm
+
+      - name: Run npm/WASM/MCP smoke tests
+        run: npm test
+
+      - name: Run budget, isolation, license gates and self-tests
+        run: ./scripts/run_ci_gates.sh

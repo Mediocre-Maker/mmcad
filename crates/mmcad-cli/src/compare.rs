@@ -141,8 +141,21 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
     let model = need(model, "a model file (.glb)");
     let views_path = need(views, "--views <views.json>");
 
-    let bytes = |p: &str| std::fs::read(p).unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")));
-    let text = |p: &str| std::fs::read_to_string(p).unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")));
+    const MAX_COMPARE_BIN_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_COMPARE_JSON_BYTES: usize = 32 * 1024 * 1024;
+    let bytes = |p: &str| {
+        mmcad_core::import::read_file_bounded(Path::new(p), MAX_COMPARE_BIN_BYTES, "compare input")
+            .unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")))
+    };
+    let text = |p: &str| {
+        let raw = mmcad_core::import::read_file_bounded(
+            Path::new(p),
+            MAX_COMPARE_JSON_BYTES,
+            "compare JSON",
+        )
+        .unwrap_or_else(|e| fail(&format!("cannot read '{p}': {e}")));
+        String::from_utf8(raw).unwrap_or_else(|e| fail(&format!("invalid UTF-8 in '{p}': {e}")))
+    };
     let limits = limits.as_deref().map(text);
     let (model, reference, views) = (bytes(&model), reference.as_deref().map(bytes), text(&views_path));
     let folder = Path::new(&views_path).parent().unwrap_or(Path::new(""));

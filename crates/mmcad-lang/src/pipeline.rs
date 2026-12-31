@@ -43,17 +43,21 @@ enum Tok {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
-fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
+fn tokenize(src: &str) -> Result<Vec<(Tok, u32, u32)>, String> {
     let mut out = Vec::new();
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
-    let mut line = 1usize;
+    let mut line = 1u32;
+    let mut col = 1u32;
     let mut depth = 0i32;
 
     while i < chars.len() {
         let c = chars[i];
         if c == ' ' || c == '\t' || c == '\r' {
             i += 1;
+            if c != '\r' {
+                col = col.saturating_add(1);
+            }
             continue;
         }
         if c == '\\' {
@@ -63,23 +67,27 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
             }
             if k < chars.len() && chars[k] == '\r' && k + 1 < chars.len() && chars[k + 1] == '\n' {
                 i = k + 2;
-                line += 1;
+                line = line.saturating_add(1);
+                col = 1;
                 continue;
             }
             if k < chars.len() && chars[k] == '\n' {
                 i = k + 1;
-                line += 1;
+                line = line.saturating_add(1);
+                col = 1;
                 continue;
             }
         }
         if c == '#' {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
+                col = col.saturating_add(1);
             }
             continue;
         }
         if c == '\n' {
-            line += 1;
+            line = line.saturating_add(1);
+            col = 1;
             i += 1;
             if depth == 0 {
                 if matches!(
@@ -93,12 +101,12 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                             | Tok::Gt
                             | Tok::Le
                             | Tok::Lt,
+                        _,
                         _
                     ))
                 ) {
                     continue;
                 }
-                // Peek ahead: if next non-space/comment char is '|' or comparison op, skip newline
                 let mut k = i;
                 while k < chars.len() {
                     if chars[k] == ' ' || chars[k] == '\t' || chars[k] == '\r' || chars[k] == '\n' {
@@ -120,71 +128,87 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                 {
                     continue;
                 }
-                out.push((Tok::Newline, line));
+                out.push((Tok::Newline, line, 1));
             }
             continue;
         }
+        let tok_col = col;
         match c {
-            '(' => { depth += 1; out.push((Tok::LParen, line)); i += 1; }
-            ')' => { depth = (depth - 1).max(0); out.push((Tok::RParen, line)); i += 1; }
-            '[' => { depth += 1; out.push((Tok::LBracket, line)); i += 1; }
-            ']' => { depth = (depth - 1).max(0); out.push((Tok::RBracket, line)); i += 1; }
-            ',' => { out.push((Tok::Comma, line)); i += 1; }
+            '(' => { depth += 1; out.push((Tok::LParen, line, tok_col)); i += 1; col += 1; }
+            ')' => { depth = (depth - 1).max(0); out.push((Tok::RParen, line, tok_col)); i += 1; col += 1; }
+            '[' => { depth += 1; out.push((Tok::LBracket, line, tok_col)); i += 1; col += 1; }
+            ']' => { depth = (depth - 1).max(0); out.push((Tok::RBracket, line, tok_col)); i += 1; col += 1; }
+            ',' => { out.push((Tok::Comma, line, tok_col)); i += 1; col += 1; }
             '=' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    out.push((Tok::EqEq, line));
+                    out.push((Tok::EqEq, line, tok_col));
                     i += 2;
+                    col += 2;
                 } else {
-                    out.push((Tok::Eq, line));
+                    out.push((Tok::Eq, line, tok_col));
                     i += 1;
+                    col += 1;
                 }
             }
             '!' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    out.push((Tok::Ne, line));
+                    out.push((Tok::Ne, line, tok_col));
                     i += 2;
+                    col += 2;
                 } else {
-                    return Err(format!("line {line}: unexpected character '!' (use '!=')"));
+                    return Err(format!("line {line}, col {tok_col}: unexpected character '!' (use '!=')"));
                 }
             }
             '>' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    out.push((Tok::Ge, line));
+                    out.push((Tok::Ge, line, tok_col));
                     i += 2;
+                    col += 2;
                 } else {
-                    out.push((Tok::Gt, line));
+                    out.push((Tok::Gt, line, tok_col));
                     i += 1;
+                    col += 1;
                 }
             }
             '<' => {
                 if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    out.push((Tok::Le, line));
+                    out.push((Tok::Le, line, tok_col));
                     i += 2;
+                    col += 2;
                 } else {
-                    out.push((Tok::Lt, line));
+                    out.push((Tok::Lt, line, tok_col));
                     i += 1;
+                    col += 1;
                 }
             }
-            '|' => { out.push((Tok::Pipe, line)); i += 1; }
-            '+' => { out.push((Tok::Plus, line)); i += 1; }
-            '-' => { out.push((Tok::Minus, line)); i += 1; }
-            '*' => { out.push((Tok::Star, line)); i += 1; }
-            '/' => { out.push((Tok::Slash, line)); i += 1; }
-            '%' => { out.push((Tok::Percent, line)); i += 1; }
-            ';' => { out.push((Tok::Newline, line)); i += 1; }
+            '|' => { out.push((Tok::Pipe, line, tok_col)); i += 1; col += 1; }
+            '+' => { out.push((Tok::Plus, line, tok_col)); i += 1; col += 1; }
+            '-' => { out.push((Tok::Minus, line, tok_col)); i += 1; col += 1; }
+            '*' => { out.push((Tok::Star, line, tok_col)); i += 1; col += 1; }
+            '/' => { out.push((Tok::Slash, line, tok_col)); i += 1; col += 1; }
+            '%' => { out.push((Tok::Percent, line, tok_col)); i += 1; col += 1; }
+            ';' => { out.push((Tok::Newline, line, tok_col)); i += 1; col += 1; }
             '"' | '\'' => {
                 let q = c;
                 i += 1;
+                col += 1;
                 let mut s = String::new();
                 while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\n' {
+                        line = line.saturating_add(1);
+                        col = 1;
+                    } else if chars[i] != '\r' {
+                        col = col.saturating_add(1);
+                    }
                     s.push(chars[i]);
                     i += 1;
                 }
                 if i >= chars.len() {
-                    return Err(format!("line {line}: unterminated string literal"));
+                    return Err(format!("line {line}, col {tok_col}: unterminated string literal"));
                 }
                 i += 1;
-                out.push((Tok::Str(s), line));
+                col = col.saturating_add(1);
+                out.push((Tok::Str(s), line, tok_col));
             }
             c if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) => {
                 let start = i;
@@ -200,11 +224,12 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                     i += 1;
                 }
                 let s: String = chars[start..i].iter().collect();
-                let v: f64 = s.parse().map_err(|_| format!("line {line}: invalid number '{s}'"))?;
+                col = col.saturating_add((i - start) as u32);
+                let v: f64 = s.parse().map_err(|_| format!("line {line}, col {tok_col}: invalid number '{s}'"))?;
                 if !v.is_finite() {
-                    return Err(format!("line {line}: non-finite numeric literal '{s}'"));
+                    return Err(format!("line {line}, col {tok_col}: non-finite numeric literal '{s}'"));
                 }
-                out.push((Tok::Num(v), line));
+                out.push((Tok::Num(v), line, tok_col));
             }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let start = i;
@@ -212,12 +237,13 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, String> {
                     i += 1;
                 }
                 let s: String = chars[start..i].iter().collect();
-                out.push((Tok::Ident(s), line));
+                col = col.saturating_add((i - start) as u32);
+                out.push((Tok::Ident(s), line, tok_col));
             }
-            _ => return Err(format!("line {line}: unexpected character '{c}'")),
+            _ => return Err(format!("line {line}, col {tok_col}: unexpected character '{c}'")),
         }
     }
-    out.push((Tok::Eof, line));
+    out.push((Tok::Eof, line, col));
     Ok(out)
 }
 
@@ -441,6 +467,67 @@ fn check_finite(v: f64, ctx: &str) -> Result<f64, String> {
     } else {
         Err(format!("{ctx}: non-finite numeric result ({v})"))
     }
+}
+
+#[cold]
+#[inline(never)]
+fn require_non_empty<'a>(s: &'a str, field: &str, ctx: &str) -> Result<&'a str, String> {
+    if s.trim().is_empty() {
+        Err(format!("{ctx}: {field} must not be empty"))
+    } else {
+        Ok(s)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_axis_xyz(val: &Val, ctx: &str) -> Result<char, String> {
+    let s = val.as_str(ctx)?;
+    match s {
+        "x" | "X" => Ok('x'),
+        "y" | "Y" => Ok('y'),
+        "z" | "Z" => Ok('z'),
+        _ => Err(format!(
+            "{ctx}: invalid axis '{s}' (expected 'x', 'y', or 'z')"
+        )),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn check_max_pos(pos: &[Val], max: usize, ctx: &str) -> Result<(), String> {
+    if pos.len() > max {
+        Err(format!(
+            "{ctx}: expected at most {max} positional argument(s), got {}",
+            pos.len()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn pick_arg<'a>(
+    pos: &'a [Val],
+    kw: &'a HashMap<String, Val>,
+    idx: usize,
+    keys: &[&str],
+    ctx: &str,
+) -> Result<Option<&'a Val>, String> {
+    let mut found: Option<(&str, &'a Val)> = None;
+    for &k in keys {
+        if let Some(v) = kw.get(k) {
+            if let Some((prev, _)) = found {
+                return Err(format!("{ctx}: duplicate argument '{k}' (conflicts with '{prev}')"));
+            }
+            if idx < pos.len() {
+                return Err(format!("{ctx}: duplicate argument '{k}'"));
+            }
+            found = Some((k, v));
+        }
+    }
+    Ok(found.map(|(_, v)| v).or_else(|| pos.get(idx)))
 }
 
 fn edit_distance(a: &str, b: &str) -> usize {
@@ -679,7 +766,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
 }
 
 struct Parser<'a> {
-    toks: Vec<(Tok, usize)>,
+    toks: Vec<(Tok, u32, u32)>,
     pos: usize,
     end: usize,
     depth: usize,
@@ -717,7 +804,14 @@ impl<'a> Parser<'a> {
     }
     fn line(&self) -> usize {
         let idx = self.pos.min(self.toks.len().saturating_sub(1));
-        self.toks[idx].1
+        self.toks[idx].1 as usize
+    }
+    fn col(&self) -> usize {
+        let idx = self.pos.min(self.toks.len().saturating_sub(1));
+        self.toks[idx].2 as usize
+    }
+    fn loc(&self) -> String {
+        format!("line {}, col {}", self.line(), self.col())
     }
     fn bump(&mut self) -> Tok {
         if self.pos >= self.end {
@@ -796,11 +890,12 @@ impl<'a> Parser<'a> {
             note_val = note_val.or_else(|| pos.first().cloned());
         }
         let note_str = match note_val.as_ref() {
-            Some(v) => v.as_str(ctx)?.trim().to_string(),
+            Some(v) => require_non_empty(v.as_str(ctx)?, "intent note", ctx)?.trim().to_string(),
             None => return Err(format!("{ctx}: missing intent note")),
         };
         let tag = if let Some(w) = kw.get("with").or_else(|| kw.get("target")) {
-            format!("{note_str} (with {})", w.as_str(ctx)?.trim())
+            let ws = require_non_empty(w.as_str(ctx)?, "with", ctx)?.trim();
+            format!("{note_str} (with {ws})")
         } else {
             note_str
         };
@@ -863,12 +958,15 @@ impl<'a> Parser<'a> {
                 }
                 Ok(active.into_iter().map(|(_, m)| m.clone()).collect())
             }
-            Some(Val::Str(s)) if s.trim().eq_ignore_ascii_case("scene") || s.trim().is_empty() => {
+            Some(Val::Str(s)) if s.trim().eq_ignore_ascii_case("scene") => {
                 let active = self.scene.active_assembly_parts();
                 if active.is_empty() {
                     return Err(format!("{ctx}: scene has no active parts"));
                 }
                 Ok(active.into_iter().map(|(_, m)| m.clone()).collect())
+            }
+            Some(Val::Str(s)) if s.trim().is_empty() => {
+                Err(format!("{ctx}: target must not be empty (omit or pass 'scene')"))
             }
             Some(Val::Mesh(m)) => Ok(vec![(**m).clone()]),
             Some(Val::Inst(iv)) => Ok(vec![(*iv.baked).clone()]),
@@ -1471,9 +1569,10 @@ impl<'a> Parser<'a> {
             while matches!(self.peek(), Tok::Pipe) {
                 self.bump();
                 let line = self.line();
+                let col = self.col();
                 let op_name = match self.bump() {
                     Tok::Ident(s) => s,
-                    other => return Err(format!("line {line}: expected op name after '|', got {other:?}")),
+                    other => return Err(format!("line {line}, col {col}: expected op name after '|', got {other:?}")),
                 };
                 let (pos_args, kw_args) = if matches!(self.peek(), Tok::LParen) {
                     self.parse_call_args()?
@@ -1486,7 +1585,7 @@ impl<'a> Parser<'a> {
                     if let Some(mdef) = self.macros.get(&op_name).cloned() {
                         if mdef.params.is_empty() {
                             return Err(format!(
-                                "line {line}: macro '{op_name}' takes 0 parameters and cannot be invoked in pipe position"
+                                "line {line}, col {col}: macro '{op_name}' takes 0 parameters and cannot be invoked in pipe position"
                             ));
                         }
                         if matches!(cur, Val::List(_)) {
@@ -1495,7 +1594,7 @@ impl<'a> Parser<'a> {
                         let mut all_pos = Vec::with_capacity(pos_args.len() + 1);
                         all_pos.push(cur);
                         all_pos.extend(pos_args);
-                        cur = self.eval_macro_call(&op_name, mdef, all_pos, kw_args, line)?;
+                        cur = self.eval_macro_call(&op_name, mdef, all_pos, kw_args, line, col)?;
                         pipe_origin = None;
                         continue;
                     }
@@ -1505,7 +1604,7 @@ impl<'a> Parser<'a> {
                         self.scene.mark_part_consumed(orig);
                     }
                 }
-                cur = self.apply_pipe_val(cur, &op_name, pos_args, kw_args, line)?;
+                cur = self.apply_pipe_val(cur, &op_name, pos_args, kw_args, line, col)?;
                 pipe_origin = None;
             }
             Ok(cur)
@@ -1544,6 +1643,7 @@ impl<'a> Parser<'a> {
     fn parse_add(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_mul()?;
         while matches!(self.peek(), Tok::Plus | Tok::Minus) {
+            let op_loc = self.loc();
             let op = self.bump();
             let rhs = self.parse_mul()?;
             if op == Tok::Plus {
@@ -1552,10 +1652,10 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
-            let a = lhs.as_num("arithmetic")?;
-            let b = rhs.as_num("arithmetic")?;
+            let a = lhs.as_num(&op_loc)?;
+            let b = rhs.as_num(&op_loc)?;
             let r = if op == Tok::Plus { a + b } else { a - b };
-            lhs = Val::Num(check_finite(r, "arithmetic")?);
+            lhs = Val::Num(check_finite(r, &format!("{op_loc}: arithmetic"))?);
         }
         Ok(lhs)
     }
@@ -1563,26 +1663,27 @@ impl<'a> Parser<'a> {
     fn parse_mul(&mut self) -> Result<Val, String> {
         let mut lhs = self.parse_unary()?;
         while matches!(self.peek(), Tok::Star | Tok::Slash | Tok::Percent) {
+            let op_loc = self.loc();
             let op = self.bump();
             let rhs = self.parse_unary()?;
-            let a = lhs.as_num("arithmetic")?;
-            let b = rhs.as_num("arithmetic")?;
+            let a = lhs.as_num(&op_loc)?;
+            let b = rhs.as_num(&op_loc)?;
             let r = match op {
                 Tok::Star => a * b,
                 Tok::Slash => {
                     if b == 0.0 {
-                        return Err("arithmetic: division by zero".into());
+                        return Err(format!("{op_loc}: arithmetic: division by zero"));
                     }
                     a / b
                 }
                 _ => {
                     if b == 0.0 {
-                        return Err("arithmetic: modulo by zero".into());
+                        return Err(format!("{op_loc}: arithmetic: modulo by zero"));
                     }
                     a % b
                 }
             };
-            lhs = Val::Num(check_finite(r, "arithmetic")?);
+            lhs = Val::Num(check_finite(r, &format!("{op_loc}: arithmetic"))?);
         }
         Ok(lhs)
     }
@@ -1590,13 +1691,15 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<Val, String> {
         self.enter()?;
         let res = if matches!(self.peek(), Tok::Minus) {
+            let op_loc = self.loc();
             self.bump();
             let v = self.parse_unary()?;
-            Ok(Val::Num(check_finite(-v.as_num("unary '-'")?, "unary '-'")?))
+            Ok(Val::Num(check_finite(-v.as_num(&op_loc)?, &format!("{op_loc}: unary '-'"))?))
         } else if matches!(self.peek(), Tok::Plus) {
+            let op_loc = self.loc();
             self.bump();
             let v = self.parse_unary()?;
-            Ok(Val::Num(check_finite(v.as_num("unary '+'")?, "unary '+'")?))
+            Ok(Val::Num(check_finite(v.as_num(&op_loc)?, &format!("{op_loc}: unary '+'"))?))
         } else {
             self.parse_atom()
         };
@@ -1656,6 +1759,7 @@ impl<'a> Parser<'a> {
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
     fn parse_atom(&mut self) -> Result<Val, String> {
         let line = self.line();
+        let col = self.col();
         match self.bump() {
             Tok::Num(n) => Ok(Val::Num(n)),
             Tok::Str(s) => Ok(Val::Str(s)),
@@ -1808,7 +1912,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(id) => {
                 if matches!(self.peek(), Tok::LParen) {
                     let (pos_args, kw_args) = self.parse_call_args()?;
-                    return self.eval_call(&id, pos_args, kw_args, line);
+                    return self.eval_call(&id, pos_args, kw_args, line, col);
                 }
                 match id.as_str() {
                     "true" | "True" => Ok(Val::Bool(true)),
@@ -1821,7 +1925,7 @@ impl<'a> Parser<'a> {
                         } else if let Ok(m) = self.scene.get_part(&id) {
                             Ok(Val::Mesh(Arc::clone(m)))
                         } else if matches!(id.to_ascii_lowercase().as_str(), "inf" | "infinity" | "nan") {
-                            Err(format!("line {line}: non-finite numeric literal '{id}'"))
+                            Err(format!("line {line}, col {col}: non-finite numeric literal '{id}'"))
                         } else if matches!(
                             id.as_str(),
                             "vertical"
@@ -1945,8 +2049,9 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<Val, String> {
-        let ctx = format!("line {line}: {name}()");
+        let ctx = format!("line {line}, col {col}: {name}()");
         if self.macro_depth >= MAX_MACRO_DEPTH {
             return Err(format!(
                 "{ctx}: maximum macro call depth ({MAX_MACRO_DEPTH}) exceeded"
@@ -2005,11 +2110,12 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<Val, String> {
         if let Some(mdef) = self.macros.get(name).cloned() {
-            return self.eval_macro_call(name, mdef, pos, kw, line);
+            return self.eval_macro_call(name, mdef, pos, kw, line, col);
         }
-        self.eval_builtin_call(name, pos, kw, line)
+        self.eval_builtin_call(name, pos, kw, line, col)
     }
 
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
@@ -2020,22 +2126,15 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<Val, String> {
-        let ctx = format!("line {line}: {name}()");
+        let ctx = format!("line {line}, col {col}: {name}()");
         if let Some(allowed) = allowed_call_kwargs(name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
         let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
-            for &k in keys {
-                if let Some(v) = kw.get(k) {
-                    if idx < pos.len() {
-                        return Err(format!("{ctx}: duplicate argument '{k}'"));
-                    }
-                    return v.as_num(&ctx);
-                }
-            }
-            if idx < pos.len() {
-                pos[idx].as_num(&ctx)
+            if let Some(v) = pick_arg(&pos, &kw, idx, keys, &ctx)? {
+                v.as_num(&ctx)
             } else if let Some(d) = def {
                 Ok(d)
             } else {
@@ -2054,26 +2153,26 @@ impl<'a> Parser<'a> {
 
         // Math helpers, range(), & spatial inspection queries
         match name {
-            "sqrt" => return Ok(Val::Num(check_finite(get_1()?.sqrt(), "sqrt")?)),
-            "sin" => return Ok(Val::Num(check_finite(mmcad_core::det_math::sin(get_1()?), "sin")?)),
-            "cos" => return Ok(Val::Num(check_finite(mmcad_core::det_math::cos(get_1()?), "cos")?)),
-            "tan" => return Ok(Val::Num(check_finite(mmcad_core::det_math::tan(get_1()?), "tan")?)),
-            "asin" => return Ok(Val::Num(check_finite(mmcad_core::det_math::asin(get_1()?), "asin")?)),
-            "acos" => return Ok(Val::Num(check_finite(mmcad_core::det_math::acos(get_1()?), "acos")?)),
-            "atan" => return Ok(Val::Num(check_finite(mmcad_core::det_math::atan(get_1()?), "atan")?)),
-            "abs" => return Ok(Val::Num(check_finite(get_1()?.abs(), "abs")?)),
-            "deg" => return Ok(Val::Num(check_finite(get_1()?.to_degrees(), "deg")?)),
-            "rad" => return Ok(Val::Num(check_finite(get_1()?.to_radians(), "rad")?)),
-            "floor" => return Ok(Val::Num(check_finite(get_1()?.floor(), "floor")?)),
-            "ceil" => return Ok(Val::Num(check_finite(get_1()?.ceil(), "ceil")?)),
-            "round" => return Ok(Val::Num(check_finite(get_1()?.round(), "round")?)),
+            "sqrt" => return Ok(Val::Num(check_finite(get_1()?.sqrt(), &ctx)?)),
+            "sin" => return Ok(Val::Num(check_finite(mmcad_core::det_math::sin(get_1()?), &ctx)?)),
+            "cos" => return Ok(Val::Num(check_finite(mmcad_core::det_math::cos(get_1()?), &ctx)?)),
+            "tan" => return Ok(Val::Num(check_finite(mmcad_core::det_math::tan(get_1()?), &ctx)?)),
+            "asin" => return Ok(Val::Num(check_finite(mmcad_core::det_math::asin(get_1()?), &ctx)?)),
+            "acos" => return Ok(Val::Num(check_finite(mmcad_core::det_math::acos(get_1()?), &ctx)?)),
+            "atan" => return Ok(Val::Num(check_finite(mmcad_core::det_math::atan(get_1()?), &ctx)?)),
+            "abs" => return Ok(Val::Num(check_finite(get_1()?.abs(), &ctx)?)),
+            "deg" => return Ok(Val::Num(check_finite(get_1()?.to_degrees(), &ctx)?)),
+            "rad" => return Ok(Val::Num(check_finite(get_1()?.to_radians(), &ctx)?)),
+            "floor" => return Ok(Val::Num(check_finite(get_1()?.floor(), &ctx)?)),
+            "ceil" => return Ok(Val::Num(check_finite(get_1()?.ceil(), &ctx)?)),
+            "round" => return Ok(Val::Num(check_finite(get_1()?.round(), &ctx)?)),
             "atan2" => {
                 if pos.len() > 2 {
                     return Err(format!("{ctx}: expected 2 arguments, got {}", pos.len()));
                 }
                 let y = get_num(0, "y", None)?;
                 let x = get_num(1, "x", None)?;
-                return Ok(Val::Num(check_finite(mmcad_core::det_math::atan2(y, x), "atan2")?));
+                return Ok(Val::Num(check_finite(mmcad_core::det_math::atan2(y, x), &ctx)?));
             }
             "pow" => {
                 if pos.len() > 2 {
@@ -2081,7 +2180,7 @@ impl<'a> Parser<'a> {
                 }
                 let base = get_num_any(0, &["base", "x"], None)?;
                 let exp = get_num_any(1, &["exp", "y", "p"], None)?;
-                return Ok(Val::Num(check_finite(mmcad_core::det_math::powf(base, exp), "pow")?));
+                return Ok(Val::Num(check_finite(mmcad_core::det_math::powf(base, exp), &ctx)?));
             }
             "clamp" => {
                 if pos.len() > 3 {
@@ -2093,15 +2192,16 @@ impl<'a> Parser<'a> {
                 if lo > hi {
                     return Err(format!("{ctx}: clamp requires lo <= hi (got lo={lo}, hi={hi})"));
                 }
-                return Ok(Val::Num(check_finite(x.max(lo).min(hi), "clamp")?));
+                return Ok(Val::Num(check_finite(x.max(lo).min(hi), &ctx)?));
             }
             "min" | "max" => {
                 let is_min = name == "min";
                 let fold = |a: f64, b: f64| if is_min { a.min(b) } else { a.max(b) };
                 if !kw.is_empty() {
+                    check_max_pos(&pos, 2, &ctx)?;
                     let a = get_num(0, "a", None)?;
                     let b = get_num(1, "b", None)?;
-                    return Ok(Val::Num(check_finite(fold(a, b), name)?));
+                    return Ok(Val::Num(check_finite(fold(a, b), &ctx)?));
                 }
                 if pos.len() == 1 {
                     if let Val::List(items) = &pos[0] {
@@ -2112,7 +2212,7 @@ impl<'a> Parser<'a> {
                         for it in &items[1..] {
                             acc = fold(acc, it.as_num(&ctx)?);
                         }
-                        return Ok(Val::Num(check_finite(acc, name)?));
+                        return Ok(Val::Num(check_finite(acc, &ctx)?));
                     }
                 }
                 if pos.len() < 2 {
@@ -2124,7 +2224,7 @@ impl<'a> Parser<'a> {
                 for it in &pos[1..] {
                     acc = fold(acc, it.as_num(&ctx)?);
                 }
-                return Ok(Val::Num(check_finite(acc, name)?));
+                return Ok(Val::Num(check_finite(acc, &ctx)?));
             }
             "range" => {
                 let (start, stop, step) = match pos.len() {
@@ -2162,7 +2262,8 @@ impl<'a> Parser<'a> {
                 return Ok(Val::List(vals));
             }
             "bezier" => {
-                let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let ctrl = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
                 let segs = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(24.0))?, "segs", 1, &ctx)?;
                 warn_if_clamped(self.scene, "bezier", "segs", segs, 4, 128);
@@ -2170,7 +2271,8 @@ impl<'a> Parser<'a> {
                 return Ok(Val::List(pts.into_iter().map(|p| Val::List(vec![Val::Num(p.x), Val::Num(p.y), Val::Num(p.z)])).collect()));
             }
             "nurbs" | "bspline" => {
-                let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let ctrl = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
                 let degree = crate::parse_count(get_num_any(1, &["degree", "deg"], Some(3.0))?, "degree", 1, &ctx)?;
                 let segs = crate::parse_count(get_num_any(2, &["segs", "segments"], Some(32.0))?, "segs", 1, &ctx)?;
@@ -2273,8 +2375,9 @@ impl<'a> Parser<'a> {
                 return Ok(Val::List(vec![Val::Num(n.x), Val::Num(n.y), Val::Num(n.z)]));
             }
             "clearance" => {
-                let va = pos.first().or_else(|| kw.get("a")).ok_or(format!("{ctx}: missing part a"))?;
-                let vb = pos.get(1).or_else(|| kw.get("b")).ok_or(format!("{ctx}: missing part b"))?;
+                check_max_pos(&pos, 2, &ctx)?;
+                let va = pick_arg(&pos, &kw, 0, &["a"], &ctx)?.ok_or(format!("{ctx}: missing part a"))?;
+                let vb = pick_arg(&pos, &kw, 1, &["b"], &ctx)?.ok_or(format!("{ctx}: missing part b"))?;
                 let ma = va.as_mesh_list(&ctx).or_else(|_| va.as_mesh(&ctx).map(|m| vec![m]))?;
                 let mb = vb.as_mesh_list(&ctx).or_else(|_| vb.as_mesh(&ctx).map(|m| vec![m]))?;
                 let mut best: Option<mmcad_core::spatial::SignedClearanceReport> = None;
@@ -2309,31 +2412,35 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Num(rep.signed_distance));
             }
             "connected" => {
-                let target_v = pos.first().or_else(|| kw.get("target")).or_else(|| kw.get("parts"));
-                let tol = kw.get("tol").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                check_max_pos(&pos, 2, &ctx)?;
+                let target_v = pick_arg(&pos, &kw, 0, &["target", "parts"], &ctx)?;
+                let tol = get_num(1, "tol", Some(1e-3))?;
                 return self.eval_connected_op(target_v, tol, &ctx);
             }
             "grounded" => {
-                let target_v = pos.first().or_else(|| kw.get("target")).or_else(|| kw.get("parts"));
-                let z_plane = kw.get("z").or_else(|| kw.get("z_plane")).or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let tol = kw.get("tol").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                check_max_pos(&pos, 3, &ctx)?;
+                let target_v = pick_arg(&pos, &kw, 0, &["target", "parts"], &ctx)?;
+                let z_plane = get_num_any(1, &["z", "z_plane"], Some(0.0))?;
+                let tol = get_num(2, "tol", Some(1e-3))?;
                 return self.eval_grounded_op(target_v, z_plane, tol, &ctx);
             }
             "wall_around_hole" => {
-                let part_v = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?;
+                check_max_pos(&pos, 2, &ctx)?;
+                let part_v = pick_arg(&pos, &kw, 0, &["part"], &ctx)?.ok_or(format!("{ctx}: missing part"))?;
                 return self.eval_hole_wall_op(part_v, pos.get(1), &kw, &ctx);
             }
             "fillet2d" | "fillet_2d" => {
-                let pts_v = kw
-                    .get("points")
-                    .or_else(|| kw.get("pts"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let pts_v = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing 2D points"))?;
                 return eval_fillet2d_val(self.scene, pts_v, pos.get(1), &kw, &ctx);
             }
             "component" | "group" => {
                 let mut meshes = Vec::new();
                 if let Some(pv) = kw.get("parts").or_else(|| kw.get("items")) {
+                    if !pos.is_empty() {
+                        return Err(format!("{ctx}: cannot combine positional meshes with parts=/items="));
+                    }
                     self.mark_consumed_val(pv);
                     pv.collect_meshes_rec(&mut meshes, &ctx)?;
                 } else {
@@ -2358,7 +2465,7 @@ impl<'a> Parser<'a> {
                 }
                 let mut rest = pos;
                 let base = rest.remove(0);
-                return self.apply_pipe_val(base, "pivot", rest, kw, line);
+                return self.apply_pipe_val(base, "pivot", rest, kw, line, col);
             }
             "socket" | "marker" => {
                 let target = kw
@@ -2367,7 +2474,7 @@ impl<'a> Parser<'a> {
                     .or_else(|| if !pos.is_empty() && matches!(pos[0], Val::Mesh(_) | Val::Inst(_)) { Some(pos[0].clone()) } else { None })
                     .ok_or(format!("{ctx}: missing target mesh or instance"))?;
                 let rest = if kw.contains_key("part") { pos } else { pos[1..].to_vec() };
-                return self.apply_pipe_val(target, "socket", rest, kw, line);
+                return self.apply_pipe_val(target, "socket", rest, kw, line, col);
             }
             "extras" | "node_extras" | "mat_extras" => {
                 if pos.is_empty() {
@@ -2375,41 +2482,58 @@ impl<'a> Parser<'a> {
                 }
                 let mut rest = pos;
                 let base = rest.remove(0);
-                return self.apply_pipe_val(base, name, rest, kw, line);
+                return self.apply_pipe_val(base, name, rest, kw, line, col);
             }
             "section" => {
-                let m = pos.first().or_else(|| kw.get("part")).ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
+                check_max_pos(&pos, 2, &ctx)?;
+                let m = pick_arg(&pos, &kw, 0, &["part"], &ctx)?.ok_or(format!("{ctx}: missing part"))?.as_mesh(&ctx)?;
                 let z = get_num(1, "z", Some(0.0))?;
                 let rep = mmcad_core::spatial::section_z(&m, z);
                 self.scene.push_note(rep.summary("part"));
                 return Ok(Val::Num(rep.area));
             }
             "checkpoint" => {
-                let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let tag = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["name", "tag"], &ctx)?.ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?,
+                    "tag",
+                    &ctx,
+                )?;
                 self.scene.checkpoint(tag);
                 return Ok(Val::Bool(true));
             }
             "rollback" => {
-                let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let tag = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["name", "tag"], &ctx)?.ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?,
+                    "tag",
+                    &ctx,
+                )?;
                 self.scene.rollback(tag).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
             "undo" => {
+                check_max_pos(&pos, 0, &ctx)?;
                 self.scene.undo().map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
             "del" | "remove" => {
-                let target = pos.first().or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing part name"))?.as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let target = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["name", "tag"], &ctx)?.ok_or(format!("{ctx}: missing part name"))?.as_str(&ctx)?,
+                    "part name",
+                    &ctx,
+                )?;
                 self.scene.remove_part(target).map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
             "units" | "unit" => {
-                let raw = pos
-                    .first()
-                    .or_else(|| kw.get("unit"))
-                    .or_else(|| kw.get("name"))
-                    .ok_or(format!("{ctx}: missing unit (mm|cm|m|in)"))?
-                    .as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let raw = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["unit", "name"], &ctx)?.ok_or(format!("{ctx}: missing unit (mm|cm|m|in)"))?.as_str(&ctx)?,
+                    "unit",
+                    &ctx,
+                )?;
                 let u = mmcad_core::LengthUnit::parse(raw).map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.unit = u;
                 return Ok(Val::Str(u.as_str().to_string()));
@@ -2418,7 +2542,7 @@ impl<'a> Parser<'a> {
             "noise" | "fbm" | "ridged" | "strata" | "waves"
             | "vary" | "phyllotaxis" | "frame" | "frames" | "tips"
             | "scatter" | "filter" | "offset" | "jitter" | "snap" | "place" | "merge" | "join" | "inst" => {
-                return self.eval_nature_val_call(name, pos, kw, line, &ctx);
+                return self.eval_nature_val_call(name, pos, kw, line, col, &ctx);
             }
             // Functional call equivalents of pipeline ops: e.g. cut(base, cyl(...)), union([m1, m2, ...])
             "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "bevel" | "shell"
@@ -2465,7 +2589,7 @@ impl<'a> Parser<'a> {
                     self.mark_consumed_val(&base_val);
                 }
                 let base = base_val.as_mesh(&ctx)?;
-                let out = self.apply_pipe_op(base, name, rest, kw, line)?;
+                let out = self.apply_pipe_op(base, name, rest, kw, line, col)?;
                 return Ok(Val::Mesh(Arc::new(out)));
             }
             "intent" => return self.eval_intent_call(pos, kw, &ctx),
@@ -2475,6 +2599,7 @@ impl<'a> Parser<'a> {
         let op_id = self.scene.next_op();
         let mut mesh = match name {
             "box" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let sx = get_num_any(0, &["sx", "x", "w", "width"], None)?;
                 let sy = get_num_any(1, &["sy", "y", "d", "depth"], Some(sx))?;
                 let sz = get_num_any(2, &["sz", "z", "h", "height"], Some(sy))?;
@@ -2484,6 +2609,7 @@ impl<'a> Parser<'a> {
                 mmcad_core::primitives::make_box(sx, sy, sz, op_id)
             }
             "cyl" | "cylinder" | "prism" => {
+                check_max_pos(&pos, 4, &ctx)?;
                 let r = get_num_any(0, &["r", "radius"], None)?;
                 let h = get_num_any(1, &["h", "height", "len", "length"], None)?;
                 if !r.is_finite() || !h.is_finite() || r <= 1e-9 || h <= 1e-9 {
@@ -2497,19 +2623,17 @@ impl<'a> Parser<'a> {
                 )?;
                 warn_if_clamped(self.scene, "cyl", "segs", segs, 3, 128);
                 let mut m = mmcad_core::primitives::make_cylinder(r, h, segs, op_id);
-                let axis = kw
-                    .get("axis")
-                    .or_else(|| pos.get(3))
-                    .and_then(|v| v.as_str(&ctx).ok())
-                    .unwrap_or("z");
-                match axis.to_lowercase().as_str() {
-                    "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                    "y" => m.rotate_deg(90.0, 0.0, 0.0),
-                    _ => {}
+                if let Some(ax_val) = pick_arg(&pos, &kw, 3, &["axis"], &ctx)? {
+                    match parse_axis_xyz(ax_val, &ctx)? {
+                        'x' => m.rotate_deg(0.0, 90.0, 0.0),
+                        'y' => m.rotate_deg(90.0, 0.0, 0.0),
+                        _ => {}
+                    }
                 }
                 m
             }
             "cone" | "frustum" => {
+                check_max_pos(&pos, 5, &ctx)?;
                 let r0 = get_num_any(0, &["r0", "r_bot", "r_bottom"], None)?;
                 let r1 = get_num_any(1, &["r1", "r_top"], None)?;
                 let h = get_num_any(2, &["h", "height"], None)?;
@@ -2519,16 +2643,17 @@ impl<'a> Parser<'a> {
                 let segs = crate::parse_count(get_num_any(3, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
                 warn_if_clamped(self.scene, "cone", "segs", segs, 3, 128);
                 let mut m = mmcad_core::primitives::make_cone(r0, r1, h, segs, op_id);
-                if let Some(ax) = kw.get("axis").and_then(|v| v.as_str(&ctx).ok()) {
-                    match ax.to_lowercase().as_str() {
-                        "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                        "y" => m.rotate_deg(90.0, 0.0, 0.0),
+                if let Some(ax_val) = pick_arg(&pos, &kw, 4, &["axis"], &ctx)? {
+                    match parse_axis_xyz(ax_val, &ctx)? {
+                        'x' => m.rotate_deg(0.0, 90.0, 0.0),
+                        'y' => m.rotate_deg(90.0, 0.0, 0.0),
                         _ => {}
                     }
                 }
                 m
             }
             "sphere" => {
+                check_max_pos(&pos, 2, &ctx)?;
                 let r = get_num_any(0, &["r", "radius"], None)?;
                 if !r.is_finite() || r <= 1e-9 {
                     return Err(format!("{ctx}: sphere requires positive radius (r={r})"));
@@ -2538,6 +2663,7 @@ impl<'a> Parser<'a> {
                 mmcad_core::primitives::make_sphere(r, segs, (segs / 2).max(12), op_id)
             }
             "torus" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let maj = get_num_any(0, &["R", "major"], None)?;
                 let min = get_num_any(1, &["r", "minor"], None)?;
                 if !maj.is_finite() || !min.is_finite() || maj <= 1e-9 || min <= 1e-9 {
@@ -2548,11 +2674,8 @@ impl<'a> Parser<'a> {
                 mmcad_core::primitives::make_torus(maj, min, segs, (segs / 2).max(12), op_id)
             }
             "revolve" => {
-                let prof_val = kw
-                    .get("profile")
-                    .or_else(|| kw.get("points"))
-                    .or_else(|| kw.get("pts"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let prof_val = pick_arg(&pos, &kw, 0, &["profile", "points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing profile list"))?;
                 let prof = prof_val.as_vec2_list(&ctx)?;
                 let segs_raw = crate::parse_count(get_num_any(1, &["segs", "segments"], Some(32.0))?, "segs", 3, &ctx)?;
@@ -2579,7 +2702,8 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "arc_tube" => {
-                let center = if let Some(v) = kw.get("center").or_else(|| kw.get("at")).or_else(|| pos.first()) {
+                check_max_pos(&pos, 7, &ctx)?;
+                let center = if let Some(v) = pick_arg(&pos, &kw, 0, &["center", "at"], &ctx)? {
                     v.as_vec3(&ctx)?
                 } else {
                     Vec3::ZERO
@@ -2600,10 +2724,8 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "tube" => {
-                let pts = kw
-                    .get("points")
-                    .or_else(|| kw.get("pts"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let pts = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec3_list(&ctx)?;
                 let r = get_num_any(1, &["r", "radius"], Some(0.08))?;
@@ -2613,16 +2735,16 @@ impl<'a> Parser<'a> {
                 mmcad_core::primitives::make_tube(&pts, r, segs, closed, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "extrude2d" => {
-                let pts = kw
-                    .get("points")
-                    .or_else(|| kw.get("pts"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let pts = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec2_list(&ctx)?;
                 let plane = match kw.get("plane") {
                     None => mmcad_core::primitives::SketchPlane::Xy,
-                    Some(v) => mmcad_core::primitives::SketchPlane::parse(v.as_str(&ctx)?)
-                        .map_err(|e| format!("{ctx}: {e}"))?,
+                    Some(v) => mmcad_core::primitives::SketchPlane::parse(
+                        require_non_empty(v.as_str(&ctx)?, "plane", &ctx)?,
+                    )
+                    .map_err(|e| format!("{ctx}: {e}"))?,
                 };
                 let (lo_keys, hi_keys): (&[&str], &[&str]) = match plane {
                     mmcad_core::primitives::SketchPlane::Xy => (&["z0"], &["z1"]),
@@ -2726,10 +2848,8 @@ impl<'a> Parser<'a> {
                 }
             }
             "bevel_extrude" | "ridge_extrude" => {
-                let pts = kw
-                    .get("points")
-                    .or_else(|| kw.get("pts"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 5, &ctx)?;
+                let pts = pick_arg(&pos, &kw, 0, &["points", "pts"], &ctx)?
                     .ok_or(format!("{ctx}: missing points"))?
                     .as_vec2_list(&ctx)?;
                 let z0 = get_num(1, "z0", Some(-0.05))?;
@@ -2779,6 +2899,7 @@ impl<'a> Parser<'a> {
                 m
             }
             "pipe" | "hollow_cyl" => {
+                check_max_pos(&pos, 5, &ctx)?;
                 let r_out = get_num_any(0, &["r_out", "ro", "outer", "r"], None)?;
                 let r_in = get_num_any(1, &["r_in", "ri", "inner"], None)?;
                 let h = get_num_any(2, &["h", "height", "len", "length"], None)?;
@@ -2786,23 +2907,18 @@ impl<'a> Parser<'a> {
                 warn_if_clamped(self.scene, "pipe", "segs", segs, 6, 128);
                 let mut m = mmcad_core::primitives::make_pipe(r_out, r_in, h, segs, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?;
-                let axis = kw
-                    .get("axis")
-                    .or_else(|| pos.get(4))
-                    .and_then(|v| v.as_str(&ctx).ok())
-                    .unwrap_or("z");
-                match axis.to_lowercase().as_str() {
-                    "x" => m.rotate_deg(0.0, 90.0, 0.0),
-                    "y" => m.rotate_deg(90.0, 0.0, 0.0),
-                    _ => {}
+                if let Some(ax_val) = pick_arg(&pos, &kw, 4, &["axis"], &ctx)? {
+                    match parse_axis_xyz(ax_val, &ctx)? {
+                        'x' => m.rotate_deg(0.0, 90.0, 0.0),
+                        'y' => m.rotate_deg(90.0, 0.0, 0.0),
+                        _ => {}
+                    }
                 }
                 m
             }
             "loft" => {
-                let secs_val = kw
-                    .get("sections")
-                    .or_else(|| kw.get("profiles"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let secs_val = pick_arg(&pos, &kw, 0, &["sections", "profiles"], &ctx)?
                     .ok_or(format!("{ctx}: missing sections [(z, [(x,y),...]), ...]"))?;
                 let mut sections: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
                 if let Val::List(items) = secs_val {
@@ -2825,11 +2941,8 @@ impl<'a> Parser<'a> {
                 mmcad_core::primitives::make_loft(&sections, segs, op_id).map_err(|e| format!("{ctx}: {e}"))?
             }
             "loft3d" => {
-                let secs_val = kw
-                    .get("sections")
-                    .or_else(|| kw.get("profiles"))
-                    .or_else(|| kw.get("loops"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 6, &ctx)?;
+                let secs_val = pick_arg(&pos, &kw, 0, &["sections", "profiles", "loops"], &ctx)?
                     .ok_or(format!("{ctx}: missing sections"))?;
                 let Val::List(items) = secs_val else {
                     return Err(format!("{ctx}: sections must be a list"));
@@ -2911,6 +3024,7 @@ impl<'a> Parser<'a> {
                 .map_err(|e| format!("{ctx}: {e}"))?
             }
             "thread" | "helix" => {
+                check_max_pos(&pos, 5, &ctx)?;
                 let r_min = get_num_any(0, &["r_minor", "r_min", "r_in", "r"], None)?;
                 let r_maj = get_num_any(1, &["r_major", "r_maj", "r_out"], Some(r_min * 1.15))?;
                 let pitch = get_num_any(2, &["pitch", "p"], Some(r_min * 0.3))?;
@@ -2937,14 +3051,11 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "sweep" => {
-                let prof = kw
-                    .get("profile")
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let prof = pick_arg(&pos, &kw, 0, &["profile"], &ctx)?
                     .ok_or(format!("{ctx}: missing 2D profile"))?
                     .as_vec2_list(&ctx)?;
-                let path = kw
-                    .get("path")
-                    .or_else(|| pos.get(1))
+                let path = pick_arg(&pos, &kw, 1, &["path"], &ctx)?
                     .ok_or(format!("{ctx}: missing 3D path"))?
                     .as_vec3_list(&ctx)?;
                 let closed = kw.get("closed").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
@@ -3126,26 +3237,29 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "text3d" | "text" => {
-                let txt = kw
-                    .get("text")
-                    .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing text string"))?
-                    .as_str(&ctx)?;
+                check_max_pos(&pos, 3, &ctx)?;
+                let txt = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["text"], &ctx)?
+                        .ok_or(format!("{ctx}: missing text string"))?
+                        .as_str(&ctx)?,
+                    "text",
+                    &ctx,
+                )?;
                 let h = get_num_any(1, &["size", "h", "height"], Some(0.5))?;
                 let d = get_num_any(2, &["depth", "d", "t"], Some(0.1))?;
                 mmcad_core::primitives::make_text_3d(txt, h, d, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
             "load" | "import" => {
-                let path_or_key = kw
-                    .get("path")
-                    .or_else(|| kw.get("file"))
-                    .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing path/asset string"))?
-                    .as_str(&ctx)?;
-                let yup = kw
-                    .get("yup")
-                    .or_else(|| pos.get(1))
+                check_max_pos(&pos, 2, &ctx)?;
+                let path_or_key = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["path", "file"], &ctx)?
+                        .ok_or(format!("{ctx}: missing path/asset string"))?
+                        .as_str(&ctx)?,
+                    "path",
+                    &ctx,
+                )?;
+                let yup = pick_arg(&pos, &kw, 1, &["yup"], &ctx)?
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
                 self.scene
@@ -3212,26 +3326,31 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<Val, String> {
-        let ctx = format!("line {line}: | {op_name}()");
+        let ctx = format!("line {line}, col {col}: | {op_name}()");
         if let Some(allowed) = allowed_pipe_kwargs(op_name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
         let op_id = self.scene.next_op();
         match op_name {
             "fillet2d" | "fillet_2d" => {
+                check_max_pos(&pos, 1, &ctx)?;
                 return eval_fillet2d_val(self.scene, &cur, pos.first(), &kw, &ctx);
             }
             "connected" => {
-                let tol = kw.get("tol").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                check_max_pos(&pos, 1, &ctx)?;
+                let tol = pick_arg(&pos, &kw, 0, &["tol"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
                 return self.eval_connected_op(Some(&cur), tol, &ctx);
             }
             "grounded" => {
-                let z_plane = kw.get("z").or_else(|| kw.get("z_plane")).or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let tol = kw.get("tol").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
+                check_max_pos(&pos, 2, &ctx)?;
+                let z_plane = pick_arg(&pos, &kw, 0, &["z", "z_plane"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let tol = pick_arg(&pos, &kw, 1, &["tol"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1e-3);
                 return self.eval_grounded_op(Some(&cur), z_plane, tol, &ctx);
             }
             "wall_around_hole" => {
+                check_max_pos(&pos, 1, &ctx)?;
                 return self.eval_hole_wall_op(&cur, pos.first(), &kw, &ctx);
             }
             "pivot" => {
@@ -3338,17 +3457,19 @@ impl<'a> Parser<'a> {
                 return Ok(Val::Inst(iv));
             }
             "tips" => {
+                check_max_pos(&pos, 0, &ctx)?;
                 let m = cur.as_mesh(&ctx)?;
                 Ok(Val::Frames(m.tip_frames))
             }
             "scatter" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let m = cur.as_mesh(&ctx)?;
-                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first())
+                let cnt_v = pick_arg(&pos, &kw, 0, &["count", "n"], &ctx)?
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(24.0);
                 let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
-                let min_dist = kw.get("min_dist").or_else(|| pos.get(1))
+                let min_dist = pick_arg(&pos, &kw, 1, &["min_dist"], &ctx)?
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let seed = kw.get("seed").or_else(|| pos.get(2))
+                let seed = pick_arg(&pos, &kw, 2, &["seed"], &ctx)?
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
                 let frames = mmcad_core::nature::scatter_mesh(
                     &m,
@@ -3359,6 +3480,7 @@ impl<'a> Parser<'a> {
                 Ok(Val::Frames(frames))
             }
             "filter" => {
+                check_max_pos(&pos, 0, &ctx)?;
                 let frames = cur.as_frames(&ctx)?;
                 let min_nz_slope = kw.get("max_slope")
                     .map(|v| v.as_num(&ctx))
@@ -3379,6 +3501,7 @@ impl<'a> Parser<'a> {
                 )))
             }
             "offset" => {
+                check_max_pos(&pos, 1, &ctx)?;
                 let frames = cur.as_frames(&ctx)?;
                 let (dist, delta) = if let Some(dv) = kw.get("delta") {
                     (kw.get("dist").or_else(|| kw.get("d")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0), Some(dv.as_vec3(&ctx)?))
@@ -3458,9 +3581,10 @@ impl<'a> Parser<'a> {
                 }
             }
             "snap" => {
-                let target = pos.first().or_else(|| kw.get("target"))
+                check_max_pos(&pos, 3, &ctx)?;
+                let target = pick_arg(&pos, &kw, 0, &["target"], &ctx)?
                     .ok_or(format!("{ctx}: missing target mesh"))?.as_mesh(&ctx)?;
-                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let offset = pick_arg(&pos, &kw, 1, &["offset"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 match cur {
                     Val::Mesh(prop) => {
                         let upright = kw.get("upright").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
@@ -3531,8 +3655,8 @@ impl<'a> Parser<'a> {
                 Ok(Val::Mesh(Arc::new(out)))
             }
             _ => {
-                let base = cur.as_mesh(&format!("line {line}: pipe into '{op_name}'"))?;
-                let next_mesh = self.apply_pipe_op(base, op_name, pos, kw, line)?;
+                let base = cur.as_mesh(&format!("line {line}, col {col}: pipe into '{op_name}'"))?;
+                let next_mesh = self.apply_pipe_op(base, op_name, pos, kw, line, col)?;
                 Ok(Val::Mesh(Arc::new(next_mesh)))
             }
         }
@@ -3758,11 +3882,12 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<PolyMesh, String> {
         let intents = mesh.intents.clone();
         let allow_overlap = mesh.allow_overlap;
         let inverted_shell = mesh.inverted_shell;
-        let mut out = self.apply_pipe_op_inner(mesh, op_name, pos, kw, line)?;
+        let mut out = self.apply_pipe_op_inner(mesh, op_name, pos, kw, line, col)?;
         if op_name != "remesh" {
             out.allow_overlap |= allow_overlap;
             out.inverted_shell |= inverted_shell;
@@ -3782,8 +3907,9 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
     ) -> Result<PolyMesh, String> {
-        let ctx = format!("line {line}: | {op_name}()");
+        let ctx = format!("line {line}, col {col}: | {op_name}()");
         if let Some(allowed) = allowed_pipe_kwargs(op_name) {
             check_allowed_kwargs(&kw, allowed, &ctx)?;
         }
@@ -3801,7 +3927,10 @@ impl<'a> Parser<'a> {
                     .ok_or(format!("{ctx}: missing operand"))?;
                 self.mark_consumed_val(operand);
                 let b_tag = if kind == BoolOp::Difference {
-                    kw.get("tag").map(|v| v.as_str(&ctx)).transpose()?
+                    match kw.get("tag") {
+                        Some(v) => Some(require_non_empty(v.as_str(&ctx)?, "tag", &ctx)?),
+                        None => None,
+                    }
                 } else {
                     None
                 };
@@ -3871,17 +4000,13 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "bevel" => {
-                let sel_s = kw.get("edges").or_else(|| pos.first()).ok_or(format!("{ctx}: missing edges selector"))?.as_str(&ctx)?;
-                let sel = EdgeSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
-                let w = kw
-                    .get("w")
-                    .or_else(|| kw.get("width"))
-                    .or_else(|| kw.get("r"))
-                    .or_else(|| kw.get("radius"))
-                    .or_else(|| pos.get(1))
+                check_max_pos(&pos, 3, &ctx)?;
+                let sel_s = pick_arg(&pos, &kw, 0, &["edges"], &ctx)?.ok_or(format!("{ctx}: missing edges selector"))?.as_str(&ctx)?;
+                let sel = EdgeSelector::parse_simple(require_non_empty(sel_s, "edges", &ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                let w = pick_arg(&pos, &kw, 1, &["w", "width", "r", "radius"], &ctx)?
                     .ok_or(format!("{ctx}: missing width"))?
                     .as_num(&ctx)?;
-                let segs_v = kw.get("segs").or_else(|| kw.get("segments")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let segs_v = pick_arg(&pos, &kw, 2, &["segs", "segments"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
                 let segs = crate::parse_count(segs_v, "segs", 1, &ctx)?;
                 warn_if_clamped(self.scene, "bevel", "segs", segs, 1, 8);
                 let angle_deg = kw.get("angle").or_else(|| kw.get("slope")).map(|v| v.as_num(&ctx)).transpose()?;
@@ -3889,41 +4014,37 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             "shell" => {
-                let t = kw
-                    .get("t")
-                    .or_else(|| kw.get("thickness"))
-                    .or_else(|| kw.get("wall"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let t = pick_arg(&pos, &kw, 0, &["t", "thickness", "wall"], &ctx)?
                     .ok_or(format!("{ctx}: missing thickness"))?
                     .as_num(&ctx)?;
-                let open_top = kw.get("open_top").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let open_top = pick_arg(&pos, &kw, 1, &["open_top"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 mmcad_core::ops::shell_solid(&mesh, t, open_top, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "extrude" => {
-                let sel_s = kw.get("faces").or_else(|| pos.first()).ok_or(format!("{ctx}: missing faces selector"))?.as_str(&ctx)?;
-                let sel = FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
-                let dist = kw.get("dist").or_else(|| kw.get("d")).or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing dist"))?.as_num(&ctx)?;
+                check_max_pos(&pos, 2, &ctx)?;
+                let sel_s = pick_arg(&pos, &kw, 0, &["faces"], &ctx)?.ok_or(format!("{ctx}: missing faces selector"))?.as_str(&ctx)?;
+                let sel = FaceSelector::parse_simple(require_non_empty(sel_s, "faces", &ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                let dist = pick_arg(&pos, &kw, 1, &["dist", "d"], &ctx)?.ok_or(format!("{ctx}: missing dist"))?.as_num(&ctx)?;
                 mmcad_core::ops::extrude_faces(&mesh, &sel, dist, None, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "inset" => {
-                let sel_s = kw.get("faces").or_else(|| pos.first()).ok_or(format!("{ctx}: missing faces selector"))?.as_str(&ctx)?;
-                let sel = FaceSelector::parse_simple(sel_s).map_err(|e| format!("{ctx}: {e}"))?;
-                let amt = kw.get("amt").or_else(|| kw.get("amount")).or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing amount"))?.as_num(&ctx)?;
-                let depth = kw.get("depth").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                check_max_pos(&pos, 3, &ctx)?;
+                let sel_s = pick_arg(&pos, &kw, 0, &["faces"], &ctx)?.ok_or(format!("{ctx}: missing faces selector"))?.as_str(&ctx)?;
+                let sel = FaceSelector::parse_simple(require_non_empty(sel_s, "faces", &ctx)?).map_err(|e| format!("{ctx}: {e}"))?;
+                let amt = pick_arg(&pos, &kw, 1, &["amt", "amount"], &ctx)?.ok_or(format!("{ctx}: missing amount"))?.as_num(&ctx)?;
+                let depth = pick_arg(&pos, &kw, 2, &["depth"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 mmcad_core::ops::inset_faces(&mesh, &sel, amt, depth, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "subsurf" | "subdiv" => {
-                let lv_v = kw
-                    .get("levels")
-                    .or_else(|| kw.get("level"))
-                    .or_else(|| kw.get("n"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let lv_v = pick_arg(&pos, &kw, 0, &["levels", "level", "n"], &ctx)?
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0);
                 let lv = crate::parse_count(lv_v, "levels", 0, &ctx)?;
                 warn_if_clamped(self.scene, "subsurf", "levels", lv, 0, 4);
-                let crease_deg = if let Some(cv) = kw.get("crease").or_else(|| pos.get(1)) {
+                let crease_deg = if let Some(cv) = pick_arg(&pos, &kw, 1, &["crease"], &ctx)? {
                     match cv {
                         Val::Bool(true) => Some(55.0),
                         Val::Bool(false) => None,
@@ -3936,6 +4057,7 @@ impl<'a> Parser<'a> {
                 Ok(mmcad_core::ops::subsurf_catmull_clark_creased(&mesh, lv, crease_deg, op_id))
             }
             "move" | "translate" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let v = if pos.len() == 1 {
                     pos[0].as_vec3(&ctx)?
                 } else {
@@ -3949,6 +4071,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "rot" | "rotate" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
@@ -3956,6 +4079,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "scale" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let sx = pos.first().ok_or(format!("{ctx}: missing scale"))?.as_num(&ctx)?;
                 let sy = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sx);
                 let sz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(sy);
@@ -3968,6 +4092,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "align_z0" => {
+                check_max_pos(&pos, 1, &ctx)?;
                 let z = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let bb = mesh.aabb();
                 if bb.is_valid() {
@@ -3976,21 +4101,31 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "align" => {
-                let ax = kw.get("axis").or_else(|| pos.first()).ok_or(format!("{ctx}: missing axis"))?.as_str(&ctx)?.chars().next().unwrap_or('z');
-                let mode = kw.get("mode").or_else(|| pos.get(1)).map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("min");
-                let val = kw.get("val").or_else(|| kw.get("to")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                check_max_pos(&pos, 3, &ctx)?;
+                let ax_val = pick_arg(&pos, &kw, 0, &["axis"], &ctx)?.ok_or(format!("{ctx}: missing axis"))?;
+                let ax = parse_axis_xyz(ax_val, &ctx)?;
+                let mode = match pick_arg(&pos, &kw, 1, &["mode"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "mode", &ctx)?,
+                    None => "min",
+                };
+                let val = pick_arg(&pos, &kw, 2, &["val", "to"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 mmcad_core::spatial::align_mesh(&mut mesh, ax, mode, val).map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
             }
             "on" | "place_on" => {
-                let base = pos.first().or_else(|| kw.get("base")).ok_or(format!("{ctx}: missing base part"))?.as_mesh(&ctx)?;
-                let gap = kw.get("gap").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                check_max_pos(&pos, 2, &ctx)?;
+                let base = pick_arg(&pos, &kw, 0, &["base"], &ctx)?.ok_or(format!("{ctx}: missing base part"))?.as_mesh(&ctx)?;
+                let gap = pick_arg(&pos, &kw, 1, &["gap"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 mmcad_core::spatial::place_on_mesh(&mut mesh, &base, gap);
                 Ok(mesh)
             }
             "mat" | "material" => {
-                let mname = kw.get("name").or_else(|| pos.first()).map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("mat").to_string();
-                let (col_v, col_a) = if let Some(cv) = kw.get("color").or_else(|| pos.get(1)) {
+                check_max_pos(&pos, 4, &ctx)?;
+                let mname = match pick_arg(&pos, &kw, 0, &["name"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "material name", &ctx)?.to_string(),
+                    None => "mat".to_string(),
+                };
+                let (col_v, col_a) = if let Some(cv) = pick_arg(&pos, &kw, 1, &["color"], &ctx)? {
                     match cv {
                         Val::List(v) if v.len() == 4 => {
                             let c = Vec3::new(v[0].as_num(&ctx)?, v[1].as_num(&ctx)?, v[2].as_num(&ctx)?);
@@ -4050,6 +4185,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "color" => {
+                check_max_pos(&pos, 3, &ctx)?;
                 let col_v = if pos.len() == 1 {
                     pos[0].as_vec3(&ctx)?
                 } else {
@@ -4075,6 +4211,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "vcolor" => {
+                check_max_pos(&pos, 4, &ctx)?;
                 // Store exact linear RGBA values WITHOUT sRGB gamma conversion for shader masks/data.
                 let rgba: [f32; 4] = if let Some(cv) = kw.get("rgba").or_else(|| kw.get("color")) {
                     match cv {
@@ -4130,12 +4267,14 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "vattr" => {
-                let attr_name = kw
-                    .get("name")
-                    .or_else(|| kw.get("attr"))
-                    .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing custom attribute name (e.g. '_MASK')"))?
-                    .as_str(&ctx)?;
+                check_max_pos(&pos, 2, &ctx)?;
+                let attr_name = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["name", "attr"], &ctx)?
+                        .ok_or(format!("{ctx}: missing custom attribute name (e.g. '_MASK')"))?
+                        .as_str(&ctx)?,
+                    "attr name",
+                    &ctx,
+                )?;
                 let val_v = kw
                     .get("val")
                     .or_else(|| kw.get("value"))
@@ -4184,72 +4323,72 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "smooth_normals" => {
-                let attr_name = kw
-                    .get("attr")
-                    .or_else(|| kw.get("name"))
-                    .or_else(|| pos.first())
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or("_OUTLINE_NORMAL");
+                check_max_pos(&pos, 1, &ctx)?;
+                let attr_name = match pick_arg(&pos, &kw, 0, &["attr", "name"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "attr name", &ctx)?,
+                    None => "_OUTLINE_NORMAL",
+                };
                 mesh.compute_smooth_normals_attr(attr_name)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
             }
             "volume_normals" => {
-                let center = kw
-                    .get("center")
-                    .or_else(|| kw.get("at"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let center = pick_arg(&pos, &kw, 0, &["center", "at"], &ctx)?
                     .map(|v| v.as_vec3(&ctx))
                     .transpose()?
                     .unwrap_or(Vec3::ZERO);
-                let radius = match kw.get("radius").or_else(|| kw.get("r")).or_else(|| pos.get(1)) {
+                let radius = match pick_arg(&pos, &kw, 1, &["radius", "r"], &ctx)? {
                     None => Vec3::splat(1.0),
                     Some(Val::Num(r)) => Vec3::splat(*r),
                     Some(v) => v.as_vec3(&ctx)?,
                 };
-                let attr_name = kw
-                    .get("attr")
-                    .or_else(|| kw.get("name"))
-                    .or_else(|| pos.get(2))
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or("_VOLUME_NORMAL");
+                let attr_name = match pick_arg(&pos, &kw, 2, &["attr", "name"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "attr name", &ctx)?,
+                    None => "_VOLUME_NORMAL",
+                };
                 mesh.compute_volume_normals_attr(center, radius, attr_name)
                     .map_err(|e| format!("{ctx}: {e}"))?;
                 Ok(mesh)
             }
             "mirror" => {
-                let ax = pos.first().or_else(|| kw.get("axis")).ok_or(format!("{ctx}: missing axis"))?.as_str(&ctx)?.chars().next().unwrap_or('x');
-                let u = kw.get("union").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                check_max_pos(&pos, 2, &ctx)?;
+                let ax_val = pick_arg(&pos, &kw, 0, &["axis"], &ctx)?.ok_or(format!("{ctx}: missing axis"))?;
+                let ax = parse_axis_xyz(ax_val, &ctx)?;
+                let u = pick_arg(&pos, &kw, 1, &["union"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 mmcad_core::ops::mirror_mesh(&mesh, ax, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_linear" | "array" => {
-                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
+                check_max_pos(&pos, 3, &ctx)?;
+                let cnt_v = pick_arg(&pos, &kw, 0, &["count", "n"], &ctx)?.ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
                 let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
-                let step = kw.get("step").or_else(|| pos.get(1)).ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
-                let u = kw.get("union").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let step = pick_arg(&pos, &kw, 1, &["step"], &ctx)?.ok_or(format!("{ctx}: missing step (dx,dy,dz)"))?.as_vec3(&ctx)?;
+                let u = pick_arg(&pos, &kw, 2, &["union"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 mmcad_core::ops::array_linear(&mesh, cnt, step, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "pattern_radial" | "radial" => {
-                let cnt_v = kw.get("count").or_else(|| kw.get("n")).or_else(|| pos.first()).ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
+                let cnt_v = pick_arg(&pos, &kw, 0, &["count", "n"], &ctx)?.ok_or(format!("{ctx}: missing count"))?.as_num(&ctx)?;
                 let cnt = crate::parse_count(cnt_v, "count", 1, &ctx)?;
-                let (pos_r, pos_u) = match pos.get(1) {
-                    Some(Val::Bool(_)) => (None, pos.get(1)),
-                    Some(_) => (pos.get(1), pos.get(2)),
-                    None => (None, None),
+                let (radius, u) = if matches!(pos.get(1), Some(Val::Bool(_))) {
+                    check_max_pos(&pos, 2, &ctx)?;
+                    let r = pick_arg(&pos, &kw, usize::MAX, &["r", "radius"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                    let u = pick_arg(&pos, &kw, 1, &["union"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                    (r, u)
+                } else {
+                    check_max_pos(&pos, 3, &ctx)?;
+                    let r = pick_arg(&pos, &kw, 1, &["r", "radius"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                    let u = pick_arg(&pos, &kw, 2, &["union"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                    (r, u)
                 };
-                let radius = kw.get("r").or_else(|| kw.get("radius")).or(pos_r).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let axis = kw
-                    .get("axis")
-                    .and_then(|v| v.as_str(&ctx).ok())
-                    .and_then(|s| s.chars().next())
-                    .unwrap_or('z');
-                let u = kw.get("union").or(pos_u).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let axis = match kw.get("axis") {
+                    Some(v) => parse_axis_xyz(v, &ctx)?,
+                    None => 'z',
+                };
                 mmcad_core::ops::array_radial_ex(&mesh, cnt, radius, axis, u, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "decimate" | "lod" => {
-                let ratio = kw.get("ratio").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
+                check_max_pos(&pos, 1, &ctx)?;
+                let ratio = pick_arg(&pos, &kw, 0, &["ratio"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
                 let target_faces = match kw.get("faces").or_else(|| kw.get("target_faces")) {
                     None | Some(Val::None) => None,
                     Some(v) => Some(v.as_num(&ctx).and_then(|x| crate::parse_count(x, "faces", 4, &ctx))?),
@@ -4276,38 +4415,41 @@ impl<'a> Parser<'a> {
                 Ok(out)
             }
             "smooth" | "crease" => {
-                let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);
-                let weighted = kw.get("weighted").or_else(|| pos.get(1)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                check_max_pos(&pos, 2, &ctx)?;
+                let angle = pick_arg(&pos, &kw, 0, &["angle"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(35.0);
+                let weighted = pick_arg(&pos, &kw, 1, &["weighted"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
                 mesh.set_crease_angle(Some(angle.clamp(0.0, 180.0)), weighted);
                 Ok(mesh)
             }
             "flat" => {
+                check_max_pos(&pos, 0, &ctx)?;
                 mesh.set_flat_normals();
                 Ok(mesh)
             }
             "solidify" => {
-                let t = kw.get("t").or_else(|| kw.get("thickness")).or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let t = pick_arg(&pos, &kw, 0, &["t", "thickness"], &ctx)?
                     .ok_or(format!("{ctx}: missing thickness"))?.as_num(&ctx)?;
-                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(-1.0);
-                let open_top = kw.get("open_top").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let offset = pick_arg(&pos, &kw, 1, &["offset"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(-1.0);
+                let open_top = pick_arg(&pos, &kw, 2, &["open_top"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 mmcad_core::deform::solidify_mesh(&mesh, t, offset, open_top, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "deform" => {
-                let mode = kw.get("mode").or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice|pull|push|inflate|pinch|flatten)"))?.as_str(&ctx)?;
+                let mode = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["mode"], &ctx)?
+                        .ok_or(format!("{ctx}: missing deform mode (bend|twist|taper|curve|lattice|pull|push|inflate|pinch|flatten)"))?
+                        .as_str(&ctx)?,
+                    "mode",
+                    &ctx,
+                )?;
                 let mode_low = mode.to_lowercase();
                 if let Some(local_mode) = mmcad_core::deform::LocalDeformMode::parse(&mode_low) {
-                    let at = kw
-                        .get("at")
-                        .or_else(|| kw.get("center"))
-                        .or_else(|| pos.get(1))
+                    check_max_pos(&pos, 4, &ctx)?;
+                    let at = pick_arg(&pos, &kw, 1, &["at", "center"], &ctx)?
                         .map(|v| v.as_vec3(&ctx))
                         .transpose()?
                         .unwrap_or_else(|| mesh.aabb().center());
-                    let radius = kw
-                        .get("r")
-                        .or_else(|| kw.get("radius"))
-                        .or_else(|| pos.get(2))
+                    let radius = pick_arg(&pos, &kw, 2, &["r", "radius"], &ctx)?
                         .map(|v| v.as_num(&ctx))
                         .transpose()?
                         .unwrap_or(0.2);
@@ -4315,18 +4457,16 @@ impl<'a> Parser<'a> {
                         .get("dir")
                         .map(|v| v.as_vec3(&ctx))
                         .transpose()?;
-                    let strength = kw
-                        .get("strength")
-                        .or_else(|| kw.get("factor"))
-                        .or_else(|| kw.get("amount"))
-                        .or_else(|| pos.get(3))
+                    let strength = pick_arg(&pos, &kw, 3, &["strength", "factor", "amount"], &ctx)?
                         .map(|v| v.as_num(&ctx))
                         .transpose()?
                         .unwrap_or(0.05);
                     let falloff = match kw.get("falloff") {
                         None => mmcad_core::deform::FalloffKind::Smooth,
-                        Some(v) => mmcad_core::deform::FalloffKind::parse(v.as_str(&ctx)?)
-                            .map_err(|e| format!("{ctx}: {e}"))?,
+                        Some(v) => mmcad_core::deform::FalloffKind::parse(
+                            require_non_empty(v.as_str(&ctx)?, "falloff", &ctx)?,
+                        )
+                        .map_err(|e| format!("{ctx}: {e}"))?,
                     };
                     let mirror_x = kw
                         .get("mirror_x")
@@ -4352,15 +4492,25 @@ impl<'a> Parser<'a> {
                     return mmcad_core::deform::deform_local(&mesh, &lp, op_id)
                         .map_err(|e| format!("{ctx}: {e}"));
                 }
-                let axis = kw.get("axis").or_else(|| pos.get(1))
-                    .and_then(|v| v.as_str(&ctx).ok()).and_then(|s| s.chars().next()).unwrap_or('z');
                 match mode_low.as_str() {
                     "curve" => {
-                        let path = kw.get("path").or_else(|| pos.get(1))
+                        check_max_pos(&pos, 2, &ctx)?;
+                        let axis = match kw.get("axis") {
+                            Some(v) => parse_axis_xyz(v, &ctx)?,
+                            None => 'z',
+                        };
+                        let path = pick_arg(&pos, &kw, 1, &["path"], &ctx)?
                             .ok_or(format!("{ctx}: deform('curve') missing path=[(x,y,z),...]"))?.as_vec3_list(&ctx)?;
                         mmcad_core::deform::deform_curve(&mesh, &path, axis, op_id).map_err(|e| format!("{ctx}: {e}"))
                     }
                     "lattice" => {
+                        let has_kw_pts = kw.contains_key("points") || kw.contains_key("pts")
+                            || kw.contains_key("deltas") || kw.contains_key("offsets")
+                            || kw.contains_key("corners");
+                        check_max_pos(&pos, if has_kw_pts { 1 } else { 2 }, &ctx)?;
+                        if let Some(av) = kw.get("axis") {
+                            let _ = parse_axis_xyz(av, &ctx)?;
+                        }
                         let nx = kw.get("nx").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nx", 2, &ctx))).transpose()?.unwrap_or(2);
                         let ny = kw.get("ny").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "ny", 2, &ctx))).transpose()?.unwrap_or(2);
                         let nz = kw.get("nz").map(|v| v.as_num(&ctx).and_then(|x| crate::parse_count(x, "nz", 2, &ctx))).transpose()?.unwrap_or(2);
@@ -4399,8 +4549,21 @@ impl<'a> Parser<'a> {
                         }
                     }
                     _ => {
-                        let angle = kw.get("angle").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
-                        let factor = kw.get("factor").or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5);
+                        check_max_pos(&pos, 3, &ctx)?;
+                        let axis = match pick_arg(&pos, &kw, 1, &["axis"], &ctx)? {
+                            Some(v) => parse_axis_xyz(v, &ctx)?,
+                            None => 'z',
+                        };
+                        let angle = if mode_low == "taper" {
+                            kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0)
+                        } else {
+                            pick_arg(&pos, &kw, 2, &["angle"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0)
+                        };
+                        let factor = if mode_low == "taper" {
+                            pick_arg(&pos, &kw, 2, &["factor"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5)
+                        } else {
+                            kw.get("factor").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5)
+                        };
                         let subdivs_v = kw.get("subdivs").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                         let subdivs = crate::parse_count(subdivs_v, "subdivs", 0, &ctx)?;
                         mmcad_core::deform::deform_simple(&mesh, mode, axis, angle, factor, subdivs, op_id)
@@ -4409,8 +4572,9 @@ impl<'a> Parser<'a> {
                 }
             }
             "unwrap" | "uv" => {
-                let angle = kw.get("angle").or_else(|| pos.first()).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
-                let margin = kw.get("margin").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.01) as f32;
+                check_max_pos(&pos, 2, &ctx)?;
+                let angle = pick_arg(&pos, &kw, 0, &["angle"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(45.0);
+                let margin = pick_arg(&pos, &kw, 1, &["margin"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.01) as f32;
                 let stats = mmcad_core::uv::unwrap_lscm(&mut mesh, angle, margin).map_err(|e| format!("{ctx}: {e}"))?;
                 self.scene.push_note(format!(
                     "uv: charts={} util={:.1}% stretch={:.3} inv={}",
@@ -4419,13 +4583,11 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "project_uv" => {
-                let mode_s = kw
-                    .get("mode")
-                    .or_else(|| pos.first())
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or("box")
-                    .to_ascii_lowercase();
+                check_max_pos(&pos, 2, &ctx)?;
+                let mode_s = match pick_arg(&pos, &kw, 0, &["mode"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "mode", &ctx)?.to_ascii_lowercase(),
+                    None => "box".to_string(),
+                };
                 let mode = match mode_s.as_str() {
                     "planar" => mmcad_core::uv::ProjectUvMode::Planar,
                     "cylindrical" | "cyl" => mmcad_core::uv::ProjectUvMode::Cylindrical,
@@ -4436,12 +4598,10 @@ impl<'a> Parser<'a> {
                         ));
                     }
                 };
-                let axis = kw
-                    .get("axis")
-                    .or_else(|| pos.get(1))
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or("z");
+                let axis = match pick_arg(&pos, &kw, 1, &["axis"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "axis", &ctx)?,
+                    None => "z",
+                };
                 let bounds: Option<([f64; 3], [f64; 3])> = match kw.get("bounds") {
                     None | Some(Val::None) => None,
                     Some(Val::List(v)) if v.len() == 2 => {
@@ -4498,23 +4658,16 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "oct_normals" | "pack_oct_normals" => {
-                let src: Option<&str> = match kw
-                    .get("src")
-                    .or_else(|| kw.get("source"))
-                    .or_else(|| kw.get("from"))
-                    .or_else(|| kw.get("attr"))
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let src: Option<&str> = match pick_arg(&pos, &kw, 0, &["src", "source", "from", "attr"], &ctx)?
                 {
                     None | Some(Val::None) => None,
-                    Some(v) => Some(v.as_str(&ctx)?),
+                    Some(v) => Some(require_non_empty(v.as_str(&ctx)?, "src", &ctx)?),
                 };
-                let range_s = kw
-                    .get("range")
-                    .or_else(|| pos.get(1))
-                    .map(|v| v.as_str(&ctx))
-                    .transpose()?
-                    .unwrap_or("01")
-                    .to_ascii_lowercase();
+                let range_s = match pick_arg(&pos, &kw, 1, &["range"], &ctx)? {
+                    Some(v) => require_non_empty(v.as_str(&ctx)?, "range", &ctx)?.to_ascii_lowercase(),
+                    None => "01".to_string(),
+                };
                 let range = match range_s.as_str() {
                     "01" | "0_1" | "unorm" | "zero_one" => mmcad_core::uv::OctNormalRange::ZeroOne,
                     "snorm" | "-11" | "signed" => mmcad_core::uv::OctNormalRange::Snorm,
@@ -4527,12 +4680,14 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "material_slot" | "slot" => {
-                let slot_name = kw
-                    .get("name")
-                    .or_else(|| kw.get("slot"))
-                    .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing material slot name"))?
-                    .as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let slot_name = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["name", "slot"], &ctx)?
+                        .ok_or(format!("{ctx}: missing material slot name"))?
+                        .as_str(&ctx)?,
+                    "slot name",
+                    &ctx,
+                )?;
                 let sel_faces: Option<Vec<usize>> = match kw.get("faces").or_else(|| kw.get("tag")) {
                     None | Some(Val::None) => None,
                     Some(fv) => {
@@ -4546,15 +4701,11 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "transfer_normals" => {
-                let proxy = kw
-                    .get("proxy")
-                    .or_else(|| pos.first())
+                check_max_pos(&pos, 2, &ctx)?;
+                let proxy = pick_arg(&pos, &kw, 0, &["proxy"], &ctx)?
                     .ok_or(format!("{ctx}: missing proxy mesh"))?
                     .as_mesh(&ctx)?;
-                let blend = kw
-                    .get("blend")
-                    .or_else(|| kw.get("weight"))
-                    .or_else(|| pos.get(1))
+                let blend = pick_arg(&pos, &kw, 1, &["blend", "weight"], &ctx)?
                     .map(|v| v.as_num(&ctx))
                     .transpose()?
                     .unwrap_or(1.0);
@@ -4575,26 +4726,31 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "remesh" => {
-                let vs = kw.get("voxel_size").or_else(|| kw.get("size")).or_else(|| pos.first())
+                check_max_pos(&pos, 1, &ctx)?;
+                let vs = pick_arg(&pos, &kw, 0, &["voxel_size", "size"], &ctx)?
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 mmcad_core::remesh::remesh_voxel(&mesh, vs, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "bisect" => {
-                let n = kw.get("normal").or_else(|| pos.first())
+                check_max_pos(&pos, 3, &ctx)?;
+                let n = pick_arg(&pos, &kw, 0, &["normal"], &ctx)?
                     .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::Z);
-                let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                let offset = pick_arg(&pos, &kw, 1, &["offset"], &ctx)?.map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let clear_inner = pick_arg(&pos, &kw, 2, &["clear_inner"], &ctx)?.map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 mmcad_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "intent" => {
-                let note = kw
-                    .get("note")
-                    .or_else(|| kw.get("kind"))
-                    .or_else(|| pos.first())
-                    .ok_or(format!("{ctx}: missing intent string (e.g. 'press-fit')"))?
-                    .as_str(&ctx)?;
+                check_max_pos(&pos, 1, &ctx)?;
+                let note = require_non_empty(
+                    pick_arg(&pos, &kw, 0, &["note", "kind"], &ctx)?
+                        .ok_or(format!("{ctx}: missing intent string (e.g. 'press-fit')"))?
+                        .as_str(&ctx)?,
+                    "intent note",
+                    &ctx,
+                )?;
                 let tag = if let Some(w) = kw.get("with").or_else(|| kw.get("target")) {
-                    format!("{} (with {})", note.trim(), w.as_str(&ctx)?.trim())
+                    let ws = require_non_empty(w.as_str(&ctx)?, "with", &ctx)?.trim();
+                    format!("{} (with {ws})", note.trim())
                 } else {
                     note.trim().to_string()
                 };
@@ -4616,6 +4772,7 @@ impl<'a> Parser<'a> {
         pos: Vec<Val>,
         kw: HashMap<String, Val>,
         line: usize,
+        col: usize,
         ctx: &str,
     ) -> Result<Val, String> {
         let get_num_any = |idx: usize, keys: &[&str], def: Option<f64>| -> Result<f64, String> {
@@ -4667,9 +4824,9 @@ impl<'a> Parser<'a> {
                 let dir = if let Some(dv) = kw.get("dir") {
                     dv.as_vec3(ctx)?
                 } else if let Some(axv) = kw.get("axis") {
-                    match axv.as_str(ctx)?.to_ascii_lowercase().as_str() {
-                        "y" => Vec3::Y,
-                        "z" => Vec3::Z,
+                    match parse_axis_xyz(axv, ctx)? {
+                        'y' => Vec3::Y,
+                        'z' => Vec3::Z,
                         _ => Vec3::X,
                     }
                 } else {
@@ -4788,7 +4945,7 @@ impl<'a> Parser<'a> {
                     let first = r.remove(0);
                     (first, r)
                 };
-                self.apply_pipe_val(base_val, name, rest_pos, kw, line)
+                self.apply_pipe_val(base_val, name, rest_pos, kw, line, col)
             }
             "snap" => {
                 if let Some(pts_v) = kw.get("at").or_else(|| kw.get("pts")).or_else(|| kw.get("points")) {
@@ -4804,13 +4961,13 @@ impl<'a> Parser<'a> {
                 }
                 let mut r = pos;
                 let first = r.remove(0);
-                self.apply_pipe_val(first, "snap", r, kw, line)
+                self.apply_pipe_val(first, "snap", r, kw, line, col)
             }
             "place" => {
                 let prop = kw.get("prop").or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing prop mesh"))?.as_mesh(ctx)?;
                 let rest = if kw.contains_key("prop") { pos } else { pos.into_iter().skip(1).collect() };
-                self.apply_pipe_val(Val::Mesh(Arc::new(prop)), "place", rest, kw, line)
+                self.apply_pipe_val(Val::Mesh(Arc::new(prop)), "place", rest, kw, line, col)
             }
             "inst" => {
                 let proto_val = kw.get("proto").or_else(|| kw.get("mesh")).or_else(|| pos.first())
@@ -5028,12 +5185,11 @@ impl<'a> Parser<'a> {
                 mmcad_core::nature::make_branches(&bp, op_id).map_err(|e| format!("{ctx}: {e}"))
             }
             "tufts" => {
-                let shape = kw.get("shape").or_else(|| kw.get("kind")).or_else(|| kw.get("mode"))
-                    .or_else(|| pos.first().filter(|v| matches!(v, Val::Str(_))))
-                    .map(|v| v.as_str(ctx))
-                    .transpose()?
-                    .unwrap_or("cone")
-                    .to_ascii_lowercase();
+                check_max_pos(pos, 1, ctx)?;
+                let shape = match pick_arg(pos, kw, 0, &["shape", "kind", "mode"], ctx)? {
+                    Some(v) => require_non_empty(v.as_str(ctx)?, "shape", ctx)?.to_ascii_lowercase(),
+                    None => "cone".to_string(),
+                };
                 let seed = kw.get("seed").map(|v| v.as_num(ctx)).transpose()?.unwrap_or(1.0);
                 let s_u64 = mmcad_core::nature::seed_u64(seed);
                 match shape.as_str() {
@@ -5100,12 +5256,14 @@ impl<'a> Parser<'a> {
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             "subdivide" => {
-                let step = kw.get("step").or_else(|| kw.get("max_edge")).or_else(|| kw.get("size"))
-                    .or_else(|| pos.first()).ok_or(format!("{ctx}: missing step"))?.as_num(ctx)?;
+                check_max_pos(pos, 1, ctx)?;
+                let step = pick_arg(pos, kw, 0, &["step", "max_edge", "size"], ctx)?
+                    .ok_or(format!("{ctx}: missing step"))?.as_num(ctx)?;
                 mmcad_core::nature::subdivide_max_edge(&mesh, step, op_id)
                     .map_err(|e| format!("{ctx}: {e}"))
             }
             "displace" => {
+                check_max_pos(pos, 2, ctx)?;
                 let mut field = if let Some(fv) = kw.get("field").or_else(|| pos.first()) {
                     match fv {
                         Val::Field(f) => **f,
@@ -5141,9 +5299,9 @@ impl<'a> Parser<'a> {
                 let dir_opt = if let Some(dv) = kw.get("dir") {
                     Some(dv.as_vec3(ctx)?)
                 } else if let Some(axv) = kw.get("axis") {
-                    Some(match axv.as_str(ctx)?.to_ascii_lowercase().as_str() {
-                        "x" => Vec3::X,
-                        "y" => Vec3::Y,
+                    Some(match parse_axis_xyz(axv, ctx)? {
+                        'x' => Vec3::X,
+                        'y' => Vec3::Y,
                         _ => Vec3::Z,
                     })
                 } else {
@@ -5203,8 +5361,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "shade" | "paint" => {
-                let mode_s = kw.get("mode").or_else(|| pos.first())
-                    .map(|v| v.as_str(ctx)).transpose()?.unwrap_or("strata");
+                check_max_pos(pos, 3, ctx)?;
+                let mode_s = match pick_arg(pos, kw, 0, &["mode"], ctx)? {
+                    Some(v) => require_non_empty(v.as_str(ctx)?, "mode", ctx)?,
+                    None => "strata",
+                };
                 let mode = mmcad_core::bake::ShadeMode::parse(mode_s).map_err(|e| format!("{ctx}: {e}"))?;
                 let (def_base, def_acc, def_m, def_r) = match mode {
                     mmcad_core::bake::ShadeMode::Strata => (Vec3::new(0.34, 0.32, 0.29), Vec3::new(0.58, 0.54, 0.47), 0.0f32, 0.84f32),
@@ -5305,6 +5466,7 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "moss" => {
+                check_max_pos(pos, 2, ctx)?;
                 let mc = if let Some(cv) = kw.get("color").or_else(|| pos.first()) {
                     let c = cv.as_vec3(ctx)?;
                     check_rgb_unit_range(self.scene, c, ctx)?;
@@ -5332,8 +5494,9 @@ impl<'a> Parser<'a> {
                 Ok(mesh)
             }
             "bake" | "bake_texture" => {
-                let sz_v = kw.get("size").or_else(|| kw.get("tex_size")).or_else(|| kw.get("res"))
-                    .or_else(|| pos.first()).map(|v| v.as_num(ctx)).transpose()?.unwrap_or(512.0);
+                check_max_pos(pos, 1, ctx)?;
+                let sz_v = pick_arg(pos, kw, 0, &["size", "tex_size", "res"], ctx)?
+                    .map(|v| v.as_num(ctx)).transpose()?.unwrap_or(512.0);
                 let tex_size = crate::parse_count(sz_v, "size", 64, ctx)? as u32;
                 let stats = mmcad_core::bake::bake_mesh_texture(&mut mesh, tex_size)
                     .map_err(|e| format!("{ctx}: {e}"))?;
@@ -5439,7 +5602,15 @@ fn eval_fillet2d_val(
 }
 
 fn parse_pivot_vec3(pos: &[Val], kw: &HashMap<String, Val>, ctx: &str) -> Result<Vec3, String> {
+    if !pos.is_empty() && !kw.is_empty() {
+        return Err(format!(
+            "{ctx}: cannot combine positional and keyword pivot arguments"
+        ));
+    }
     if let Some(av) = kw.get("at") {
+        if kw.contains_key("x") || kw.contains_key("y") || kw.contains_key("z") {
+            return Err(format!("{ctx}: cannot combine at= with x=/y=/z="));
+        }
         return av.as_vec3(ctx);
     }
     if kw.contains_key("x") || kw.contains_key("y") || kw.contains_key("z") {
@@ -5731,6 +5902,12 @@ fn make_variant_slug(entries: &[(&str, &str)]) -> String {
 /// Parse an inline parametric `--variant 'k=v;...'` override specification into deterministic bindings.
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
 pub fn parse_variant_spec(spec: &str) -> Result<ParsedVariant, String> {
+    if spec.len() > crate::MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "variant spec exceeds maximum size ({} bytes)",
+            crate::MAX_SCRIPT_BYTES
+        ));
+    }
     let entries = split_variant_entries(spec)?;
     let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
     let mut tmp_scene = Scene::new();

@@ -1,16 +1,16 @@
 #!/usr/bin/env node
 /**
- * mmcad-mcp — Thin, minimal-schema stdio JSON-RPC 2.0 MCP server (4 tools, 789 o200k tokens).
+ * mmcad-mcp — Thin, minimal-schema stdio JSON-RPC 2.0 MCP server (4 tools, <800 o200k tokens).
  * Powered by Mmcad's bundled pure-Rust WebAssembly engine (zero external dependencies).
  */
 
-import { createInterface } from "node:readline";
 import { mkdir, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
 
 const VERSION = "0.4.1";
+const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
 
 function buildToolsSchema(specPipe) {
   return [
@@ -28,7 +28,7 @@ function buildToolsSchema(specPipe) {
       name: "eval",
     },
     {
-      description: "Invariants/print_check/topic",
+      description: "State|print_check|topic",
       inputSchema: {
         properties: {
           print_check: { type: "boolean" },
@@ -39,7 +39,7 @@ function buildToolsSchema(specPipe) {
       name: "inspect",
     },
     {
-      description: "checkpoint|rollback|undo|reset",
+      description: "Snapshot tx",
       inputSchema: {
         properties: {
           action: { enum: ["checkpoint", "rollback", "undo", "reset"], type: "string" },
@@ -51,7 +51,7 @@ function buildToolsSchema(specPipe) {
       name: "tx",
     },
     {
-      description: "Export glb|step|3mf|stl|obj|svg|png",
+      description: "glb|step|3mf|stl|obj|svg|png",
       inputSchema: {
         properties: {
           part: { type: "string" },
@@ -229,14 +229,22 @@ async function handleToolCall(engine, session, name, args) {
       return [false, obs.text];
     }
     if (name === "tx") {
-      const action = typeof args?.action === "string" ? args.action : "";
-      const tag = typeof args?.tag === "string" ? args.tag : "default";
-      const msg = session.tx(action, tag);
+      if (typeof args?.action !== "string" || !args.action.trim()) {
+        return [true, "ERR: missing or empty 'action' string"];
+      }
+      let tag = "default";
+      if (args.tag !== undefined && args.tag !== null) {
+        if (typeof args.tag !== "string" || !args.tag.trim()) {
+          return [true, "ERR: 'tag' must be a non-empty string"];
+        }
+        tag = args.tag;
+      }
+      const msg = session.tx(args.action, tag);
       return [false, msg];
     }
     if (name === "export") {
-      if (typeof args?.path !== "string") {
-        return [true, "ERR: missing 'path'"];
+      if (typeof args?.path !== "string" || !args.path.trim()) {
+        return [true, "ERR: missing or empty 'path'"];
       }
       const p = args.path;
       const part = typeof args.part === "string" ? args.part : "";
@@ -292,12 +300,10 @@ async function runServer() {
   const tools = buildToolsSchema(specPipe);
   const session = engine.createSession();
 
-  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
-
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
+  const handleLine = async (rawBuf) => {
+    const trimmed = rawBuf.toString("utf-8").trim();
+    if (!trimmed) return;
 
     let req;
     try {
@@ -308,10 +314,10 @@ async function runServer() {
         id: null,
         error: { code: -32700, message: `parse error: ${err.message}` },
       });
-      continue;
+      return;
     }
 
-    if (req.id === undefined) continue;
+    if (req.id === undefined) return;
     const { id, method } = req;
 
     if (method === "initialize") {
@@ -347,6 +353,61 @@ async function runServer() {
         error: { code: -32601, message: `method not found: ${method}` },
       });
     }
+  };
+
+  let chunks = [];
+  let frameBytes = 0;
+  let overflow = false;
+  for await (const chunk of process.stdin) {
+    let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    let start = 0;
+    while (start < buf.length) {
+      const nl = buf.indexOf(0x0a, start);
+      const end = nl >= 0 ? nl : buf.length;
+      const part = buf.subarray(start, end);
+      if (!overflow) {
+        if (frameBytes + part.length > MAX_MCP_FRAME_BYTES) {
+          overflow = true;
+          chunks = [];
+          frameBytes = 0;
+        } else if (part.length > 0) {
+          chunks.push(part);
+          frameBytes += part.length;
+        }
+      }
+      if (nl >= 0) {
+        if (overflow) {
+          send({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `JSON-RPC frame exceeds maximum size (${MAX_MCP_FRAME_BYTES} bytes)`,
+            },
+          });
+        } else {
+          await handleLine(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, frameBytes));
+        }
+        chunks = [];
+        frameBytes = 0;
+        overflow = false;
+        start = nl + 1;
+      } else {
+        start = buf.length;
+      }
+    }
+  }
+  if (overflow) {
+    send({
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32600,
+        message: `JSON-RPC frame exceeds maximum size (${MAX_MCP_FRAME_BYTES} bytes)`,
+      },
+    });
+  } else if (frameBytes > 0) {
+    await handleLine(chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, frameBytes));
   }
   session.free();
 }

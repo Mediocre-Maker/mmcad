@@ -54,6 +54,9 @@ pub enum EdgeSelector {
 impl FaceSelector {
     pub fn parse_simple(s: &str) -> Result<Self, String> {
         let s = s.trim();
+        if s.is_empty() {
+            return Err("face selector must not be empty".to_string());
+        }
         match s.to_lowercase().as_str() {
             "all" | "*" => Ok(Self::All),
             "top" | "+z" => Ok(Self::Top),
@@ -71,6 +74,9 @@ impl FaceSelector {
             "min_y" => Ok(Self::MinY),
             _ => {
                 if let Some(t) = s.get(4..).filter(|_| s.len() >= 4 && s[..4].eq_ignore_ascii_case("tag:")) {
+                    if t.trim().is_empty() {
+                        return Err("face selector tag name must not be empty".to_string());
+                    }
                     Ok(Self::Tag(t.to_string()))
                 } else if let Some(rest) = s.strip_prefix("z>").or_else(|| s.strip_prefix("Z>")) {
                     rest.trim().parse::<f64>().map(|val| Self::CoordGt { axis: 'z', val }).map_err(|e| e.to_string())

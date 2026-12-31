@@ -12,15 +12,17 @@ mod compare;
 mod verify;
 
 use mmcad_core::dfm::count_solid_shells;
-use mmcad_core::import::import_mesh_with_meta;
+use mmcad_core::import::{import_mesh_with_meta, read_file_bounded, read_reader_bounded};
 use mmcad_core::math::Vec3;
 use mmcad_core::{
     check_printability, parse_bed_mm, DfmIssue, LengthUnit, MeshInvariants, PrintCheckConfig,
     PrintCheckReport, RenderOpts, RenderView, Scene,
 };
-use mmcad_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use mmcad_lang::{
+    eval_script, spec_topic, Dialect, MAX_SCRIPT_BYTES, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF,
+};
 use serde_json::{json, Map, Value};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
@@ -335,14 +337,16 @@ fn handle_baseline(
         }
     }
     let bp = cmp_path?;
-    let raw = std::fs::read_to_string(bp).unwrap_or_else(|e| {
+    let raw_bytes = read_file_bounded(bp, MAX_SCRIPT_BYTES, "baseline JSON")
+        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+    let raw = std::str::from_utf8(&raw_bytes).unwrap_or_else(|e| {
         exit_error(
             as_json,
             EXIT_ERROR,
-            &format!("cannot read baseline '{}': {e}", bp.display()),
+            &format!("invalid baseline UTF-8 '{}': {e}", bp.display()),
         )
     });
-    let saved: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+    let saved: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
         exit_error(
             as_json,
             EXIT_ERROR,
@@ -651,21 +655,30 @@ fn load_script(expr: Option<String>, in_file: Option<String>, as_json: bool) -> 
         );
     }
     if let Some(code) = expr {
+        if code.len() > MAX_SCRIPT_BYTES {
+            exit_error(
+                as_json,
+                EXIT_ERROR,
+                &format!("script exceeds max size ({MAX_SCRIPT_BYTES} bytes)"),
+            );
+        }
         return code;
     }
-    match in_file.as_deref() {
+    let bytes = match in_file.as_deref() {
         None | Some("-") => {
-            let mut buf = String::new();
-            if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                exit_error(as_json, EXIT_ERROR, &format!("stdin read failed: {e}"));
-            }
-            buf
+            read_reader_bounded(io::stdin().lock(), MAX_SCRIPT_BYTES, "stdin script")
+                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e))
         }
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => exit_error(as_json, EXIT_ERROR, &format!("cannot read '{path}': {e}")),
-        },
-    }
+        Some(path) => {
+            if path.trim().is_empty() {
+                exit_error(as_json, EXIT_ERROR, "script file path must not be empty");
+            }
+            read_file_bounded(Path::new(path), MAX_SCRIPT_BYTES, "script file")
+                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e))
+        }
+    };
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &format!("script invalid UTF-8: {e}")))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -831,10 +844,16 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
             }
             "--out-dir" if mode == ScriptMode::Eval => {
                 let val = take_val(args, &mut i, inline, flag, "output directory path", as_json);
+                if val.trim().is_empty() {
+                    exit_error(as_json, EXIT_ERROR, "--out-dir path must not be empty");
+                }
                 out_dir = Some(PathBuf::from(val));
             }
             "--out" | "-o" if mode != ScriptMode::Check => {
                 let val = take_val(args, &mut i, inline, flag, "output path", as_json);
+                if val.trim().is_empty() {
+                    exit_error(as_json, EXIT_ERROR, "--out path must not be empty");
+                }
                 match mode {
                     ScriptMode::Render => render_path = Some(PathBuf::from(val)),
                     ScriptMode::Draw => draw_path = Some(PathBuf::from(val)),
@@ -844,10 +863,16 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
             }
             "--render" if mode == ScriptMode::Eval => {
                 let val = take_val(args, &mut i, inline, flag, "PNG path", as_json);
+                if val.trim().is_empty() {
+                    exit_error(as_json, EXIT_ERROR, "--render path must not be empty");
+                }
                 render_path = Some(PathBuf::from(val));
             }
             "--draw" if mode == ScriptMode::Eval => {
                 let val = take_val(args, &mut i, inline, flag, "SVG path", as_json);
+                if val.trim().is_empty() {
+                    exit_error(as_json, EXIT_ERROR, "--draw path must not be empty");
+                }
                 draw_path = Some(PathBuf::from(val));
             }
             "--size" if matches!(mode, ScriptMode::Eval | ScriptMode::Render) => {
@@ -1692,6 +1717,9 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
     let Some(path_str) = file_path else {
         exit_error(as_json, EXIT_ERROR, "inspect requires a mesh file path");
     };
+    if path_str.trim().is_empty() {
+        exit_error(as_json, EXIT_ERROR, "inspect mesh file path must not be empty");
+    }
     let path = Path::new(&path_str);
     let format = path
         .extension()

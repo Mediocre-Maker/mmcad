@@ -4,12 +4,13 @@
  * Supports: eval, render, draw, spec, mcp, version, --help
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
 
 const VERSION = "0.4.1";
+const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
 
 function printHelp() {
   process.stdout.write(
@@ -26,10 +27,27 @@ function printHelp() {
 
 async function readStdin() {
   const chunks = [];
+  let total = 0;
   for await (const chunk of process.stdin) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    total += buf.length;
+    if (total > MAX_SCRIPT_BYTES) {
+      throw new Error(`stdin script exceeds max size (${MAX_SCRIPT_BYTES} bytes)`);
+    }
+    chunks.push(buf);
   }
   return Buffer.concat(chunks).toString("utf-8");
+}
+
+async function readScriptFile(path) {
+  if (!path.trim()) {
+    throw new Error("script file path must not be empty");
+  }
+  const st = await stat(path);
+  if (st.isFile() && st.size > MAX_SCRIPT_BYTES) {
+    throw new Error(`script file '${path}' exceeds max size (${MAX_SCRIPT_BYTES} bytes)`);
+  }
+  return readFile(path, "utf-8");
 }
 
 function normPathCi(p) {
@@ -211,13 +229,25 @@ async function main() {
       }
     } else if (a === "--out" || a === "-o") {
       const p = args[++i];
+      if (!p || !p.trim()) {
+        process.stderr.write("ERR: --out path must not be empty\n");
+        process.exit(1);
+      }
       if (cmd === "render") renderPath = p;
       else if (cmd === "draw") drawPath = p;
       else outPath = p;
     } else if (a === "--render") {
       renderPath = args[++i];
+      if (!renderPath || !renderPath.trim()) {
+        process.stderr.write("ERR: --render path must not be empty\n");
+        process.exit(1);
+      }
     } else if (a === "--draw") {
       drawPath = args[++i];
+      if (!drawPath || !drawPath.trim()) {
+        process.stderr.write("ERR: --draw path must not be empty\n");
+        process.exit(1);
+      }
     } else if (a === "--size") {
       renderSize = Number.parseInt(args[++i], 10) || 512;
     } else if (a === "--view") {
@@ -235,7 +265,7 @@ async function main() {
       variants.push(v);
     } else if (a === "--out-dir") {
       outDir = args[++i];
-      if (!outDir) {
+      if (!outDir || !outDir.trim()) {
         process.stderr.write("ERR: --out-dir requires directory path\n");
         process.exit(1);
       }
@@ -250,7 +280,7 @@ async function main() {
     }
   }
 
-  const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
+  const src = !inFile || inFile === "-" ? await readStdin() : await readScriptFile(inFile);
   if (variants.length === 0) {
     const colErr = checkPathCollisionsCi([outPath, renderPath, drawPath].filter(Boolean));
     if (colErr) {

@@ -267,3 +267,65 @@ fn test_mcp_eval_variants_and_partial_failure() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_mcp_oversized_frame_and_empty_arg_validation() {
+    let mut child = Command::new(mmcad_mcp_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn mmcad-mcp");
+
+    let oversized_comment = "#".repeat(8 * 1024 * 1024 + 128);
+    let oversized_req = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"eval","arguments":{{"code":"{oversized_comment}"}}}}}}"#
+    );
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{oversized_req}").unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"tx","arguments":{{"action":""}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"tx","arguments":{{"action":"checkpoint","tag":""}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"export","arguments":{{"path":""}}}}}}"#
+        )
+        .unwrap();
+    }
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5, "expected 5 JSON-RPC responses, got {}", lines.len());
+
+    assert_eq!(lines[0]["error"]["code"].as_i64(), Some(-32600));
+    let msg0 = lines[0]["error"]["message"].as_str().unwrap_or("");
+    assert!(msg0.contains("exceeds maximum size"), "unexpected error message: {msg0}");
+
+    assert_eq!(lines[1]["id"].as_i64(), Some(2));
+    assert!(lines[1]["result"].is_object(), "expected ping recovery result: {}", lines[1]);
+
+    for idx in [2, 3, 4] {
+        assert_eq!(
+            lines[idx]["result"]["isError"].as_bool(),
+            Some(true),
+            "expected isError=true for response {idx}: {}",
+            lines[idx]
+        );
+    }
+}

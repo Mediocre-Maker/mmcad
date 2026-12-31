@@ -475,6 +475,62 @@ assert wall_around_hole(box(20, 10, 4, z0=0) | cut(cyl(2, 12), tag="h"), "h") >=
   assert.equal(mcpI37[1].result.isError, false);
   assert.ok(mcpI37[1].result.content[0].text.includes("gear("));
   console.log("PASS 8/8: Issue #37 WASM/CLI/MCP (assert exit 2, spec <op>, collision guard, meter GLB, pivot/socket/extras parity)");
+
+  // 9. Issue #12 DSL & MCP boundary hardening checks
+  await assert.rejects(() => evalPipe("b = box(1/0, 1, 1)"), /line 1, col \d+.*division by zero/);
+  await assert.rejects(() => evalPipe('c = cyl(1, 2, 16, "w")'), /line 1, col \d+.*invalid axis/);
+  await assert.rejects(() => evalPipe("b = box(1, 2, 3, sx=1)"), /line 1, col \d+.*duplicate argument 'sx'/);
+
+  const mcpBoundary = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(ROOT, "bin", "mmcad-mcp.mjs")], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) return reject(new Error(`WASM MCP exited ${code}: ${err}`));
+      resolve(out.trim().split("\n").map((l) => JSON.parse(l)));
+    });
+    const huge = "#".repeat(8 * 1024 * 1024 + 128);
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "eval", arguments: { code: huge } },
+    }) + "\n");
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }) + "\n");
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "tx", arguments: { action: "" } },
+    }) + "\n");
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "tx", arguments: { action: "checkpoint", tag: "" } },
+    }) + "\n");
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "export", arguments: { path: "" } },
+    }) + "\n");
+    child.stdin.end();
+  });
+  assert.equal(mcpBoundary.length, 5, `expected 5 MCP boundary responses, got ${mcpBoundary.length}`);
+  assert.equal(mcpBoundary[0].error.code, -32600);
+  assert.ok(mcpBoundary[0].error.message.includes("exceeds maximum size"), mcpBoundary[0].error.message);
+  assert.equal(mcpBoundary[1].id, 2);
+  assert.ok(mcpBoundary[1].result && typeof mcpBoundary[1].result === "object");
+  for (const idx of [2, 3, 4]) {
+    assert.equal(mcpBoundary[idx].result.isError, true, `expected isError=true for response ${idx}`);
+  }
+  console.log("PASS 9/9: Issue #12 DSL & MCP boundary hardening (non-finite/axis/dup arg, >8 MiB frame recovery, empty args)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

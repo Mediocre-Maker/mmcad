@@ -54,12 +54,21 @@ impl Dialect {
     }
 }
 
+/// Maximum script or inline variant payload size accepted by `mmcad-lang` (4 MiB).
+pub const MAX_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
+
 fn eval_script_inner(
     scene: &mut Scene,
     dialect: Dialect,
     src: &str,
     variant: Option<&ParsedVariant>,
 ) -> Result<Observation, String> {
+    if src.len() > MAX_SCRIPT_BYTES {
+        return Err(format!(
+            "script exceeds maximum size ({MAX_SCRIPT_BYTES} bytes, got {})",
+            src.len()
+        ));
+    }
     if variant.is_some() && dialect != Dialect::Pipe {
         return Err("--variant overrides are only supported for the 'pipe' dialect".into());
     }
@@ -114,10 +123,10 @@ pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/mmcad_pipe.gbnf"
 pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); _tmp local):
 name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"
 Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
-Prims(at=,z0=): box(sx,sy,sz)|cyl(r,h,segs=,axis=)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|fillet2d(p2,r=,closed=)|extrude2d(p2,z0,z1,holes=,plane=)|bevel_extrude|revolve(rz,pleats=)|loft(z_p2)|loft3d(s,segs=,sharp_corners=)|arc_tube|tube(p3,r=)|strand(p3,w=,t=)
-Ops: add(b,at=)|cut(b,at=,tag=)|intersect|join|inst(p,at=,rot=,scale=)|pivot|socket|extras|mirror(x|y|z)|array(n,step)|radial(n,r=)|shell(t)|subsurf(1,crease=)|bevel(e,w)|crease(a)|extrude(f,d)|inset(f,a)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(rx,ry,rz)|scale|align|on(b)|align_z0(z)|mat(n,color=)|slot(n,f=)|color(r,g,b)|vcolor|smooth_normals|volume_normals|transfer_normals(p)|project_uv(m)|oct_normals(s)|intent(s)|clearance(a,b)|connected(t)|grounded(t,z=0)|wall_around_hole(p,s)|section(p,z)
+Prims(at=,z0=): box(x,y,z)|cyl(r,h,segs=,axis=)|cone(r0,r1,h)|sphere(r)|torus(R,r)|pipe(ro,ri,h)|thread(r0,r1,p,n)|gear(z,m=,h=,bore=)|fillet2d(p2,r=)|extrude2d(p2,z0,z1,holes=,plane=)|bevel_extrude|revolve(rz,pleats=)|loft(zp)|loft3d(s,segs=,sharp_corners=)|arc_tube|tube(p3,r=)|strand(p3,w=,t=)
+Ops: add(b,at=)|cut(b,at=,tag=)|intersect|join|inst(p,at=,rot=,scale=)|pivot|socket|extras|mirror(x|y|z)|array(n,d)|radial(n,r=)|shell(t)|subsurf(1,crease=)|bevel(e,w)|crease(a)|extrude(f,d)|inset(f,a)|deform(m,...)|decimate(r=)|move(x,y,z)|rot(x,y,z)|scale|align|on(b)|align_z0(z)|mat(n,color=)|slot(n,f=)|color(r,g,b)|vcolor|smooth_normals|volume_normals|transfer_normals(p)|project_uv(m)|oct_normals(s)|intent(s)|clearance(a,b)|connected(t)|grounded(t,z=0)|wall_around_hole(p,s)|section(p,z)
 Nature: hull|branches|tips|tufts|subdivide|displace|scatter|filter|snap|place|merge|phyllotaxis|shade|moss|bake|on_hull(az,el,out=)|on_hull_normal(az,el)
-Topics/Op: hardsurface|nature|deform|curves|uv|remesh|scene|print|<op>"#;
+Topics: hardsurface|nature|deform|curves|uv|remesh|scene|print|<op>"#;
 
 /// Compact single-symbol reference table (`"a|b"` aliases share one entry to keep `.rodata` small).
 const SYMBOL_SPECS: &[(&str, &str)] = &[

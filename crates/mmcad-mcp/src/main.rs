@@ -30,7 +30,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Invariants/print_check/topic",
+            "description": "State|print_check|topic",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -41,7 +41,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "tx",
-            "description": "checkpoint|rollback|undo|reset",
+            "description": "Snapshot tx",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -53,7 +53,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export glb|step|3mf|stl|obj|svg|png",
+            "description": "glb|step|3mf|stl|obj|svg|png",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -263,8 +263,17 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             }
         }
         "tx" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("default");
+            let action = match args.get("action").and_then(|v| v.as_str()) {
+                Some(s) if !s.trim().is_empty() => s,
+                _ => return (true, "ERR: missing or empty 'action' string".into()),
+            };
+            let tag = match args.get("tag") {
+                None | Some(Value::Null) => "default",
+                Some(v) => match v.as_str() {
+                    Some(s) if !s.trim().is_empty() => s,
+                    _ => return (true, "ERR: 'tag' must be a non-empty string".into()),
+                },
+            };
             let res: Result<String, String> = match action {
                 "checkpoint" => {
                     scene.checkpoint(tag);
@@ -290,8 +299,8 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
             }
         }
         "export" => {
-            let Some(p) = args.get("path").and_then(|v| v.as_str()) else {
-                return (true, "ERR: missing 'path'".into());
+            let Some(p) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+                return (true, "ERR: missing or empty 'path'".into());
             };
             let part = args.get("part").and_then(|v| v.as_str());
             let unit = match args.get("unit").and_then(|v| v.as_str()) {
@@ -401,14 +410,89 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> (bool, Strin
     }
 }
 
+const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<Result<(), String>>> {
+    buf.clear();
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if overflow {
+                return Ok(Some(Err(format!(
+                    "JSON-RPC frame exceeds maximum size ({max_bytes} bytes)"
+                ))));
+            }
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(Ok(())))
+            };
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !overflow {
+                let take = &avail[..nl];
+                if buf.len().saturating_add(take.len()) > max_bytes {
+                    overflow = true;
+                } else {
+                    buf.extend_from_slice(take);
+                }
+            }
+            reader.consume(nl + 1);
+            return if overflow {
+                Ok(Some(Err(format!(
+                    "JSON-RPC frame exceeds maximum size ({max_bytes} bytes)"
+                ))))
+            } else {
+                Ok(Some(Ok(())))
+            };
+        }
+        let chunk_len = avail.len();
+        if !overflow {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
 fn main() {
     let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut scene = Scene::new();
+    let mut line_buf: Vec<u8> = Vec::new();
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    while let Ok(Some(frame_res)) = read_bounded_line(&mut reader, &mut line_buf, MAX_MCP_FRAME_BYTES) {
+        if let Err(msg) = frame_res {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": msg }
+            });
+            let _ = writeln!(out, "{err}");
+            let _ = out.flush();
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "parse error: invalid UTF-8 frame" }
+            });
+            let _ = writeln!(out, "{err}");
+            let _ = out.flush();
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

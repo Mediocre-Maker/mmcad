@@ -9,8 +9,46 @@ use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::path::Path;
 
-const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMPORT_FACES: usize = 200_000;
+
+/// Read bytes from `reader` with a hard byte ceiling (`Read::take(max_bytes + 1)`).
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn read_reader_bounded<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{label} read failed: {e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("{label} exceeds max size ({max_bytes} bytes)"));
+    }
+    Ok(buf)
+}
+
+/// Read a file with metadata pre-check and streaming `Read::take(max_bytes + 1)` cap.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+#[inline(never)]
+pub fn read_file_bounded(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > max_bytes as u64 {
+            return Err(format!(
+                "{label} '{}' exceeds max size ({max_bytes} bytes)",
+                path.display()
+            ));
+        }
+    }
+    read_reader_bounded(file, max_bytes, label)
+}
 
 fn ensure_outward_winding_if_closed(mesh: &mut PolyMesh) {
     let inv = crate::invariants::MeshInvariants::compute(mesh);
@@ -1782,7 +1820,7 @@ pub fn import_mesh_with_meta(path: &Path, yup: Option<bool>) -> Result<(PolyMesh
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let bytes = read_file_bounded(path, MAX_IMPORT_BYTES, "mesh file")?;
     import_mesh_bytes_with_meta(&bytes, ext, yup)
 }
 
