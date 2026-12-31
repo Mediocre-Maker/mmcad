@@ -9,7 +9,12 @@ description = "Zero-dependency WebAssembly core for mmcad (Node.js, Deno, Bun, a
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+# `mmcad_compare` exports. Off by default and not part of the published `wasm/mmcad.wasm`.
+compare = ["dep:mmcad-render"]
+
 [dependencies]
 mmcad-core = { path = "../mmcad-core" }
 mmcad-lang = { path = "../mmcad-lang" }
+mmcad-render = { path = "../mmcad-render", optional = true }
 serde_json = "1"

@@ -510,3 +510,52 @@ pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_le
         s.set_ok_str(payload)
     })
 }
+
+#[cfg(feature = "compare")]
+thread_local! {
+    static OVERLAYS: RefCell<Vec<(String, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Compare two `.glb` buffers (`mmcad compare`); sets the result buffer to the JSON report.
+/// `limits_len == 0` means no limits. Overlay PNGs are then read with `mmcad_compare_overlay`.
+#[cfg(feature = "compare")]
+#[no_mangle]
+pub extern "C" fn mmcad_compare(
+    model_ptr: *const u8,
+    model_len: usize,
+    ref_ptr: *const u8,
+    ref_len: usize,
+    views_ptr: *const u8,
+    views_len: usize,
+    limits_ptr: *const u8,
+    limits_len: usize,
+) -> u32 {
+    let run = || {
+        let (views, limits) = unsafe { (read_utf8(views_ptr, views_len)?, read_utf8(limits_ptr, limits_len)?) };
+        let bytes = |ptr: *const u8, len: usize| match len {
+            0 => &[][..],
+            _ => unsafe { std::slice::from_raw_parts(ptr, len) },
+        };
+        let limits = (!limits.is_empty()).then_some(limits.as_str());
+        mmcad_render::compare(bytes(model_ptr, model_len), bytes(ref_ptr, ref_len), &views, limits, true)
+    };
+    let result = run();
+    STATE.with(|st| match result {
+        Ok(report) => {
+            OVERLAYS.with(|o| *o.borrow_mut() = report.overlays);
+            st.borrow_mut().set_ok_str(report.json.to_string())
+        }
+        Err(e) => st.borrow_mut().set_err(e),
+    })
+}
+
+/// Set the result buffer to the overlay PNG of view `i` (in the order of the views file).
+#[cfg(feature = "compare")]
+#[no_mangle]
+pub extern "C" fn mmcad_compare_overlay(i: u32) -> u32 {
+    let png = OVERLAYS.with(|o| o.borrow().get(i as usize).map(|(_, png)| png.clone()));
+    STATE.with(|st| match png {
+        Some(png) => st.borrow_mut().set_ok_bytes(png),
+        None => st.borrow_mut().set_err(format!("no overlay {i}")),
+    })
+}
