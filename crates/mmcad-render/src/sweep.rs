@@ -15,14 +15,18 @@ use crate::raster::{Budget, Camera, Canvas, Label};
 use crate::{draw, fit, pose, pose_visits, round4, visits, weights, Fragment, Hides, Weights};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 /// Cells along each side of the image.
 const GRID: usize = 32;
 /// A jump changes more than this many times what the neighbouring steps change.
 const FACTOR: u64 = 3;
+/// A morph that glides moves at most this many times as far as in the next steps on one side.
+const GLIDE: f64 = 1.5;
 /// At most this many names of parts or morphs in a jump.
 const NAMES: usize = 8;
+/// A morph that jumps by less than this part of its range is not worth a word if nothing shows.
+const NOTABLE: f64 = 0.1;
 /// Steps before and after that say what is usual.
 const REACH: isize = 3;
 const MAX_THREADS: usize = 8;
@@ -58,19 +62,24 @@ fn median2(list: &mut [u32]) -> u64 {
     list[(n - 1) / 2] as u64 + list[n / 2] as u64
 }
 
-/// The part of a morph's step that is no glide. A glide goes on: it moves at most `FACTOR` times as
-/// far as the neighbouring steps do, and in the same direction.
-fn sudden(step: f64, near: &mut [f64]) -> f64 {
-    near.sort_unstable_by(f64::total_cmp);
-    let n = near.len();
-    let glide = FACTOR as f64 * 0.5 * (near[(n - 1) / 2] + near[n / 2]);
-    step - glide.clamp(step.min(0.0), step.max(0.0))
+/// The part of a morph's step that is no glide. A glide comes from before or goes on afterwards: it
+/// moves at most `GLIDE` times as far as each of the two nearest steps on that side, and in the same
+/// direction. So neither the ends of a glide nor its turning point is a jump. The factor is small, as
+/// one side is enough: what jumps by half and glides on for three steps moves three times as far.
+fn sudden(step: f64, before: [f64; 2], after: [f64; 2]) -> f64 {
+    let rest = |near: [f64; 2]| {
+        let [a, b] = near.map(|s| (GLIDE * s).clamp(step.min(0.0), step.max(0.0)));
+        step - if a.abs() < b.abs() { a } else { b }
+    };
+    let (a, b) = (rest(before), rest(after));
+    if a.abs() < b.abs() { a } else { b }
 }
 
-/// The steps around step `k`, without itself. The last step of a full circle is followed by the first.
-fn around(k: usize, steps: usize, closed: bool) -> Vec<usize> {
+/// The steps at these distances from step `k`, without itself. The last step of a full circle is
+/// followed by the first.
+fn around(k: usize, distances: RangeInclusive<isize>, steps: usize, closed: bool) -> Vec<usize> {
     let n = steps as isize;
-    let near = (-REACH..=REACH).map(|d| k as isize + d);
+    let near = distances.map(|d| k as isize + d);
     let near: BTreeSet<isize> = near.map(|j| if closed { j.rem_euclid(n) } else { j }).collect();
     near.into_iter().filter(|j| (0..n).contains(j)).map(|j| j as usize).filter(|&j| j != k).collect()
 }
@@ -96,6 +105,19 @@ impl Grid {
         count
     }
 
+    /// Changed pixels, without those that an edge explains which has moved by one pixel: the old label
+    /// is still next to them afterwards, and the new one was there before.
+    fn moved(&self, before: &[Label], after: &[Label]) -> usize {
+        let n = self.n;
+        let beside = |image: &[Label], i: usize, label: Label| {
+            let (x, y) = (i % n, i / n);
+            let mut rows = y.saturating_sub(1)..=(y + 1).min(n - 1);
+            rows.any(|y| image[y * n + x.saturating_sub(1)..=y * n + (x + 1).min(n - 1)].contains(&label))
+        };
+        let changed = before.iter().zip(after).enumerate().filter(|(_, (a, b))| a != b);
+        changed.filter(|&(i, (&a, &b))| !(beside(after, i, a) && beside(before, i, b))).count()
+    }
+
     /// How often each label takes the place of another one within the given cells.
     fn swaps(&self, before: &[Label], after: &[Label], inside: &BTreeSet<usize>) -> Swaps {
         let mut swaps = Swaps::new();
@@ -110,20 +132,28 @@ impl Grid {
 
 type Swaps = BTreeMap<(Label, Label), usize>;
 
+/// Names of the parts that switch and of the morphs that jump in a step.
+#[derive(Default)]
+struct Names {
+    parts: Vec<String>,
+    morphs: Vec<String>,
+}
+
 /// What a step changes in a view that does not turn.
 struct Switch {
     cell: usize,
     changed: u32,
     cells: usize,
     swaps: Swaps,
-    parts: Vec<String>,
-    morphs: Vec<String>,
+    names: Names,
 }
 
 pub struct Swept {
     pub jumps: Vec<Value>,
     /// Yaw ranges `[first, last]` in which the model reaches over the border of the image.
     pub clipped: Vec<[f64; 2]>,
+    /// Steps in which a part switches or a morph jumps, but too little of it shows in the image.
+    pub unseen: Vec<Value>,
 }
 
 pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &mut Budget) -> Result<Swept, String> {
@@ -141,29 +171,41 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
     let steps = sweep.steps;
     let closed = (sweep.step * steps as f64 - 360.0).abs() < 1e-6;
     let turned = |k: usize| sweep.from + sweep.step * k as f64;
-    let camera = |k: usize| Camera::new(turned(k).rem_euclid(360.0), sweep.pitch, 0.0, center, scale, n);
-    let hidden = |k: usize| hides.at(model, views, turned(k).rem_euclid(360.0));
-    let weights_at = |k: usize| weights(views, turned(k).rem_euclid(360.0), &[]);
+    // The yaw of image `k`, for all that depends on it, also before and after the sweep. A rounding
+    // error between two ways to get it would hide what switches there. So the last image of a full
+    // circle is the first one again.
+    let yaw = |k: isize| {
+        let k = if closed { k.rem_euclid(steps as isize) } else { k };
+        (sweep.from + sweep.step * k as f64).rem_euclid(360.0)
+    };
+    let camera = |k: usize| Camera::new(yaw(k as isize), sweep.pitch, 0.0, center, scale, n);
+    let hidden = |k: usize| hides.at(model, views, yaw(k as isize));
+    let weights_at = |k: usize| weights(views, yaw(k as isize), &[]);
     let fragments = |k: usize| pose(model, &labels, &hidden(k), &weights_at(k));
 
-    // The morphs that jump in each step, with the weight that they would have without the jump.
+    // The morphs that jump in each step, with the weight that they would have without the jump and
+    // the size of the jump as a part of their range. The largest come first.
     let used: BTreeSet<&str> = model.parts.iter().flat_map(|p| &p.morphs).map(|m| &*m.name).collect();
-    let mut sprung: Vec<Vec<(&str, f64)>> = vec![Vec::new(); steps];
+    let mut sprung: Vec<Vec<(&str, f64, f64)>> = vec![Vec::new(); steps];
     for (name, curve) in views.morphs.iter().filter(|(name, _)| used.contains(name.as_str())) {
-        let at: Vec<f64> = (0..=steps).map(|k| curve.at(turned(k))).collect();
+        let at: Vec<f64> = (0..=steps as isize).map(|k| curve.at(yaw(k))).collect();
+        let range = at.iter().copied().fold(f64::MIN, f64::max) - at.iter().copied().fold(f64::MAX, f64::min);
         for (k, sprung) in sprung.iter_mut().enumerate() {
-            let step = |j: usize| at[j + 1] - at[j];
-            let by = sudden(step(k), &mut around(k, steps, closed).into_iter().map(step).collect::<Vec<_>>());
+            // The curve is known outside of the sweep as well.
+            let near = [-2, -1, 0, 1, 2, 3].map(|d| curve.at(yaw(k as isize + d)));
+            let step = |j: usize| near[j + 1] - near[j];
+            let by = sudden(step(2), [step(0), step(1)], [step(3), step(4)]);
             if by.abs() > 1e-9 {
-                sprung.push((name, at[k + 1] - by));
+                sprung.push((name, at[k + 1] - by, by.abs() / range));
             }
         }
     }
+    sprung.iter_mut().for_each(|s| s.sort_by(|a, b| b.2.total_cmp(&a.2)));
     // Step `k` after turning, but with the parts of before the turn, or without the jumps of morphs.
     let still = |k: usize, old_parts: bool, old_shape: bool| {
         let mut weights: Weights = weights_at(k + 1);
         if old_shape {
-            weights.extend(sprung[k].iter().copied());
+            weights.extend(sprung[k].iter().map(|&(name, weight, _)| (name, weight)));
         }
         pose(model, &labels, &hidden(if old_parts { k } else { k + 1 }), &weights)
     };
@@ -199,11 +241,16 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
     let area = (cell * cell) as f64;
     let least = (sweep.min / 100.0 * area).ceil() as u64;
 
-    let switch = |k: usize, after: &Canvas| -> Result<Option<Switch>, String> {
+    // What shows of the switches and jumps of a step, and the names of those that do not show.
+    let switch = |k: usize, after: &Canvas| -> Result<(Option<Switch>, Names), String> {
         let drawn = extras(k).iter().map(|&(parts, shape)| image(still(k, parts, shape), k + 1));
         let drawn = drawn.collect::<Result<Vec<_>, _>>()?;
         let many = |a: &Canvas, b: &Canvas| a.labels.iter().zip(&b.labels).filter(|(a, b)| a != b).count() >= sweep.min_px;
-        let much = |a: &Canvas, b: &Canvas| grid.changes(&a.labels, &b.labels).iter().any(|&c| c as u64 >= least);
+        // A long outline that moves by a fraction of a pixel changes many pixels too.
+        let much = |a: &Canvas, b: &Canvas| {
+            grid.moved(&a.labels, &b.labels) >= sweep.min_px
+                || grid.changes(&a.labels, &b.labels).iter().any(|&c| c as u64 >= least)
+        };
         // If both happen at once, one may hide the other: a part that is left out while it shrinks to
         // nothing. So each is looked at with and without the other one.
         let (before, by_parts, by_shape) = match (drawn.as_slice(), sprung[k].is_empty()) {
@@ -214,27 +261,33 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
                 let by_shape = much(old_shape, after) || much(old, old_parts);
                 (old, by_parts && many(old, after), by_shape && many(old, after))
             }
-            _ => return Ok(None),
+            _ => return Ok((None, Names::default())),
         };
+        let (old, new) = (hidden(k), hidden(k + 1));
+        let node = |p: &Part| if p.node.is_empty() { p.mesh.to_string() } else { p.node.to_string() };
+        let parts = |wanted: bool| -> Vec<String> {
+            let parts = model.parts.iter().zip(old.iter().zip(&new)).filter(|(_, (a, b))| wanted && a != b);
+            parts.map(|(p, _)| node(p)).collect::<BTreeSet<_>>().into_iter().take(NAMES).collect()
+        };
+        let morphs = |wanted: bool, least: f64| -> Vec<String> {
+            let morphs = sprung[k].iter().filter(|(_, _, share)| wanted && *share >= least);
+            morphs.take(NAMES).map(|(name, ..)| name.to_string()).collect()
+        };
+        let unseen = Names { parts: parts(!by_parts), morphs: morphs(!by_shape, NOTABLE) };
         if !by_parts && !by_shape {
-            return Ok(None);
+            return Ok((None, unseen));
         }
         let count = grid.changes(&before.labels, &after.labels);
         let cells: BTreeSet<usize> = (0..count.len()).filter(|&c| count[c] > 0).collect();
         let cell = cells.iter().copied().rev().max_by_key(|&c| count[c]).unwrap_or(0);
-        let (old, new) = (hidden(k), hidden(k + 1));
-        let node = |p: &Part| if p.node.is_empty() { p.mesh.to_string() } else { p.node.to_string() };
-        let parts = model.parts.iter().zip(old.iter().zip(&new)).filter(|(_, (a, b))| by_parts && a != b);
-        let parts: BTreeSet<String> = parts.map(|(p, _)| node(p)).collect();
-        let morphs: BTreeSet<&str> = sprung[k].iter().filter(|_| by_shape).map(|(name, _)| *name).collect();
-        Ok(Some(Switch {
+        let seen = Switch {
             cell,
             changed: count[cell],
             cells: cells.len(),
             swaps: grid.swaps(&before.labels, &after.labels, &cells),
-            parts: parts.into_iter().take(NAMES).collect(),
-            morphs: morphs.into_iter().take(NAMES).map(str::to_string).collect(),
-        }))
+            names: Names { parts: parts(by_parts), morphs: morphs(by_shape, 0.0) },
+        };
+        Ok((Some(seen), unseen))
     };
 
     // Only a few images per thread are kept: all of them together could fill the memory.
@@ -258,9 +311,9 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
 
     let mut jumps = Vec::new();
     for (k, now) in changed.iter().enumerate() {
-        let near = around(k, steps, closed);
+        let near = around(k, -REACH..=REACH, steps, closed);
         let usual2 = |c: usize| median2(&mut near.iter().map(|&j| changed[j][c]).collect::<Vec<_>>());
-        if let Some(switch) = &drawn[k].1 {
+        if let Some(switch) = &drawn[k].1.0 {
             jumps.push((k, switch.cell, usual2(switch.cell), BTreeSet::new()));
             continue;
         }
@@ -278,8 +331,8 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
         let (k, c, usual2, inside) = &jumps[j];
         let (k, c) = (*k, *c);
         let turning;
-        let (changed, cells, swaps, parts, morphs) = match &drawn[k].1 {
-            Some(s) => (s.changed, s.cells, &s.swaps, &s.parts[..], &s.morphs[..]),
+        let (changed, cells, swaps, parts, morphs) = match &drawn[k].1.0 {
+            Some(s) => (s.changed, s.cells, &s.swaps, &s.names.parts[..], &s.names.morphs[..]),
             None => {
                 let (before, after) = (image(fragments(k), k)?, image(fragments(k + 1), k + 1)?);
                 turning = grid.swaps(&before.labels, &after.labels, inside);
@@ -302,5 +355,9 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
             "morphs": morphs,
         }))
     })?;
-    Ok(Swept { jumps, clipped })
+    let unseen = drawn.iter().map(|d| &d.1.1).enumerate().filter(|(_, n)| !n.parts.is_empty() || !n.morphs.is_empty());
+    let unseen = unseen.map(|(k, n)| {
+        json!({ "from": round4(turned(k)), "to": round4(turned(k + 1)), "parts": n.parts, "morphs": n.morphs })
+    });
+    Ok(Swept { jumps, clipped, unseen: unseen.collect() })
 }
