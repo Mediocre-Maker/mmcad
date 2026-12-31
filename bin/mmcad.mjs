@@ -5,75 +5,15 @@
  */
 
 import { createReadStream } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { basename, extname, join, resolve } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
-import { canonicalizeExistingDir, extractScriptLoadPaths, resolveConfinedPath } from "../lib/sandbox.mjs";
+import { canonicalizeExistingDir, evalWithDemandLoads } from "../lib/sandbox.mjs";
 
 const VERSION = "0.4.1";
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
-const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const CLI_COMMANDS = ["eval", "render", "draw", "spec", "mcp", "version"];
-
-async function preloadReferencedAssets(session, src, { noFs = false, allowImportDir = null } = {}) {
-  const blocked = new Map();
-  if (noFs) {
-    return blocked;
-  }
-  const refs = extractScriptLoadPaths(src);
-  for (const rawPath of refs) {
-    let full;
-    if (allowImportDir) {
-      try {
-        full = resolveConfinedPath(allowImportDir, rawPath, {
-          allowNonexistent: false,
-          allowCwdRelative: true,
-          rejectRootItself: true,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (!err || err.code !== "ENOENT") {
-          blocked.set(rawPath, msg);
-        }
-        continue;
-      }
-    } else {
-      full = resolve(process.cwd(), rawPath);
-    }
-    try {
-      const st = await stat(full);
-      if (!st.isFile() || st.size > MAX_ASSET_BYTES) continue;
-      const bytes = await readFile(full);
-      session.insertAsset(rawPath, bytes);
-    } catch {
-      // Leave missing/unreadable assets for Rust to emit canonical error & exit code 1.
-    }
-  }
-  return blocked;
-}
-
-function rewriteSandboxLoadError(msg, src, { noFs = false, blocked = null } = {}) {
-  if (noFs) {
-    const m = /filesystem import disabled in sandboxed mode; upload '([^']+)'/.exec(msg);
-    if (m) {
-      return `filesystem access disabled by --no-fs: cannot load '${m[1]}'`;
-    }
-    for (const rawPath of extractScriptLoadPaths(src)) {
-      if (msg.includes(rawPath)) {
-        return `filesystem access disabled by --no-fs: cannot load '${rawPath}'`;
-      }
-    }
-  }
-  if (blocked && blocked.size > 0) {
-    for (const [rawPath, reason] of blocked.entries()) {
-      if (msg.includes(rawPath)) {
-        return reason;
-      }
-    }
-  }
-  return msg;
-}
 
 process.stdout.on("error", (err) => {
   if (err && err.code === "EPIPE") process.exit(0);
@@ -457,11 +397,13 @@ async function main() {
     const t0 = performance.now();
     for (const vspec of variants) {
       const s = engine.createSession();
-      let blocked = null;
       try {
-        blocked = await preloadReferencedAssets(s, src, { noFs, allowImportDir });
         if (cliUnit) s.setUnit(cliUnit);
-        const obs = s.evalVariant(src, vspec, { strict });
+        const obs = await evalWithDemandLoads(
+          s,
+          () => s.evalVariant(src, vspec, { strict }),
+          { noFs, canonRoot: allowImportDir, allowCwdRelative: true }
+        );
         if (cliUnit) {
           const normalized = s.setUnit(cliUnit);
           obs.unit = normalized;
@@ -503,8 +445,7 @@ async function main() {
         const sizeTail = inv ? ` size=[${inv.size.map((x) => x.toFixed(2)).join(",")}]` : "";
         lines.push(`- ${vspec}: OK${inv ? ` part=${lastName} V=${inv.verts} F=${inv.faces} WT=${inv.watertight ? "ok" : "BAD"} NM=${inv.non_manifold_edges} B=${inv.boundary_edges} g=${inv.genus} vol=${inv.volume.toFixed(3)}${sizeTail}${openTail}` : ""}${outFile ? ` out=${outFile}` : ""}`);
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
-        const msg = rewriteSandboxLoadError(rawMsg, src, { noFs, blocked });
+        const msg = err instanceof Error ? err.message : String(err);
         const lower = msg.toLowerCase();
         const isAssert = lower.includes("assertion failed");
         const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");
@@ -538,13 +479,15 @@ async function main() {
   }
   const session = engine.createSession();
   const t0 = performance.now();
-  let blocked = null;
   try {
-    blocked = await preloadReferencedAssets(session, src, { noFs, allowImportDir });
     if (cliUnit) {
       session.setUnit(cliUnit);
     }
-    const obs = session.eval(src, { dialect, strict });
+    const obs = await evalWithDemandLoads(
+      session,
+      () => session.eval(src, { dialect, strict }),
+      { noFs, canonRoot: allowImportDir, allowCwdRelative: true }
+    );
     if (cliUnit) {
       const normalized = session.setUnit(cliUnit);
       if (obs.unit && obs.unit !== normalized) {
@@ -639,8 +582,7 @@ async function main() {
       process.exit(exitCode);
     }
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const msg = rewriteSandboxLoadError(rawMsg, src, { noFs, blocked });
+    const msg = err instanceof Error ? err.message : String(err);
     const lower = msg.toLowerCase();
     const isAssert = lower.includes("assertion failed");
     const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");

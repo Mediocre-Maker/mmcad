@@ -212,8 +212,71 @@ def _validate_draft07_node(node: object, path: str, errors: list[str]) -> None:
         elif isinstance(node_type, list):
             if not node_type or not all(isinstance(t, str) and t in DRAFT07_TYPES for t in node_type):
                 errors.append(f"{path}: 'type' array must contain valid draft-07 type names")
+            elif len(node_type) != len(set(node_type)):
+                errors.append(f"{path}: 'type' array contains duplicate entries")
         else:
             errors.append(f"{path}: 'type' must be string or array of strings")
+
+    for num_kw in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"):
+        if num_kw in node:
+            val = node[num_kw]
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or val != val or val in (float("inf"), float("-inf")):
+                errors.append(f"{path}: '{num_kw}' must be a finite number in draft-07 (got {val!r})")
+            elif num_kw == "multipleOf" and val <= 0:
+                errors.append(f"{path}: 'multipleOf' must be strictly positive (got {val!r})")
+
+    for int_kw in ("minItems", "maxItems", "minLength", "maxLength", "minProperties", "maxProperties"):
+        if int_kw in node:
+            val = node[int_kw]
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+                errors.append(f"{path}: '{int_kw}' must be a non-negative integer (got {val!r})")
+
+    if "uniqueItems" in node and not isinstance(node["uniqueItems"], bool):
+        errors.append(f"{path}: 'uniqueItems' must be a boolean")
+
+    for str_kw in ("pattern", "format", "title", "description"):
+        if str_kw in node and not isinstance(node[str_kw], str):
+            errors.append(f"{path}: '{str_kw}' must be a string")
+
+    if "additionalProperties" in node:
+        ap = node["additionalProperties"]
+        if isinstance(ap, dict):
+            _validate_draft07_node(ap, f"{path}.additionalProperties", errors)
+        elif not isinstance(ap, bool):
+            errors.append(f"{path}: 'additionalProperties' must be a boolean or schema object")
+
+    if "additionalItems" in node:
+        ai = node["additionalItems"]
+        if isinstance(ai, dict):
+            _validate_draft07_node(ai, f"{path}.additionalItems", errors)
+        elif not isinstance(ai, bool):
+            errors.append(f"{path}: 'additionalItems' must be a boolean or schema object")
+
+    if "not" in node:
+        if isinstance(node["not"], dict):
+            _validate_draft07_node(node["not"], f"{path}.not", errors)
+        else:
+            errors.append(f"{path}: 'not' must be a schema object")
+
+    if "contains" in node:
+        if node_type != "array":
+            errors.append(f"{path}: 'contains' requires 'type': 'array' on the same schema node")
+        if isinstance(node["contains"], dict):
+            _validate_draft07_node(node["contains"], f"{path}.contains", errors)
+        else:
+            errors.append(f"{path}: 'contains' must be a schema object")
+
+    if "patternProperties" in node:
+        if node_type != "object":
+            errors.append(f"{path}: 'patternProperties' requires 'type': 'object' on the same schema node")
+        pp = node["patternProperties"]
+        if not isinstance(pp, dict):
+            errors.append(f"{path}: 'patternProperties' must be an object")
+        else:
+            for pat, pschema in sorted(pp.items()):
+                if not isinstance(pat, str):
+                    errors.append(f"{path}: 'patternProperties' keys must be strings")
+                _validate_draft07_node(pschema, f"{path}.patternProperties.{pat}", errors)
 
     if "items" in node:
         items = node["items"]

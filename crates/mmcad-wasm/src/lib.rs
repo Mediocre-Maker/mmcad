@@ -538,11 +538,76 @@ pub extern "C" fn mmcad_session_print_check(
     })
 }
 
-/// Return JSON invariants for the current (or named) part — useful for MCP `export` summaries.
+/// Clear any attached in-memory assets on the session so stale bytes cannot survive across calls.
+#[no_mangle]
+pub extern "C" fn mmcad_session_clear_assets(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.get_mut(id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        scene.assets.clear();
+        s.set_ok_str("ok")
+    })
+}
+
+/// Enable or disable `--no-fs` behavior for `load()` inside the WASM session.
+#[no_mangle]
+pub extern "C" fn mmcad_session_set_no_fs(id: u32, no_fs: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.get_mut(id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        if no_fs != 0 {
+            scene.allow_fs_import = false;
+            scene.fs_disabled_reason = Some("--no-fs");
+        } else {
+            scene.allow_fs_import = true;
+            scene.fs_disabled_reason = None;
+        }
+        s.set_ok_str("ok")
+    })
+}
+
+/// Return deterministic 64-bit FNV-1a hex fingerprints for scene metadata and each part.
+#[no_mangle]
+pub extern "C" fn mmcad_session_fingerprints(id: u32) -> u32 {
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.get(id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        let (scene_hash, part_hashes) = scene.content_fingerprints();
+        let mut payload = String::with_capacity(48 + part_hashes.len() * 32);
+        payload.push_str("{\"scene\":\"");
+        payload.push_str(&scene_hash);
+        payload.push_str("\",\"parts\":{");
+        for (i, (k, v)) in part_hashes.iter().enumerate() {
+            if i > 0 {
+                payload.push(',');
+            }
+            let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
+            payload.push_str(&ks);
+            payload.push_str(":\"");
+            payload.push_str(v);
+            payload.push('"');
+        }
+        payload.push_str("}}");
+        s.set_ok_str(payload)
+    })
+}
+
+/// Return JSON invariants for the current, named, or merged-scene mesh (`is_scene != 0`).
 #[no_mangle]
 // C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+pub extern "C" fn mmcad_session_invariants_opts(
+    id: u32,
+    part_ptr: *const u8,
+    part_len: usize,
+    is_scene: u32,
+) -> u32 {
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
         Ok(_) => None,
@@ -553,14 +618,29 @@ pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_le
         let Some(scene) = s.get(id) else {
             return s.set_err(format!("invalid session id {id}"));
         };
-        let mesh = match scene.merged_mesh(part_opt.as_deref()) {
-            Ok(m) => m,
-            Err(e) => return s.set_err(e.to_string()),
+        let mesh = if is_scene != 0 && part_opt.is_none() {
+            match scene.all_parts_merged() {
+                Ok(m) => m,
+                Err(e) => return s.set_err(e.to_string()),
+            }
+        } else {
+            match scene.merged_mesh(part_opt.as_deref()) {
+                Ok(m) => m,
+                Err(e) => return s.set_err(e.to_string()),
+            }
         };
         let inv = MeshInvariants::compute(&mesh);
         let payload = serde_json::to_string(&inv).unwrap_or_else(|e| err_json(&e.to_string()));
         s.set_ok_str(payload)
     })
+}
+
+/// Return JSON invariants for the current (or named) part — useful for MCP `export` summaries.
+#[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+    mmcad_session_invariants_opts(id, part_ptr, part_len, 0)
 }
 
 #[cfg(feature = "compare")]

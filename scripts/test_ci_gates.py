@@ -267,6 +267,18 @@ def _test_budget_gate(encoding) -> None:
         ("items_without_array_type", {"type": "object", "properties": {"a": {"items": {"type": "string"}}}}),
         ("required_missing_prop", {"type": "object", "properties": {}, "required": ["ghost"]}),
         ("enum_type_mismatch", {"type": "object", "properties": {"a": {"type": "string", "enum": [1]}}}),
+        ("draft04_bool_exclusiveMinimum", {"type": "object", "properties": {"n": {"type": "number", "exclusiveMinimum": True}}}),
+        ("draft04_bool_exclusiveMaximum", {"type": "object", "properties": {"n": {"type": "number", "exclusiveMaximum": False}}}),
+        ("nested_additionalProperties_prefixItems", {"type": "object", "properties": {}, "additionalProperties": {"type": "array", "prefixItems": [{"type": "string"}]}}),
+        ("nested_additionalItems_banned", {"type": "object", "properties": {"a": {"type": "array", "items": [{"type": "string"}], "additionalItems": {"type": "array", "items": False}}}}),
+        ("nested_not_banned", {"type": "object", "properties": {}, "not": {"unevaluatedProperties": False}}),
+        ("nested_contains_banned", {"type": "object", "properties": {"a": {"type": "array", "contains": {"type": "array", "prefixItems": []}}}}),
+        ("nested_patternProperties_banned", {"type": "object", "properties": {}, "patternProperties": {"^x-": {"type": "array", "items": False}}}),
+        ("duplicate_type_array", {"type": "object", "properties": {"a": {"type": ["string", "string"]}}}),
+        ("bad_minItems_negative", {"type": "object", "properties": {"a": {"type": "array", "minItems": -1}}}),
+        ("bad_minLength_string", {"type": "object", "properties": {"a": {"type": "string", "minLength": "3"}}}),
+        ("bad_minimum_string", {"type": "object", "properties": {"a": {"type": "number", "minimum": "0"}}}),
+        ("bad_multipleOf_zero", {"type": "object", "properties": {"a": {"type": "number", "multipleOf": 0}}}),
     ]
     for label, bad_schema in bad_cases:
         derrs = check_budgets.validate_draft07_input_schema("t0", bad_schema)

@@ -453,5 +453,170 @@ fn test_issue10_mcp_root_and_env_sandbox_guards() {
     assert!(!prefix_spoof.join("broken_target.glb").exists());
     assert!(!prefix_spoof.join("var_escape").exists());
 
+    // BLOCKING-1: ancestor-spine bounce symlinks (read & write) fail closed; symlinked --root works
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let ext_read_link = base.join("ext_read_link");
+        let ext_write_link = base.join("ext_write_link");
+        symlink(&ok_glb, &ext_read_link).unwrap();
+        symlink(root.join("written_via_outside_link.glb"), &ext_write_link).unwrap();
+        symlink(&ext_read_link, root.join("bounce_anc_read.glb")).unwrap();
+        symlink(&ext_write_link, root.join("bounce_anc_write.glb")).unwrap();
+        let sym_root = base.join("sym_root");
+        symlink(&root, &sym_root).unwrap();
+
+        let bounce_reqs = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = load(\"bounce_anc_read.glb\")"}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = box(4, 4, 4)", "export": "bounce_anc_write.glb"}}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = box(4, 4, 4)"}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "export", "arguments": {"path": "bounce_anc_write.glb"}}}),
+        ];
+        let (st_b, lines_b, _) = run_mcp(&["--root", root.to_str().unwrap()], &[("MMCAD_MCP_ROOT", None)], &bounce_reqs);
+        assert!(st_b.success());
+        for idx in [0, 1, 3] {
+            assert_eq!(lines_b[idx]["result"]["isError"], true, "idx={idx}: {}", lines_b[idx]);
+            assert!(
+                lines_b[idx]["result"]["content"][0]["text"].as_str().unwrap().contains("sandbox violation"),
+                "idx={idx}: {}",
+                lines_b[idx]
+            );
+        }
+        assert!(!root.join("written_via_outside_link.glb").exists());
+
+        let sym_reqs = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = load(\"ok.glb\")", "export": "via_sym_root.glb"}}}),
+        ];
+        let (st_s, lines_s, _) = run_mcp(&["--root", sym_root.to_str().unwrap()], &[("MMCAD_MCP_ROOT", None)], &sym_reqs);
+        assert!(st_s.success());
+        assert_eq!(lines_s[0]["result"]["isError"], false, "{}", lines_s[0]);
+        assert!(root.join("via_sym_root.glb").exists());
+    }
+
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_issue10_atomic_exports_and_tx_undo() {
+    let dir = temp_dir("atomic");
+    let first = dir.join("first.glb");
+    let missing_sub = dir.join("missing_subdir").join("second.glb");
+    let existing_dir = dir.join("existing_dir.glb");
+    std::fs::create_dir_all(&existing_dir).unwrap();
+    let keep = dir.join("keep.glb");
+    std::fs::write(&keep, b"ORIGINAL").unwrap();
+
+    let reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "a = box(4, 4, 4)", "export": [first.to_str().unwrap(), missing_sub.to_str().unwrap()]}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "b = box(4, 4, 4)", "export": [first.to_str().unwrap(), existing_dir.to_str().unwrap()]}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "c = box(4, 4, 4)", "export": [keep.to_str().unwrap(), missing_sub.to_str().unwrap()]}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "tx", "arguments": {"action": "undo"}}}),
+    ];
+    let (st, lines, stderr) = run_mcp(&[], &[("MMCAD_MCP_ROOT", None)], &reqs);
+    assert!(st.success(), "stderr={stderr}");
+    assert_eq!(lines[0]["result"]["isError"], true);
+    assert!(!first.exists(), "mid-array missing subdir leaked first.glb");
+    assert!(lines[1]["result"]["content"][0]["text"].as_str().unwrap().contains("parts=0"));
+    assert_eq!(lines[2]["result"]["isError"], true);
+    assert!(!first.exists(), "mid-array existing_dir leaked first.glb");
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert_eq!(std::fs::read(&keep).unwrap(), b"ORIGINAL");
+    assert_eq!(lines[4]["result"]["isError"], true, "failed fused eval must not leave undo entry");
+
+    let leftover = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with(".mmcad_tmp_") || n.starts_with(".mmcad_bak_")
+        })
+        .count();
+    assert_eq!(leftover, 0);
+
+    // Unconfined bare relative filename export must succeed (Path::parent("") -> ".")
+    let mut cmd = Command::new(mmcad_mcp_bin());
+    cmd.current_dir(&dir)
+        .env_remove("MMCAD_MCP_ROOT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "r = box(3, 3, 3)", "export": "bare_rel.glb"}}})
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    assert!(dir.join("bare_rel.glb").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_issue10_delta_fingerprints_and_parity_fixes() {
+    let dir = temp_dir("fp_parity");
+    let p_scene_3mf = dir.join("scene.3mf");
+    let p_svg = dir.join("only.svg");
+    let p_small = dir.join("small.png");
+
+    let probes: &[(&str, &str, &str)] = &[
+        ("color", "p = box(10, 10, 10) | color((0.2, 0.4, 0.8))", "p = box(10, 10, 10) | color((0.9, 0.1, 0.1))"),
+        ("mat", "p = box(10, 10, 10) | mat(\"steel\", color=(0.5, 0.5, 0.5), metallic=0.9, roughness=0.2)", "p = box(10, 10, 10) | mat(\"copper\", color=(0.8, 0.4, 0.3), metallic=0.3, roughness=0.7)"),
+        ("meta", "p = box(10, 10, 10) | pivot(0, 0, 0) | socket(\"s1\", at=(0, 0, 1)) | extras(k=1) | intent(\"fit\")", "p = box(10, 10, 10) | pivot(1, 2, 3) | socket(\"s1\", at=(0, 0, 2)) | extras(k=2) | intent(\"seal\")"),
+        ("standalone_socket", "p = box(10, 10, 10)", "socket(\"mount_top\", pos=(0, 0, 10))"),
+        ("sub_rounding_move_m", "units(\"m\")\np = box(1, 1, 1, z0=0)", "p = p | move(0.004, 0, 0)"),
+        ("mirror_cone_flip_z", "p = cone(5, 0, 10, z0=0)", "p = cone(5, 0, 10, z0=0) | mirror(z, union=false)"),
+    ];
+    for &(label, code1, code2) in probes {
+        let reqs = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": code1}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": code2}}}),
+        ];
+        let (st, lines, stderr) = run_mcp(&[], &[("MMCAD_MCP_ROOT", None)], &reqs);
+        assert!(st.success(), "{label}: stderr={stderr}");
+        assert_eq!(lines[0]["result"]["isError"], false, "{label}: {}", lines[0]);
+        assert_eq!(lines[1]["result"]["isError"], false, "{label}: {}", lines[1]);
+        let t2 = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!t2.contains("(delta: +0 ~0 -0 ="), "{label}: false zero delta: {t2}");
+        assert!(!t2.contains("unchanged: p"), "{label}: false unchanged part p: {t2}");
+    }
+
+    // NON-BLOCKING-3 parity checks
+    let parity_reqs = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "a = box(10, 10, 10, z0=0)\nb = box(10, 10, 10, at=(20, 0, 0), z0=0)"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "export", "arguments": {"path": p_scene_3mf.to_str().unwrap(), "scene": true}}}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "inspect", "arguments": {"topic": "   "}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "export", "arguments": {"path": p_svg.to_str().unwrap()}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "export", "arguments": {"inline": true, "size": 96}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "export", "arguments": {"path": p_small.to_str().unwrap(), "inline": true, "size": 96}}}),
+    ];
+    let (st, lines, stderr) = run_mcp(&[], &[("MMCAD_MCP_ROOT", None)], &parity_reqs);
+    assert!(st.success(), "stderr={stderr}");
+    let t_3mf = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_3mf.contains("V=16") && t_3mf.contains("vol=2000.000"), "t_3mf={t_3mf}");
+    assert_eq!(lines[2]["result"]["isError"], true);
+    assert_eq!(
+        lines[2]["result"]["content"][0]["text"],
+        "ERR: unknown spec topic or symbol '' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"
+    );
+    assert_eq!(
+        lines[3]["result"]["content"][0]["text"],
+        format!("OK drew engineering blueprint '{}'", p_svg.display())
+    );
+    let t_inline = lines[4]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_inline.contains("128x128"), "t_inline={t_inline}");
+    assert_eq!(png_dims(&base64_decode(lines[4]["result"]["content"][1]["data"].as_str().unwrap())), (128, 128));
+    let t_small = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_small.contains("128x128"), "t_small={t_small}");
+    assert_eq!(png_dims(&base64_decode(lines[5]["result"]["content"][1]["data"].as_str().unwrap())), (128, 128));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

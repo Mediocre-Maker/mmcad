@@ -169,5 +169,81 @@ fn test_issue10_cli_no_fs_and_allow_import_dir_sandbox() {
         assert_eq!(parse_single_json(&r)["ok"], false);
     }
 
+    // NON-BLOCKING-1: missing plain relative file under --allow-import-dir from outside cwd reports ENOENT, not sandbox violation
+    let outside_cwd = base.join("outside_cwd");
+    std::fs::create_dir_all(&outside_cwd).unwrap();
+    let missing_rel = Command::new(mmcad_bin())
+        .current_dir(&outside_cwd)
+        .args([
+            "eval",
+            "--allow-import-dir",
+            allow_dir.to_str().unwrap(),
+            "-e",
+            "p = load(\"does_not_exist.glb\")",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run mmcad missing rel");
+    assert_eq!(missing_rel.status.code(), Some(1));
+    let mr_err = parse_single_json(&missing_rel)["error"].as_str().unwrap().to_string();
+    assert!(mr_err.contains("No such file or directory"), "mr_err={mr_err}");
+    assert!(!mr_err.contains("sandbox violation"), "mr_err={mr_err}");
+
+    let esc_missing = Command::new(mmcad_bin())
+        .current_dir(&outside_cwd)
+        .args([
+            "eval",
+            "--allow-import-dir",
+            allow_dir.to_str().unwrap(),
+            "-e",
+            "p = load(\"../outside_missing.glb\")",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run mmcad esc missing");
+    assert_eq!(esc_missing.status.code(), Some(1));
+    assert!(parse_single_json(&esc_missing)["error"].as_str().unwrap().contains("sandbox violation"));
+
+    // BLOCKING-1: ancestor-spine bounce symlink read escape fails closed; symlinked --allow-import-dir stays allowed
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let ext_read_link = base.join("ext_read_link");
+        symlink(&ok_glb, &ext_read_link).unwrap();
+        symlink(&ext_read_link, allow_dir.join("bounce_anc_read.glb")).unwrap();
+        let rb = run_cli(&[
+            "eval",
+            "--allow-import-dir",
+            allow_dir.to_str().unwrap(),
+            "-e",
+            "p = load(\"bounce_anc_read.glb\")",
+            "--json",
+        ]);
+        assert_eq!(rb.status.code(), Some(1));
+        assert!(
+            parse_single_json(&rb)["error"].as_str().unwrap().contains("sandbox violation"),
+            "stdout={}",
+            String::from_utf8_lossy(&rb.stdout)
+        );
+
+        let sym_root = base.join("sym_allow_root");
+        symlink(&allow_dir, &sym_root).unwrap();
+        let rs = run_cli(&[
+            "eval",
+            "--allow-import-dir",
+            sym_root.to_str().unwrap(),
+            "-e",
+            "p = load(\"ok.glb\")",
+            "--json",
+        ]);
+        assert_eq!(rs.status.code(), Some(0), "stdout={}", String::from_utf8_lossy(&rs.stdout));
+    }
+
     let _ = std::fs::remove_dir_all(&base);
 }

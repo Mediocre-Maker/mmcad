@@ -124,7 +124,7 @@ pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); # comment
 name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"; del("name")
 Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
 Prims(at=,z0=): box(x,y,z) cyl(r,h) cone(r0,r1,h) sphere(r) torus(R,r) pipe(ro,ri,h) thread gear(z,m=,h=,bore=) fillet2d extrude2d(p) bevel_extrude revolve loft loft3d(s,sharp_corners=) arc_tube tube strand(p,w=) text3d(s,h=,d=)
-Ops: add(b,at=) cut(b,at=,tag=) intersect join inst(p,at=) pivot socket extras mirror array radial shell(t) subsurf(1,crease=) bevel(e,w) crease extrude inset deform decimate(r=) move rot(x,y,z,pivot=) rot_local scale align on(b) align_z0 mat(n,color=) slot(n) color vcolor smooth_normals volume_normals transfer_normals(p) project_uv(m) oct_normals(s) intent(s) clearance connected grounded wall_around_hole section
+Ops: add(b,at=) cut(b,at=,tag=) intersect join inst(p,at=) pivot socket extras mirror(x|y|z) array(n,d) radial shell(t) subsurf(1,crease=) bevel(e,w) crease extrude(f,d) inset deform decimate(r=) move rot(x,y,z,pivot=) rot_local scale align on(b) align_z0 mat(n,color=) slot(n) color vcolor smooth_normals volume_normals transfer_normals(p) project_uv(m) oct_normals(s) intent(s) clearance connected grounded wall_around_hole section
 Nature: hull branches tips tufts subdivide displace scatter filter snap place merge phyllotaxis shade moss bake on_hull(az,el) on_hull_normal(az,el)
 Topics: hardsurface nature deform curves uv remesh scene print <op>"#;
 

@@ -86,14 +86,25 @@ fn resolve_abs_components(
                         } else {
                             cur.join(target)
                         };
+                        let child_on_spine = entered_root || on_root_spine;
                         let (resolved_target, target_missing) = resolve_abs_components(
                             canon_root,
                             &target_abs,
                             raw,
                             depth + 1,
-                            entered_root || on_root_spine,
+                            child_on_spine,
                         )?;
-                        if entered_root && !resolved_target.starts_with(canon_root) {
+                        let is_strict_os_ancestor = cfg!(target_os = "macos")
+                            && next.parent() == Some(Path::new("/"))
+                            && matches!(seg.to_str(), Some("tmp" | "var" | "etc"))
+                            && canon_root.starts_with(&resolved_target)
+                            && !resolved_target.starts_with(canon_root)
+                            && !cur.starts_with(&resolved_target);
+                        if (entered_root && !resolved_target.starts_with(canon_root))
+                            || (child_on_spine
+                                && !cur.starts_with(canon_root)
+                                && !is_strict_os_ancestor)
+                        {
                             return Err(format!(
                                 "sandbox violation: symlink in '{raw}' escapes allowed directory '{}'",
                                 canon_root.display()
@@ -225,6 +236,9 @@ pub fn resolve_confined_path(
         ) {
             Ok((resolved, _)) => return Ok(resolved),
             Err(root_err) => {
+                if root_err.contains("No such file or directory") {
+                    return Err(root_err);
+                }
                 if let Some(ce) = cwd_err {
                     return Err(ce);
                 }

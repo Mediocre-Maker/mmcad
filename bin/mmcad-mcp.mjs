@@ -4,16 +4,18 @@
  * Powered by Mmcad's bundled pure-Rust WebAssembly engine (zero external dependencies).
  */
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { extname, join, resolve } from "node:path";
+import { lstat, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { dirname, extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
-import { canonicalizeExistingDir, extractScriptLoadPaths, resolveConfinedPath } from "../lib/sandbox.mjs";
+import { canonicalizeExistingDir, evalWithDemandLoads, resolveConfinedPath } from "../lib/sandbox.mjs";
 
 const VERSION = "0.4.1";
 const MAX_MCP_FRAME_BYTES = 8 * 1024 * 1024;
-const MAX_ASSET_BYTES = 32 * 1024 * 1024;
 const MAX_RENDER_SIZE = 4096;
+const MIN_ACTUAL_RENDER_SIZE = 128;
+const MAX_ACTUAL_RENDER_SIZE = 2048;
+let tempWriteSeq = 0;
 const SUPPORTED_EXPORT_EXTS = new Set(["glb", "3mf", "step", "stp", "stl", "obj", "png", "svg"]);
 const SUPPORTED_UNITS = new Set(["mm", "cm", "m", "in"]);
 const SUPPORTED_VIEWS = new Set(["quad", "iso", "front", "right", "top", "back", "left", "bottom"]);
@@ -48,7 +50,7 @@ function buildToolsSchema(specPipe) {
       name: "eval",
     },
     {
-      description: "State|print_check|topic",
+      description: "State|dfm|topic",
       inputSchema: {
         properties: {
           full: { type: "boolean" },
@@ -162,60 +164,122 @@ function resolveWritePath(mcpRoot, rawPath, rejectRootItself = true) {
   return rawPath;
 }
 
-async function preloadMcpAssets(state, src) {
-  const { session, mcpRoot, preloadedKeys } = state;
-  const blocked = new Map();
-  const refs = extractScriptLoadPaths(src);
-  for (const rawPath of refs) {
-    let full;
-    if (mcpRoot) {
-      try {
-        full = resolveConfinedPath(mcpRoot, rawPath, {
-          allowNonexistent: false,
-          allowCwdRelative: false,
-          rejectRootItself: true,
-        });
-      } catch (err) {
-        if (!err || err.code !== "ENOENT") {
-          blocked.set(rawPath, err instanceof Error ? err.message : String(err));
-          if (preloadedKeys.has(rawPath)) {
-            session.insertAsset(rawPath, new Uint8Array(0));
-            preloadedKeys.delete(rawPath);
-          }
-        }
-        continue;
-      }
-    } else {
-      full = resolve(process.cwd(), rawPath);
-    }
+async function writeExportsAtomic(items) {
+  if (items.length === 0) return;
+  const seenTargets = new Set();
+  const targetExists = [];
+  for (const { rawPath, resolvedPath } of items) {
+    const parent = dirname(resolvedPath);
+    let pmeta;
     try {
-      const st = await stat(full);
-      if (!st.isFile() || st.size > MAX_ASSET_BYTES) continue;
-      const bytes = await readFile(full);
-      session.insertAsset(rawPath, bytes);
-      preloadedKeys.add(rawPath);
-    } catch {
-      // Leave missing/unreadable assets for Rust to emit canonical error.
+      pmeta = await stat(parent);
+    } catch (err) {
+      throw new Error(`${rawPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
+    if (!pmeta.isDirectory()) {
+      throw new Error(`${rawPath}: parent path is not a directory`);
+    }
+    let exists = false;
+    try {
+      const tmeta = await lstat(resolvedPath);
+      if (tmeta.isDirectory()) {
+        throw new Error(`${rawPath}: Is a directory`);
+      }
+      exists = true;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        exists = false;
+      } else {
+        throw err instanceof Error ? err : new Error(`${rawPath}: ${String(err)}`);
+      }
+    }
+    if (seenTargets.has(resolvedPath)) {
+      throw new Error(`duplicate output target '${rawPath}'`);
+    }
+    seenTargets.add(resolvedPath);
+    targetExists.push(exists);
   }
-  return blocked;
-}
 
-function rewriteLoadError(msg, blocked) {
-  if (blocked && blocked.size > 0) {
-    for (const [rawPath, reason] of blocked.entries()) {
-      if (msg.includes(rawPath)) return reason;
+  const pid = process.pid;
+  const seq = tempWriteSeq++;
+  const staged = [];
+  for (let i = 0; i < items.length; i++) {
+    const { rawPath, resolvedPath, bytes } = items[i];
+    const tmpPath = join(dirname(resolvedPath), `.mmcad_tmp_${pid}_${seq}_${i}`);
+    let fh = null;
+    try {
+      fh = await open(tmpPath, "wx");
+      await fh.writeFile(bytes);
+      await fh.close();
+      fh = null;
+      staged.push(tmpPath);
+    } catch (err) {
+      if (fh) {
+        try {
+          await fh.close();
+        } catch {}
+        try {
+          await unlink(tmpPath);
+        } catch {}
+      }
+      for (const s of staged) {
+        try {
+          await unlink(s);
+        } catch {}
+      }
+      throw new Error(`${rawPath}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return msg;
+
+  const backups = [];
+  const committedNew = [];
+  for (let i = 0; i < items.length; i++) {
+    const { rawPath, resolvedPath } = items[i];
+    try {
+      if (targetExists[i]) {
+        const bakPath = join(dirname(resolvedPath), `.mmcad_bak_${pid}_${seq}_${i}`);
+        await rename(resolvedPath, bakPath);
+        backups.push({ orig: resolvedPath, bak: bakPath });
+      }
+      await rename(staged[i], resolvedPath);
+      if (!targetExists[i]) {
+        committedNew.push(resolvedPath);
+      }
+    } catch (err) {
+      for (let j = i; j < staged.length; j++) {
+        try {
+          await unlink(staged[j]);
+        } catch {}
+      }
+      for (let j = committedNew.length - 1; j >= 0; j--) {
+        try {
+          await unlink(committedNew[j]);
+        } catch {}
+      }
+      for (let j = backups.length - 1; j >= 0; j--) {
+        try {
+          await rename(backups[j].bak, backups[j].orig);
+        } catch {}
+      }
+      throw new Error(`${rawPath}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  for (const { bak } of backups) {
+    try {
+      await unlink(bak);
+    } catch {}
+  }
 }
 
 function parseRenderSize(val, fallback) {
-  if (val === undefined || val === null) return fallback;
+  if (val === undefined || val === null) {
+    return Math.min(MAX_ACTUAL_RENDER_SIZE, Math.max(MIN_ACTUAL_RENDER_SIZE, fallback));
+  }
   if (!Number.isInteger(val) || val <= 0 || val > MAX_RENDER_SIZE) {
     throw new Error(`'size' must be an integer between 1 and ${MAX_RENDER_SIZE}`);
   }
-  return val;
+  return Math.min(MAX_ACTUAL_RENDER_SIZE, Math.max(MIN_ACTUAL_RENDER_SIZE, val));
 }
 
 function parseUnit(val, fallback) {
@@ -239,7 +303,9 @@ function parseView(val, fallback) {
   return v;
 }
 
-function parseObservedFromObs(obs) {
+function parseObservedFromSession(session, obs) {
+  const fp = session.fingerprints();
+  const partHashes = fp && fp.parts ? fp.parts : {};
   const parts = new Map();
   const lines = String(obs.text || "").split("\n");
   for (let i = 1; i < lines.length; i++) {
@@ -253,11 +319,16 @@ function parseObservedFromObs(obs) {
           summary += "\n" + lines[i + 1];
           i++;
         }
-        parts.set(name, summary);
+        parts.set(name, { hash: partHashes[name] || "", summary });
       }
     }
   }
-  return { unit: obs.unit || "mm", parts };
+  return {
+    unit: obs.unit || "mm",
+    sceneHash: (fp && fp.scene) || "",
+    warningsKey: JSON.stringify(obs.warnings || []),
+    parts,
+  };
 }
 
 function formatUnchangedLine(unchanged) {
@@ -275,10 +346,10 @@ function formatDeltaObservation(obs, prev, curr, full, isInspect, elapsedMs) {
   const modified = [];
   const unchanged = [];
   const removed = [];
-  for (const [name, summary] of curr.parts.entries()) {
+  for (const [name, entry] of curr.parts.entries()) {
     if (!prev.parts.has(name)) {
       added.push(name);
-    } else if (prev.parts.get(name) !== summary) {
+    } else if (prev.parts.get(name).hash !== entry.hash) {
       modified.push(name);
     } else {
       unchanged.push(name);
@@ -288,6 +359,15 @@ function formatDeltaObservation(obs, prev, curr, full, isInspect, elapsedMs) {
     if (!curr.parts.has(name)) {
       removed.push(name);
     }
+  }
+
+  const sceneMetaChanged = curr.sceneHash !== prev.sceneHash || curr.warningsKey !== prev.warningsKey;
+  if (sceneMetaChanged && added.length === 0 && modified.length === 0 && removed.length === 0) {
+    let out = obs.text.replace("[0.00ms]", `[${elapsedMs.toFixed(2)}ms]`);
+    if (curr.sceneHash !== prev.sceneHash && !obs.diff && !isInspect) {
+      out += "\ndiff: scene metadata updated";
+    }
+    return out;
   }
 
   const queryLines = String(obs.text || "")
@@ -317,9 +397,9 @@ function formatDeltaObservation(obs, prev, curr, full, isInspect, elapsedMs) {
   const lines = [
     `OK [${elapsedMs.toFixed(2)}ms] parts=${curr.parts.size} unit=${curr.unit} (delta: +${added.length} ~${modified.length} -${removed.length} =${unchanged.length})`,
   ];
-  for (const [name, summary] of curr.parts.entries()) {
+  for (const [name, entry] of curr.parts.entries()) {
     if (added.includes(name) || modified.includes(name)) {
-      lines.push(summary);
+      lines.push(entry.summary);
     }
   }
   if (unchanged.length > 0) {
@@ -489,7 +569,6 @@ async function handleToolCall(engine, state, name, args) {
       const strict = args.strict === undefined ? true : Boolean(args.strict);
       const full = Boolean(args.full);
       const inline = Boolean(args.inline);
-      const blocked = await preloadMcpAssets(state, args.code);
 
       if (args.variants !== undefined && args.variants !== null) {
         if (!Array.isArray(args.variants) || args.variants.length === 0) {
@@ -545,7 +624,11 @@ async function handleToolCall(engine, state, name, args) {
           for (const vspec of vspecs) {
             session.tx("rollback", "__mcp_var_orig");
             try {
-              const obs = session.evalVariant(args.code, vspec, { strict });
+              const obs = await evalWithDemandLoads(
+                session,
+                () => session.evalVariant(args.code, vspec, { strict }),
+                { noFs: false, canonRoot: mcpRoot, allowCwdRelative: false }
+              );
               let outNote = "";
               if (resolvedOutDir) {
                 const slug = obs.slug || vspec.replace(/[^a-zA-Z0-9._-]+/g, "_");
@@ -553,7 +636,7 @@ async function handleToolCall(engine, state, name, args) {
                 const p = join(resolvedOutDir, fname);
                 const dispPath = join(rawOutDir, fname);
                 const bytes = session.exportBytes("glb", { scene: isScene });
-                await writeFile(p, bytes);
+                await writeExportsAtomic([{ rawPath: dispPath, resolvedPath: p, bytes }]);
                 outNote = ` out=${dispPath}`;
               }
               const names = Object.keys(obs.parts || {});
@@ -574,7 +657,7 @@ async function handleToolCall(engine, state, name, args) {
               hasOk = true;
             } catch (err) {
               failed++;
-              const msg = rewriteLoadError(err instanceof Error ? err.message : String(err), blocked);
+              const msg = err instanceof Error ? err.message : String(err);
               lines.push(`- ${vspec}: FAIL ${msg}`);
             }
           }
@@ -596,12 +679,15 @@ async function handleToolCall(engine, state, name, args) {
       const inlinePart = typeof args.part === "string" && args.part.trim() ? args.part : "";
 
       const t0 = performance.now();
-      session.tx("checkpoint", "__mcp_fused_orig");
       let obs;
       try {
-        obs = session.eval(args.code, { strict });
+        obs = await evalWithDemandLoads(
+          session,
+          () => session.eval(args.code, { strict }),
+          { noFs: false, canonRoot: mcpRoot, allowCwdRelative: false }
+        );
       } catch (err) {
-        const msg = rewriteLoadError(err instanceof Error ? err.message : String(err), blocked);
+        const msg = err instanceof Error ? err.message : String(err);
         return errResponse(`ERR: ${msg}`);
       }
 
@@ -633,14 +719,17 @@ async function handleToolCall(engine, state, name, args) {
           }
         }
 
-        const exportedNotes = [];
-        for (const { sp, bytes } of prepared) {
-          await writeFile(sp.resolvedPath, bytes);
-          exportedNotes.push(`${sp.rawPath} (${bytes.length}B)`);
-        }
+        await writeExportsAtomic(
+          prepared.map(({ sp, bytes }) => ({
+            rawPath: sp.rawPath,
+            resolvedPath: sp.resolvedPath,
+            bytes,
+          }))
+        );
+        const exportedNotes = prepared.map(({ sp, bytes }) => `${sp.rawPath} (${bytes.length}B)`);
 
         const ms = performance.now() - t0;
-        const curr = parseObservedFromObs(obs);
+        const curr = parseObservedFromSession(session, obs);
         let text = formatDeltaObservation(obs, state.lastObserved, curr, full, false, ms);
         if (exportedNotes.length > 0) {
           text += `\nexported: ${exportedNotes.join(", ")}`;
@@ -651,13 +740,26 @@ async function handleToolCall(engine, state, name, args) {
         if (inlinePng) content.push(pngImageBlock(inlinePng));
         return [false, content];
       } catch (err) {
-        session.tx("rollback", "__mcp_fused_orig");
+        try {
+          session.tx("undo");
+        } catch {}
         return errResponse(`ERR: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
     if (name === "inspect") {
-      if (typeof args?.topic === "string" && args.topic.trim()) {
-        return [false, [textBlock(engine.spec({ topic: args.topic.trim() }))]];
+      if (typeof args?.topic === "string" && args.topic.length > 0) {
+        const trimmedTopic = args.topic.trim();
+        try {
+          if (typeof engine.exports.mmcad_spec_lookup === "function") {
+            engine._withUtf8(trimmedTopic, (ptr, len) => {
+              engine.exports.mmcad_spec_lookup(ptr, len, 0);
+            });
+            return [false, [textBlock(engine._readResultString())]];
+          }
+          return [false, [textBlock(engine.spec({ topic: trimmedTopic }))]];
+        } catch (err) {
+          return errResponse(`ERR: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
       const inline = Boolean(args?.inline);
       const inlineSize = parseRenderSize(args?.size, 256);
@@ -684,7 +786,7 @@ async function handleToolCall(engine, state, name, args) {
       } else {
         const full = Boolean(args?.full);
         const obs = session.inspect();
-        const curr = parseObservedFromObs(obs);
+        const curr = parseObservedFromSession(session, obs);
         text = formatDeltaObservation(obs, state.lastObserved, curr, full, true, 0.0);
         state.lastObserved = curr;
       }
@@ -715,9 +817,8 @@ async function handleToolCall(engine, state, name, args) {
       const msg = session.tx(args.action, tag);
       if (args.action === "reset") {
         state.lastObserved = null;
-        state.preloadedKeys.clear();
       } else if (args.action === "rollback" || args.action === "undo") {
-        state.lastObserved = parseObservedFromObs(session.inspect());
+        state.lastObserved = parseObservedFromSession(session, session.inspect());
       }
       return [false, [textBlock(msg)]];
     }
@@ -760,7 +861,7 @@ async function handleToolCall(engine, state, name, args) {
       if (ext === "png") {
         const sz = parseRenderSize(args?.size, 512);
         const bytes = session.exportBytes("png", { part, size: sz, scene: isScene, view });
-        await writeFile(resolvedPath, bytes);
+        await writeExportsAtomic([{ rawPath, resolvedPath, bytes }]);
         const ms = performance.now() - t0;
         const scope = isScene ? "scene" : view;
         const content = [textBlock(`OK rendered ${sz}x${sz} ${scope} preview '${rawPath}' [${ms.toFixed(2)}ms]`)];
@@ -781,18 +882,17 @@ async function handleToolCall(engine, state, name, args) {
         const sz = parseRenderSize(args?.size, 256);
         inlinePng = session.exportBytes("png", { part, size: sz, scene: isScene, view });
       }
-      await writeFile(resolvedPath, bytes);
-      const ms = performance.now() - t0;
+      await writeExportsAtomic([{ rawPath, resolvedPath, bytes }]);
 
       let msg;
       if (targetExt === "svg") {
-        msg = `OK drew engineering blueprint '${rawPath}' [${ms.toFixed(2)}ms]`;
+        msg = `OK drew engineering blueprint '${rawPath}'`;
       } else if (isScene && targetExt === "glb") {
         const obs = session.inspect();
         const partCount = Object.keys(obs.parts || {}).length;
         msg = `OK exported multi-node scene '${rawPath}' unit=${activeUnit} (${bytes.length} bytes, parts=${partCount})`;
       } else {
-        const inv = session.invariants(isScene ? "" : part);
+        const inv = session.invariants(isScene ? "" : part, { scene: isScene });
         const scope = isScene ? "scene " : "";
         msg = `OK exported ${scope}'${rawPath}' unit=${activeUnit} V=${inv.verts} F=${inv.faces} WT=${inv.watertight} NM=${inv.non_manifold_edges} vol=${Number(inv.volume).toFixed(3)}`;
       }
@@ -815,7 +915,6 @@ async function runServer() {
     session: engine.createSession(),
     mcpRoot,
     lastObserved: null,
-    preloadedKeys: new Set(),
   };
 
   const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");

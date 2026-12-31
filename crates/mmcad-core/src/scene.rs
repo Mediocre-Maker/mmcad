@@ -56,6 +56,7 @@ struct PartEntry {
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<PartEntry>>,
     part_order: Vec<String>,
+    last_modified: Option<String>,
     consumed_in_bool: Vec<String>,
     scene_intents: Vec<String>,
     scene_sockets: crate::mesh::SocketMap,
@@ -249,7 +250,7 @@ impl Scene {
                     !self.fs_root_strict_relative,
                     true,
                 )?;
-                return crate::import::import_mesh_with_meta(&resolved, yup).and_then(
+                return crate::import::import_mesh_with_meta(&resolved, yup).map(
                     |(mut mesh, detected_unit)| {
                         if let Some(src_unit) = detected_unit {
                             let factor = src_unit.to_mm() / self.unit.to_mm();
@@ -257,7 +258,7 @@ impl Scene {
                                 mesh.scale(Vec3::splat(factor));
                             }
                         }
-                        Ok(mesh)
+                        mesh
                     },
                 );
             }
@@ -605,6 +606,7 @@ impl Scene {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),
             part_order: self.part_order.clone(),
+            last_modified: self.last_modified.clone(),
             consumed_in_bool: self.consumed_in_bool.clone(),
             scene_intents: self.scene_intents.clone(),
             scene_sockets: self.scene_sockets.clone(),
@@ -627,6 +629,7 @@ impl Scene {
             SceneSnapshot {
                 parts: self.parts.clone(),
                 part_order: self.part_order.clone(),
+                last_modified: self.last_modified.clone(),
                 consumed_in_bool: self.consumed_in_bool.clone(),
                 scene_intents: self.scene_intents.clone(),
                 scene_sockets: self.scene_sockets.clone(),
@@ -645,6 +648,7 @@ impl Scene {
         self.push_undo();
         self.parts = snap.parts;
         self.part_order = snap.part_order;
+        self.last_modified = snap.last_modified;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
         self.scene_sockets = snap.scene_sockets;
@@ -657,6 +661,7 @@ impl Scene {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
         self.part_order = snap.part_order;
+        self.last_modified = snap.last_modified;
         self.consumed_in_bool = snap.consumed_in_bool;
         self.scene_intents = snap.scene_intents;
         self.scene_sockets = snap.scene_sockets;
@@ -1312,6 +1317,22 @@ impl Scene {
         map
     }
 
+    /// Compute deterministic 64-bit FNV-1a hex fingerprints for scene metadata and each part.
+    pub fn content_fingerprints(&self) -> (String, BTreeMap<String, String>) {
+        let mut sh = Fnv64::new();
+        sh.str(self.unit.as_str());
+        sh.socket_map(&self.scene_sockets);
+        sh.usize(self.scene_intents.len());
+        for s in &self.scene_intents {
+            sh.str(s);
+        }
+        let mut part_hashes = BTreeMap::new();
+        for (name, entry) in &self.parts {
+            part_hashes.insert(name.clone(), format!("{:016x}", part_fingerprint(entry)));
+        }
+        (format!("{:016x}", sh.finish()), part_hashes)
+    }
+
     /// Build a compact (~80-150 token) spatial & topological observation of the scene.
     #[cfg_attr(not(target_arch = "wasm32"), cold)]
     pub fn observe(&self, elapsed_ms: f64, prev: Option<&BTreeMap<String, MeshInvariants>>) -> Observation {
@@ -1416,4 +1437,296 @@ impl Scene {
             text: lines.join("\n"),
         }
     }
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn bytes(&mut self, data: &[u8]) {
+        for &b in data {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.bytes(&[v]);
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+
+    #[inline]
+    fn u16(&mut self, v: u16) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn usize(&mut self, v: usize) {
+        self.u64(v as u64);
+    }
+
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.usize(s.len());
+        self.bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn f32_canon(&mut self, v: f32) {
+        let bits = if v == 0.0 {
+            0u32
+        } else if v.is_nan() {
+            0x7fc0_0000
+        } else {
+            v.to_bits()
+        };
+        self.u32(bits);
+    }
+
+    #[inline]
+    fn f64_canon(&mut self, v: f64) {
+        let bits = if v == 0.0 {
+            0u64
+        } else if v.is_nan() {
+            0x7ff8_0000_0000_0000
+        } else {
+            v.to_bits()
+        };
+        self.u64(bits);
+    }
+
+    #[inline]
+    fn vec3(&mut self, v: Vec3) {
+        self.f64_canon(v.x);
+        self.f64_canon(v.y);
+        self.f64_canon(v.z);
+    }
+
+    fn extra_val(&mut self, v: &crate::mesh::ExtraVal) {
+        match v {
+            crate::mesh::ExtraVal::Null => self.u8(0),
+            crate::mesh::ExtraVal::Bool(b) => {
+                self.u8(1);
+                self.bool(*b);
+            }
+            crate::mesh::ExtraVal::Num(n) => {
+                self.u8(2);
+                self.f64_canon(*n);
+            }
+            crate::mesh::ExtraVal::Str(s) => {
+                self.u8(3);
+                self.str(s);
+            }
+            crate::mesh::ExtraVal::Arr(arr) => {
+                self.u8(4);
+                self.usize(arr.len());
+                for item in arr {
+                    self.extra_val(item);
+                }
+            }
+        }
+    }
+
+    fn extras_map(&mut self, map: &crate::mesh::ExtrasMap) {
+        self.usize(map.len());
+        for (k, v) in map {
+            self.str(k);
+            self.extra_val(v);
+        }
+    }
+
+    fn socket_map(&mut self, map: &crate::mesh::SocketMap) {
+        self.usize(map.len());
+        for (k, sock) in map {
+            self.str(k);
+            self.vec3(sock.position);
+            self.vec3(sock.rotation_deg);
+            self.extras_map(&sock.extras);
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn part_fingerprint(entry: &PartEntry) -> u64 {
+    let mut h = Fnv64::new();
+    let m = &entry.mesh;
+    h.usize(m.verts.len());
+    for &v in &m.verts {
+        h.vec3(v);
+    }
+    h.usize(m.faces.len());
+    for f in &m.faces {
+        h.usize(f.verts.len());
+        for &vi in &f.verts {
+            h.usize(vi);
+        }
+        h.usize(f.tags.len());
+        for t in &f.tags {
+            h.str(t);
+        }
+        h.u16(f.mat_id);
+        h.u16(f.crease_encode);
+        h.u8(f.weighted_flag);
+        h.u16(f.part_group);
+        match &f.slot {
+            Some(s) => {
+                h.u8(1);
+                h.str(s);
+            }
+            None => h.u8(0),
+        }
+        h.usize(f.uvs.len());
+        for uv in &f.uvs {
+            h.f32_canon(uv[0]);
+            h.f32_canon(uv[1]);
+        }
+        h.usize(f.uvs2.len());
+        for uv in &f.uvs2 {
+            h.f32_canon(uv[0]);
+            h.f32_canon(uv[1]);
+        }
+        h.usize(f.normals.len());
+        for n in &f.normals {
+            h.f32_canon(n[0]);
+            h.f32_canon(n[1]);
+            h.f32_canon(n[2]);
+        }
+        h.usize(f.colors.len());
+        for c in &f.colors {
+            h.f32_canon(c[0]);
+            h.f32_canon(c[1]);
+            h.f32_canon(c[2]);
+            h.f32_canon(c[3]);
+        }
+    }
+    h.usize(m.materials.len());
+    for mat in &m.materials {
+        h.str(&mat.name);
+        for c in mat.color {
+            h.f32_canon(c);
+        }
+        h.f32_canon(mat.metallic);
+        h.f32_canon(mat.roughness);
+        match &mat.shader {
+            Some(sh) => {
+                h.u8(1);
+                h.u8(sh.mode as u8);
+                for c in sh.base_color {
+                    h.f32_canon(c);
+                }
+                for c in sh.accent_color {
+                    h.f32_canon(c);
+                }
+                h.f64_canon(sh.freq);
+                h.f64_canon(sh.warp);
+                h.u64(sh.seed);
+                h.f64_canon(sh.z_range[0]);
+                h.f64_canon(sh.z_range[1]);
+                match sh.overlay_color {
+                    Some(oc) => {
+                        h.u8(1);
+                        for c in oc {
+                            h.f32_canon(c);
+                        }
+                    }
+                    None => h.u8(0),
+                }
+                h.f64_canon(sh.overlay_min_nz);
+                h.f64_canon(sh.overlay_blend);
+                h.f64_canon(sh.overlay_noise);
+                h.f64_canon(sh.edge_accent);
+            }
+            None => h.u8(0),
+        }
+        h.extras_map(&mat.extras);
+    }
+    h.usize(m.custom_attrs.len());
+    for (k, attr) in &m.custom_attrs {
+        h.str(k);
+        h.u8(attr.kind as u8);
+        h.usize(attr.corners.len());
+        for row in &attr.corners {
+            h.usize(row.len());
+            for v in row {
+                for c in *v {
+                    h.f32_canon(c);
+                }
+            }
+        }
+    }
+    match m.smooth_angle_deg {
+        Some(a) => {
+            h.u8(1);
+            h.f64_canon(a);
+        }
+        None => h.u8(0),
+    }
+    h.bool(m.weighted_normals);
+    h.usize(m.sharp_edges.len());
+    for &(a, b) in &m.sharp_edges {
+        h.usize(a);
+        h.usize(b);
+    }
+    h.bool(m.inverted_shell);
+    h.bool(m.allow_overlap);
+    h.usize(m.intents.len());
+    for s in &m.intents {
+        h.str(s);
+    }
+    match m.pivot {
+        Some(p) => {
+            h.u8(1);
+            h.vec3(p);
+        }
+        None => h.u8(0),
+    }
+    h.extras_map(&m.node_extras);
+    h.socket_map(&m.sockets);
+    match &m.baked_texture {
+        Some(bt) => {
+            h.u8(1);
+            h.u32(bt.width);
+            h.u32(bt.height);
+            h.f32_canon(bt.metallic);
+            h.f32_canon(bt.roughness);
+            h.usize(bt.png_bytes.len());
+            h.bytes(&bt.png_bytes);
+        }
+        None => h.u8(0),
+    }
+    match &entry.instance {
+        Some(inst) => {
+            h.u8(1);
+            h.vec3(inst.translation);
+            h.vec3(inst.rotation_deg);
+            h.vec3(inst.scale);
+            h.extras_map(&inst.node_extras);
+            h.socket_map(&inst.extra_sockets);
+        }
+        None => h.u8(0),
+    }
+    h.finish()
 }

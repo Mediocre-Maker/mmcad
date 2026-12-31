@@ -873,7 +873,250 @@ socket("mount_top", pos=(5, 0, 10), rot=(0, 0, 90)) | extras(tier=2)
   });
   assert.equal(i10EnvFail, 1);
 
-  console.log("PASS 12/12: Issue #10 Draft-07 schema, fused eval+export, delta observe, inline PNG, --no-fs/--allow-import-dir/--root");
+  // Round-2 remediation regressions: BLOCKING-1,2,3,4 + NON-BLOCKING-1,3
+  // NON-BLOCKING-1: missing plain relative file under --allow-import-dir from outside cwd -> ENOENT, not sandbox violation
+  const i10OutsideCwd = join(i10Base, "outside_cwd");
+  fsMod.mkdirSync(i10OutsideCwd, { recursive: true });
+  const i10MissingRel = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "eval", "--allow-import-dir", i10Root, "--json"], {
+      cwd: i10OutsideCwd,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, out, err }));
+    child.stdin.write('p = load("does_not_exist.glb")\n');
+    child.stdin.end();
+  });
+  assert.equal(i10MissingRel.code, 1);
+  const mrErr = JSON.parse(i10MissingRel.out.trim()).error;
+  assert.ok(mrErr.includes("No such file or directory"), mrErr);
+  assert.equal(mrErr.includes("sandbox violation"), false, mrErr);
+
+  // BLOCKING-1: ancestor-spine bounce symlinks (read & write) + symlinked --root / --allow-import-dir
+  if (process.platform !== "win32") {
+    const extReadLink = join(i10Base, "ext_read_link");
+    const extWriteLink = join(i10Base, "ext_write_link");
+    fsMod.symlinkSync(i10OkGlb, extReadLink);
+    fsMod.symlinkSync(join(i10Root, "written_via_outside_link.glb"), extWriteLink);
+    fsMod.symlinkSync(extReadLink, join(i10Root, "bounce_anc_read.glb"));
+    fsMod.symlinkSync(extWriteLink, join(i10Root, "bounce_anc_write.glb"));
+    const symRoot = join(i10Base, "sym_root");
+    fsMod.symlinkSync(i10Root, symRoot);
+
+    const rBounceCli = await runCliAsync(["eval", "--allow-import-dir", i10Root, "--json"], 'p = load("bounce_anc_read.glb")');
+    assert.equal(rBounceCli.code, 1);
+    assert.ok(JSON.parse(rBounceCli.stdout.trim()).error.includes("sandbox violation"), rBounceCli.stdout);
+
+    const rSymCli = await runCliAsync(["eval", "--allow-import-dir", symRoot, "--json"], 'p = load("ok.glb")');
+    assert.equal(rSymCli.code, 0, rSymCli.stderr + rSymCli.stdout);
+
+    const bounceReqs = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: 'p = load("bounce_anc_read.glb")' } } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: "p = box(4,4,4)", export: "bounce_anc_write.glb" } } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "export", arguments: { path: "bounce_anc_write.glb" } } },
+    ];
+    const bounceResps = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, "mcp", "--root", i10Root], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => (code !== 0 ? reject(new Error(err)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+      child.stdin.write(bounceReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+      child.stdin.end();
+    });
+    for (const resp of bounceResps) {
+      assert.equal(resp.result.isError, true, JSON.stringify(resp));
+      assert.ok(resp.result.content[0].text.includes("sandbox violation"), JSON.stringify(resp));
+    }
+    assert.equal(existsSync(join(i10Root, "written_via_outside_link.glb")), false);
+  }
+
+  // BLOCKING-2: all 6 dynamic/paren load forms + --no-fs dynamic parity + live symlink-swap & deleted ephemeral file
+  fsMod.writeFileSync(join(i10Root, "part (1).glb"), i10BoxGlb);
+  const validDynForms = [
+    'p = "ok.glb"\nm = load(p)',
+    'def ld(x) = load(x)\nm = ld("ok.glb")',
+    'm = union([load(q) for q in ["ok.glb"]])',
+    'm = load(("ok.glb"))',
+    'm = load("part (1).glb")',
+    'p = "ok.glb"\nload(p, preserve_scene=true)',
+  ];
+  for (const form of validDynForms) {
+    const r = await runCliAsync(["eval", "--allow-import-dir", i10Root, "--json"], form);
+    assert.equal(r.code, 0, `form failed: ${form} -> ${r.stdout} ${r.stderr}`);
+  }
+  const dynNoFs = await runCliAsync(["eval", "--no-fs", "--json"], 'p = "ok.glb"\nm = load(p)');
+  assert.equal(dynNoFs.code, 1);
+  assert.ok(
+    JSON.parse(dynNoFs.stdout.trim()).error.includes("filesystem access disabled by --no-fs: cannot load 'ok.glb'"),
+    dynNoFs.stdout
+  );
+
+  // Live single-process symlink-swap (var, paren, fn) & deleted ephemeral file
+  if (process.platform !== "win32") {
+    const swapVar = join(i10Root, "swap_var.glb");
+    const swapParen = join(i10Root, "swap_paren.glb");
+    const swapFn = join(i10Root, "swap_fn.glb");
+    const ephemeral = join(i10Root, "ephemeral.glb");
+    for (const f of [swapVar, swapParen, swapFn, ephemeral]) fsMod.writeFileSync(f, i10BoxGlb);
+
+    await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, "mcp", "--root", i10Root], { stdio: ["pipe", "pipe", "pipe"] });
+      let buf = "";
+      let err = "";
+      const pending = [];
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.stdout.on("data", (d) => {
+        buf += d.toString();
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (line && pending.length > 0) pending.shift()(JSON.parse(line));
+        }
+      });
+      child.on("error", reject);
+      const sendReq = (id, code) =>
+        new Promise((res) => {
+          pending.push(res);
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "eval", arguments: { code } } }) + "\n");
+        });
+      (async () => {
+        const r1 = await sendReq(1, 'p = "swap_var.glb"\na = load(p)');
+        const r2 = await sendReq(2, 'a = load(("swap_paren.glb"))');
+        const r3 = await sendReq(3, 'def ld(x) = load(x)\na = ld("swap_fn.glb")');
+        const r4 = await sendReq(4, 'a = load("ephemeral.glb")');
+        assert.equal(r1.result.isError, false, JSON.stringify(r1));
+        assert.equal(r2.result.isError, false, JSON.stringify(r2));
+        assert.equal(r3.result.isError, false, JSON.stringify(r3));
+        assert.equal(r4.result.isError, false, JSON.stringify(r4));
+        for (const f of [swapVar, swapParen, swapFn]) {
+          fsMod.unlinkSync(f);
+          fsMod.symlinkSync(i10SecretGlb, f);
+        }
+        fsMod.unlinkSync(ephemeral);
+        const s1 = await sendReq(5, 'p = "swap_var.glb"\na = load(p)');
+        const s2 = await sendReq(6, 'a = load(("swap_paren.glb"))');
+        const s3 = await sendReq(7, 'def ld(x) = load(x)\na = ld("swap_fn.glb")');
+        const s4 = await sendReq(8, 'a = load("ephemeral.glb")');
+        for (const [tag, resp] of [["var_swap", s1], ["paren_swap", s2], ["fn_swap", s3]]) {
+          assert.equal(resp.result.isError, true, `${tag}: ${JSON.stringify(resp)}`);
+          assert.ok(resp.result.content[0].text.includes("sandbox violation"), `${tag}: ${JSON.stringify(resp)}`);
+        }
+        assert.equal(s4.result.isError, true, `ephemeral: ${JSON.stringify(s4)}`);
+        assert.ok(s4.result.content[0].text.includes("No such file or directory"), `ephemeral: ${JSON.stringify(s4)}`);
+        child.stdin.end();
+        child.once("close", (code) => (code === 0 ? resolve() : reject(new Error(err))));
+      })().catch((e) => {
+        child.kill();
+        reject(e);
+      });
+    });
+  }
+
+  // BLOCKING-3: mid-array atomic write failure + tx("undo") after failed fused eval
+  const atomDir = join(i10Base, "atomic");
+  fsMod.mkdirSync(atomDir, { recursive: true });
+  const existingDir = join(atomDir, "existing_dir.glb");
+  fsMod.mkdirSync(existingDir, { recursive: true });
+  const atomReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "a = box(4,4,4)", export: ["first.glb", "missing_sub/second.glb"] } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "inspect", arguments: {} } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "eval", arguments: { code: "b = box(4,4,4)", export: ["first.glb", "existing_dir.glb"] } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "tx", arguments: { action: "undo" } } },
+  ];
+  const atomResps = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "mcp", "--root", atomDir], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => (code !== 0 ? reject(new Error(err)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+    child.stdin.write(atomReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  assert.equal(atomResps[0].result.isError, true);
+  assert.equal(existsSync(join(atomDir, "first.glb")), false);
+  assert.ok(atomResps[1].result.content[0].text.includes("parts=0"), atomResps[1].result.content[0].text);
+  assert.equal(atomResps[2].result.isError, true);
+  assert.equal(existsSync(join(atomDir, "first.glb")), false);
+  assert.equal(atomResps[3].result.isError, true, "failed fused eval must not leave undo entry");
+
+  // BLOCKING-4: all 6 content-fingerprint delta probes on JS MCP
+  const fpProbes = [
+    ["color", "p = box(10,10,10) | color((0.2,0.4,0.8))", "p = box(10,10,10) | color((0.9,0.1,0.1))"],
+    ["mat", 'p = box(10,10,10) | mat("steel", color=(0.5,0.5,0.5), metallic=0.9, roughness=0.2)', 'p = box(10,10,10) | mat("copper", color=(0.8,0.4,0.3), metallic=0.3, roughness=0.7)'],
+    ["meta", 'p = box(10,10,10) | pivot(0,0,0) | socket("s1", at=(0,0,1)) | extras(k=1) | intent("fit")', 'p = box(10,10,10) | pivot(1,2,3) | socket("s1", at=(0,0,2)) | extras(k=2) | intent("seal")'],
+    ["standalone_socket", "p = box(10,10,10)", 'socket("mount_top", pos=(0,0,10))'],
+    ["sub_rounding_move_m", 'units("m")\np = box(1,1,1, z0=0)', "p = p | move(0.004, 0, 0)"],
+    ["mirror_cone_flip_z", "p = cone(5, 0, 10, z0=0)", "p = cone(5, 0, 10, z0=0) | mirror(z, union=false)"],
+  ];
+  for (const [label, c1, c2] of fpProbes) {
+    const rProbe = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, "mcp"], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString()));
+      child.stderr.on("data", (d) => (err += d.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => (code !== 0 ? reject(new Error(err)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+      child.stdin.write(
+        [
+          { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: c1 } } },
+          { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "eval", arguments: { code: c2 } } },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join("\n") + "\n"
+      );
+      child.stdin.end();
+    });
+    const t2 = rProbe[1].result.content[0].text;
+    assert.equal(t2.includes("(delta: +0 ~0 -0 ="), false, `${label}: ${t2}`);
+    assert.equal(t2.includes("unchanged: p"), false, `${label}: ${t2}`);
+  }
+
+  // NON-BLOCKING-3: 4 Rust == JS MCP parity fixes
+  const parDir = join(i10Base, "parity");
+  fsMod.mkdirSync(parDir, { recursive: true });
+  const parReqs = [
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "a = box(10,10,10, z0=0)\nb = box(10,10,10, at=(20,0,0), z0=0)" } } },
+    { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "export", arguments: { path: "scene.3mf", scene: true } } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "inspect", arguments: { topic: "   " } } },
+    { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "export", arguments: { path: "only.svg" } } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "export", arguments: { inline: true, size: 96 } } },
+    { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "export", arguments: { path: "small.png", inline: true, size: 96 } } },
+  ];
+  const parResps = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, "mcp", "--root", parDir], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => (out += d.toString()));
+    child.stderr.on("data", (d) => (err += d.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => (code !== 0 ? reject(new Error(err)) : resolve(out.trim().split("\n").map((l) => JSON.parse(l)))));
+    child.stdin.write(parReqs.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    child.stdin.end();
+  });
+  assert.ok(parResps[1].result.content[0].text.includes("V=16") && parResps[1].result.content[0].text.includes("vol=2000.000"), parResps[1].result.content[0].text);
+  assert.equal(parResps[2].result.isError, true);
+  assert.equal(
+    parResps[2].result.content[0].text,
+    "ERR: unknown spec topic or symbol '' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"
+  );
+  assert.equal(parResps[3].result.content[0].text, "OK drew engineering blueprint 'only.svg'");
+  assert.ok(parResps[4].result.content[0].text.includes("128x128"), parResps[4].result.content[0].text);
+  assert.equal(Buffer.from(parResps[4].result.content[1].data, "base64").readUInt32BE(16), 128);
+  assert.ok(parResps[5].result.content[0].text.includes("128x128"), parResps[5].result.content[0].text);
+  assert.equal(Buffer.from(parResps[5].result.content[1].data, "base64").readUInt32BE(16), 128);
+
+  console.log("PASS 12/12: Issue #10 Draft-07 schema, fused eval+export, delta observe, inline PNG, --no-fs/--allow-import-dir/--root & Round-2 regressions");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

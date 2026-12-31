@@ -15,15 +15,21 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const VERSION: &str = "0.4.1";
 const MAX_MCP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 const MAX_RENDER_SIZE: u64 = 4096;
+const MIN_ACTUAL_RENDER_SIZE: usize = 128;
+const MAX_ACTUAL_RENDER_SIZE: usize = 2048;
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Eq)]
 struct ObservedState {
     unit: String,
-    parts: BTreeMap<String, String>,
+    scene_hash: String,
+    warnings: Vec<String>,
+    parts: BTreeMap<String, (String, String)>,
 }
 
 struct McpState {
@@ -102,7 +108,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "State|print_check|topic",
+            "description": "State|dfm|topic",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -210,7 +216,7 @@ fn parse_mcp_bed(val: &Value) -> Result<[f64; 3], String> {
 
 fn parse_render_size(val: Option<&Value>, default: usize) -> Result<usize, String> {
     let Some(v) = val.filter(|v| !v.is_null()) else {
-        return Ok(default);
+        return Ok(default.clamp(MIN_ACTUAL_RENDER_SIZE, MAX_ACTUAL_RENDER_SIZE));
     };
     let n = v
         .as_u64()
@@ -218,16 +224,128 @@ fn parse_render_size(val: Option<&Value>, default: usize) -> Result<usize, Strin
     if n == 0 || n > MAX_RENDER_SIZE {
         return Err(format!("'size' must be an integer between 1 and {MAX_RENDER_SIZE}"));
     }
-    Ok(n as usize)
+    Ok((n as usize).clamp(MIN_ACTUAL_RENDER_SIZE, MAX_ACTUAL_RENDER_SIZE))
 }
 
-fn observed_from_obs(obs: &Observation) -> ObservedState {
+fn write_exports_atomic(items: &[(&str, &Path, &[u8])]) -> Result<(), String> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut seen_targets: Vec<&Path> = Vec::with_capacity(items.len());
+    let mut target_exists: Vec<bool> = Vec::with_capacity(items.len());
+    let mut parents: Vec<&Path> = Vec::with_capacity(items.len());
+    for &(raw, path, _) in items {
+        if path.file_name().is_none() {
+            return Err(format!("invalid target path '{raw}'"));
+        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let pmeta = std::fs::metadata(parent).map_err(|e| format!("{raw}: {e}"))?;
+        if !pmeta.is_dir() {
+            return Err(format!("{raw}: parent path is not a directory"));
+        }
+        let exists = match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.is_dir() {
+                    return Err(format!("{raw}: Is a directory"));
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("{raw}: {e}")),
+        };
+        if seen_targets.contains(&path) {
+            return Err(format!("duplicate output target '{raw}'"));
+        }
+        seen_targets.push(path);
+        target_exists.push(exists);
+        parents.push(parent);
+    }
+
+    let pid = std::process::id();
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut staged: Vec<PathBuf> = Vec::with_capacity(items.len());
+    for (i, &(raw, _path, bytes)) in items.iter().enumerate() {
+        let tmp_path = parents[i].join(format!(".mmcad_tmp_{pid}_{seq}_{i}"));
+        let mut f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(e) => {
+                for s in &staged {
+                    let _ = std::fs::remove_file(s);
+                }
+                return Err(format!("{raw}: {e}"));
+            }
+        };
+        if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp_path);
+            for s in &staged {
+                let _ = std::fs::remove_file(s);
+            }
+            return Err(format!("{raw}: {e}"));
+        }
+        staged.push(tmp_path);
+    }
+
+    let mut backups: Vec<(&Path, PathBuf)> = Vec::new();
+    let mut committed_new: Vec<&Path> = Vec::new();
+    for (i, &(raw, path, _)) in items.iter().enumerate() {
+        if target_exists[i] {
+            let bak_path = parents[i].join(format!(".mmcad_bak_{pid}_{seq}_{i}"));
+            if let Err(e) = std::fs::rename(path, &bak_path) {
+                for s in &staged[i..] {
+                    let _ = std::fs::remove_file(s);
+                }
+                for p in committed_new.iter().rev() {
+                    let _ = std::fs::remove_file(p);
+                }
+                for (orig, bak) in backups.iter().rev() {
+                    let _ = std::fs::rename(bak, orig);
+                }
+                return Err(format!("{raw}: {e}"));
+            }
+            backups.push((path, bak_path));
+        }
+        if let Err(e) = std::fs::rename(&staged[i], path) {
+            for s in &staged[i..] {
+                let _ = std::fs::remove_file(s);
+            }
+            for p in committed_new.iter().rev() {
+                let _ = std::fs::remove_file(p);
+            }
+            for (orig, bak) in backups.iter().rev() {
+                let _ = std::fs::rename(bak, orig);
+            }
+            return Err(format!("{raw}: {e}"));
+        }
+        if !target_exists[i] {
+            committed_new.push(path);
+        }
+    }
+
+    for (_, bak) in &backups {
+        let _ = std::fs::remove_file(bak);
+    }
+    Ok(())
+}
+
+fn observed_from_scene(scene: &Scene, obs: &Observation) -> ObservedState {
+    let (scene_hash, part_hashes) = scene.content_fingerprints();
     let mut parts = BTreeMap::new();
     for (name, inv) in &obs.parts {
-        parts.insert(name.clone(), inv.summary_line(name));
+        let hash = part_hashes.get(name).cloned().unwrap_or_default();
+        parts.insert(name.clone(), (hash, inv.summary_line(name)));
     }
     ObservedState {
         unit: obs.unit.to_string(),
+        scene_hash,
+        warnings: obs.warnings.clone(),
         parts,
     }
 }
@@ -260,10 +378,10 @@ fn format_delta_observation(
     let mut unchanged: Vec<&String> = Vec::new();
     let mut removed: Vec<&String> = Vec::new();
 
-    for (name, summary) in &curr.parts {
+    for (name, (hash, _summary)) in &curr.parts {
         match prev.parts.get(name) {
             None => added.push(name),
-            Some(old_summary) if old_summary != summary => modified.push(name),
+            Some((old_hash, _old_summary)) if old_hash != hash => modified.push(name),
             Some(_) => unchanged.push(name),
         }
     }
@@ -271,6 +389,15 @@ fn format_delta_observation(
         if !curr.parts.contains_key(name) {
             removed.push(name);
         }
+    }
+
+    let scene_meta_changed = curr.scene_hash != prev.scene_hash || curr.warnings != prev.warnings;
+    if scene_meta_changed && added.is_empty() && modified.is_empty() && removed.is_empty() {
+        let mut out = obs.text.clone();
+        if curr.scene_hash != prev.scene_hash && obs.diff.is_empty() && !is_inspect {
+            out.push_str("\ndiff: scene metadata updated");
+        }
+        return out;
     }
 
     let query_lines: Vec<&str> = obs
@@ -325,7 +452,7 @@ fn format_delta_observation(
         removed.len(),
         unchanged.len()
     ));
-    for (name, summary) in &curr.parts {
+    for (name, (_hash, summary)) in &curr.parts {
         if added.contains(&name) || modified.contains(&name) {
             lines.push(summary.clone());
         }
@@ -817,20 +944,24 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
                 }
             }
 
+            let write_items: Vec<(&str, &Path, &[u8])> = prepared
+                .iter()
+                .map(|(sp, bytes, _)| (sp.raw_path.as_str(), sp.resolved_path.as_path(), bytes.as_slice()))
+                .collect();
+            if let Err(e) = write_exports_atomic(&write_items) {
+                let _ = state.scene.undo();
+                return err_response(format!("ERR: {e}"));
+            }
             let mut exported_notes = Vec::with_capacity(prepared.len());
             let mut export_warnings = Vec::new();
             for (sp, bytes, warns) in &prepared {
-                if let Err(e) = std::fs::write(&sp.resolved_path, bytes) {
-                    let _ = state.scene.undo();
-                    return err_response(format!("ERR: {e}"));
-                }
                 exported_notes.push(format!("{} ({}B)", sp.raw_path, bytes.len()));
                 for w in warns {
                     export_warnings.push(w.clone());
                 }
             }
 
-            let curr = observed_from_obs(&obs);
+            let curr = observed_from_scene(&state.scene, &obs);
             let mut text =
                 format_delta_observation(&obs, state.last_observed.as_ref(), &curr, full, false);
             if !exported_notes.is_empty() {
@@ -924,7 +1055,7 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
             } else {
                 let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
                 let obs = state.scene.observe(0.0, None);
-                let curr = observed_from_obs(&obs);
+                let curr = observed_from_scene(&state.scene, &obs);
                 let out =
                     format_delta_observation(&obs, state.last_observed.as_ref(), &curr, full, true);
                 state.last_observed = Some(curr);
@@ -965,7 +1096,7 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
                     .rollback(tag)
                     .map(|_| {
                         let obs = state.scene.observe(0.0, None);
-                        state.last_observed = Some(observed_from_obs(&obs));
+                        state.last_observed = Some(observed_from_scene(&state.scene, &obs));
                         format!("OK rolled back to '{tag}'\n{}", obs.text)
                     })
                     .map_err(|e| e.to_string()),
@@ -974,7 +1105,7 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
                     .undo()
                     .map(|_| {
                         let obs = state.scene.observe(0.0, None);
-                        state.last_observed = Some(observed_from_obs(&obs));
+                        state.last_observed = Some(observed_from_scene(&state.scene, &obs));
                         format!("OK undo\n{}", obs.text)
                     })
                     .map_err(|e| e.to_string()),
@@ -1061,7 +1192,7 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
                     Ok(b) => b,
                     Err(e) => return err_response(format!("ERR: {e}")),
                 };
-                if let Err(e) = std::fs::write(&path, &bytes) {
+                if let Err(e) = write_exports_atomic(&[(p, path.as_path(), &bytes)]) {
                     return err_response(format!("ERR: {e}"));
                 }
                 let scope = if is_scene { "scene" } else { view.as_str() };
@@ -1105,7 +1236,7 @@ fn handle_tool_call(state: &mut McpState, name: &str, args: &Value) -> (bool, Ve
                 } else {
                     None
                 };
-                if let Err(e) = std::fs::write(&path, &bytes) {
+                if let Err(e) = write_exports_atomic(&[(p, path.as_path(), &bytes)]) {
                     return err_response(format!("ERR: {e}"));
                 }
                 let mut msg = if spec.ext == "svg" {
