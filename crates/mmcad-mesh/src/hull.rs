@@ -38,6 +38,18 @@ impl HullFace {
     }
 }
 
+#[inline]
+fn quant_grid_coord(val: f64, inv_h: f64) -> i64 {
+    let q = (val * inv_h).floor();
+    if q <= (i64::MIN as f64) {
+        i64::MIN
+    } else if q >= (i64::MAX as f64) {
+        i64::MAX
+    } else {
+        q as i64
+    }
+}
+
 fn dedup_points(points: &[[f64; 3]]) -> (Vec<Vec3>, f64) {
     let mut raw: Vec<Vec3> = Vec::with_capacity(points.len());
     let mut bb = Aabb::empty();
@@ -52,20 +64,24 @@ fn dedup_points(points: &[[f64; 3]]) -> (Vec<Vec3>, f64) {
         return (Vec::new(), 0.0);
     }
     let diag = bb.diag().max(1e-9);
-    let eps = 1e-9 * diag.max(1.0);
+    let eps = (1e-9 * diag).max(1e-18);
     let eps_sq = eps * eps;
-    let inv_h = 1.0 / eps.max(1e-9);
+    let inv_h = 1.0 / eps;
     let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
     let mut unique: Vec<Vec3> = Vec::with_capacity(raw.len());
     for p in raw {
-        let gx = (p.x * inv_h).floor() as i64;
-        let gy = (p.y * inv_h).floor() as i64;
-        let gz = (p.z * inv_h).floor() as i64;
+        let gx = quant_grid_coord(p.x, inv_h);
+        let gy = quant_grid_coord(p.y, inv_h);
+        let gz = quant_grid_coord(p.z, inv_h);
         let mut dup = false;
         for dz in -1..=1 {
             for dy in -1..=1 {
                 for dx in -1..=1 {
-                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                    if let Some(bucket) = grid.get(&(
+                        gx.saturating_add(dx),
+                        gy.saturating_add(dy),
+                        gz.saturating_add(dz),
+                    )) {
                         if bucket.iter().any(|&idx| unique[idx].dist_sq(p) <= eps_sq) {
                             dup = true;
                             break;
@@ -265,7 +281,7 @@ pub fn convex_hull_points(points: &[[f64; 3]]) -> Result<IrMesh, String> {
         faces.push(f);
     }
 
-    let eps_plane = 1e-7 * diag.max(1.0);
+    let eps_plane = 1e-7 * diag.max(1e-9);
     let mut on_hull = vec![false; pts.len()];
     for idx in [i0, i1, i2, i3] {
         on_hull[idx] = true;
@@ -475,6 +491,7 @@ pub fn downsample_convex_hull(hull: &IrMesh, max_verts: usize) -> Result<IrMesh,
         })
         .collect();
 
+    let min_step_d2 = (1e-9 * diag).powi(2).max(1e-30);
     while chosen.len() < max_verts {
         let mut best_i = usize::MAX;
         let mut best_d = -1.0f64;
@@ -487,7 +504,7 @@ pub fn downsample_convex_hull(hull: &IrMesh, max_verts: usize) -> Result<IrMesh,
                 best_i = i;
             }
         }
-        if best_i == usize::MAX || best_d <= 1e-18 {
+        if best_i == usize::MAX || best_d <= min_step_d2 {
             break;
         }
         selected[best_i] = true;

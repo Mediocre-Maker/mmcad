@@ -218,8 +218,16 @@ fn diag_to_json(d: &ManifoldDiagnostics) -> JsonVal {
     ])
 }
 
+fn is_single_identity_scene(scene: &IrScene) -> bool {
+    scene.meshes.len() == 1
+        && scene.nodes.len() == 1
+        && scene.nodes[0].mesh_index == Some(0)
+        && scene.nodes[0].parent.is_none()
+        && scene.nodes[0].transform == mmcad_ir::IrTransform::default()
+}
+
 fn aggregate_scene_diag(scene: &IrScene) -> ManifoldDiagnostics {
-    if scene.meshes.len() == 1 {
+    if is_single_identity_scene(scene) {
         return analyze_manifold(&scene.meshes[0]);
     }
     let merged = flatten_scene_to_mesh(scene);
@@ -302,6 +310,7 @@ fn schema_json() -> JsonVal {
                     ("name", JsonVal::Str("repair".to_string())),
                     ("summary", JsonVal::Str("Weld cracks, drop degenerate/duplicate faces, repair non-manifold edges/pinch vertices, and orient shells outward.".to_string())),
                     ("flags", JsonVal::Arr(vec![
+                        JsonVal::Str("-o".to_string()),
                         JsonVal::Str("--out".to_string()),
                         JsonVal::Str("--in-format".to_string()),
                         JsonVal::Str("--weld-eps".to_string()),
@@ -311,6 +320,8 @@ fn schema_json() -> JsonVal {
                         JsonVal::Str("--no-fix-winding".to_string()),
                         JsonVal::Str("--ascii-stl".to_string()),
                         JsonVal::Str("--strict".to_string()),
+                        JsonVal::Str("--yup".to_string()),
+                        JsonVal::Str("--no-yup".to_string()),
                         JsonVal::Str("--json".to_string()),
                     ])),
                 ]),
@@ -319,6 +330,7 @@ fn schema_json() -> JsonVal {
                     ("aliases", JsonVal::Arr(vec![JsonVal::Str("autosmooth".to_string())])),
                     ("summary", JsonVal::Str("Compute angle-weighted split/smooth normals across crease angles, UV seams, and material boundaries.".to_string())),
                     ("flags", JsonVal::Arr(vec![
+                        JsonVal::Str("-o".to_string()),
                         JsonVal::Str("--out".to_string()),
                         JsonVal::Str("--in-format".to_string()),
                         JsonVal::Str("--crease-angle".to_string()),
@@ -327,6 +339,8 @@ fn schema_json() -> JsonVal {
                         JsonVal::Str("--no-sharp-edges".to_string()),
                         JsonVal::Str("--split-verts".to_string()),
                         JsonVal::Str("--ascii-stl".to_string()),
+                        JsonVal::Str("--yup".to_string()),
+                        JsonVal::Str("--no-yup".to_string()),
                         JsonVal::Str("--json".to_string()),
                     ])),
                 ]),
@@ -334,6 +348,7 @@ fn schema_json() -> JsonVal {
                     ("name", JsonVal::Str("decimate".to_string())),
                     ("summary", JsonVal::Str("Topology-preserving Garland-Heckbert QEM edge-collapse decimation with deterministic tie-breaking.".to_string())),
                     ("flags", JsonVal::Arr(vec![
+                        JsonVal::Str("-o".to_string()),
                         JsonVal::Str("--out".to_string()),
                         JsonVal::Str("--in-format".to_string()),
                         JsonVal::Str("--target-tris".to_string()),
@@ -347,6 +362,8 @@ fn schema_json() -> JsonVal {
                         JsonVal::Str("--no-preserve-sharp-edges".to_string()),
                         JsonVal::Str("--ascii-stl".to_string()),
                         JsonVal::Str("--strict".to_string()),
+                        JsonVal::Str("--yup".to_string()),
+                        JsonVal::Str("--no-yup".to_string()),
                         JsonVal::Str("--json".to_string()),
                     ])),
                 ]),
@@ -363,6 +380,8 @@ fn schema_json() -> JsonVal {
                         JsonVal::Str("--crease-angle".to_string()),
                         JsonVal::Str("--ascii-stl".to_string()),
                         JsonVal::Str("--strict".to_string()),
+                        JsonVal::Str("--yup".to_string()),
+                        JsonVal::Str("--no-yup".to_string()),
                         JsonVal::Str("--json".to_string()),
                     ])),
                 ]),
@@ -370,6 +389,7 @@ fn schema_json() -> JsonVal {
                     ("name", JsonVal::Str("hulls".to_string())),
                     ("summary", JsonVal::Str("Generate clean-room convex collision hulls / ACD pieces with optional combined visual + collider .glb export.".to_string())),
                     ("flags", JsonVal::Arr(vec![
+                        JsonVal::Str("-o".to_string()),
                         JsonVal::Str("--out".to_string()),
                         JsonVal::Str("--combined-out".to_string()),
                         JsonVal::Str("--in-format".to_string()),
@@ -379,6 +399,8 @@ fn schema_json() -> JsonVal {
                         JsonVal::Str("--collider-prefix".to_string()),
                         JsonVal::Str("--ascii-stl".to_string()),
                         JsonVal::Str("--strict".to_string()),
+                        JsonVal::Str("--yup".to_string()),
+                        JsonVal::Str("--no-yup".to_string()),
                         JsonVal::Str("--json".to_string()),
                     ])),
                 ]),
@@ -395,11 +417,11 @@ fn print_help() {
            mmcad-mesh schema [--json]\n\
            mmcad-mesh version [--json]\n\
            mmcad-mesh inspect [file|-] [--in-format glb|obj|stl] [--strict] [--max-tris N] [--yup|--no-yup] [--json]\n\
-           mmcad-mesh repair [file|-] [--out FILE] [--weld-eps E] [--min-area A] [--no-dedup] [--no-fix-non-manifold] [--no-fix-winding] [--ascii-stl] [--strict] [--json]\n\
-           mmcad-mesh auto-smooth [file|-] [--out FILE] [--crease-angle DEG] [--no-uv-seams] [--no-material-seams] [--no-sharp-edges] [--split-verts] [--ascii-stl] [--json]\n\
-           mmcad-mesh decimate [file|-] [--out FILE] [--target-tris N | --ratio R] [--max-error E] [--crease-angle DEG] [--max-normal-flip DEG] [--no-preserve-boundary] [--no-preserve-uv-seams] [--no-preserve-material-seams] [--no-preserve-sharp-edges] [--ascii-stl] [--strict] [--json]\n\
-           mmcad-mesh lod [file|-] --out-dir DIR [--format glb|obj|stl] [--ratios 0.5,0.25,0.125 | --targets N1,N2,...] [--include-lod0] [--crease-angle DEG] [--ascii-stl] [--strict] [--json]\n\
-           mmcad-mesh hulls [file|-] [--out FILE] [--combined-out FILE.glb] [--max-hulls N] [--concavity C] [--max-vertices-per-hull N] [--collider-prefix P] [--ascii-stl] [--strict] [--json]\n\
+           mmcad-mesh repair [file|-] [--out|-o FILE] [--weld-eps E] [--min-area A] [--no-dedup] [--no-fix-non-manifold] [--no-fix-winding] [--ascii-stl] [--strict] [--yup|--no-yup] [--json]\n\
+           mmcad-mesh auto-smooth [file|-] [--out|-o FILE] [--crease-angle DEG] [--no-uv-seams] [--no-material-seams] [--no-sharp-edges] [--split-verts] [--ascii-stl] [--yup|--no-yup] [--json]\n\
+           mmcad-mesh decimate [file|-] [--out|-o FILE] [--target-tris N | --ratio R] [--max-error E] [--crease-angle DEG] [--max-normal-flip DEG] [--no-preserve-boundary] [--no-preserve-uv-seams] [--no-preserve-material-seams] [--no-preserve-sharp-edges] [--ascii-stl] [--strict] [--yup|--no-yup] [--json]\n\
+           mmcad-mesh lod [file|-] --out-dir DIR [--format glb|obj|stl] [--ratios 0.5,0.25,0.125 | --targets N1,N2,...] [--include-lod0] [--crease-angle DEG] [--ascii-stl] [--strict] [--yup|--no-yup] [--json]\n\
+           mmcad-mesh hulls [file|-] [--out|-o FILE] [--combined-out FILE.glb] [--max-hulls N] [--concavity C] [--max-vertices-per-hull N] [--collider-prefix P] [--ascii-stl] [--strict] [--yup|--no-yup] [--json]\n\
          \n\
          EXIT CODES:\n\
            0  Success / all requested geometry gates passed\n\
@@ -625,12 +647,12 @@ fn cmd_repair(args: &[String], as_json: bool) {
             .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
     }
 
-    let before = if reports.len() == 1 {
+    let before = if is_single_identity_scene(&scene) && reports.len() == 1 {
         reports[0].before.clone()
     } else {
         aggregate_scene_diag(&scene)
     };
-    let after = if reports.len() == 1 {
+    let after = if is_single_identity_scene(&repaired) && reports.len() == 1 {
         reports[0].after.clone()
     } else {
         aggregate_scene_diag(&repaired)
@@ -910,15 +932,48 @@ fn cmd_decimate(args: &[String], as_json: bool) {
             .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
     }
 
-    let in_verts: usize = reports.iter().map(|r| r.input_verts).sum();
-    let in_tris: usize = reports.iter().map(|r| r.input_tris).sum();
-    let out_verts: usize = reports.iter().map(|r| r.output_verts).sum();
-    let out_tris: usize = reports.iter().map(|r| r.output_tris).sum();
+    let single_id = is_single_identity_scene(&decimated) && reports.len() == 1;
+    let in_verts: usize = if single_id {
+        reports[0].input_verts
+    } else {
+        scene
+            .nodes
+            .iter()
+            .filter_map(|n| n.mesh_index.map(|mi| reports[mi].input_verts))
+            .sum()
+    };
+    let in_tris: usize = if single_id {
+        reports[0].input_tris
+    } else {
+        scene
+            .nodes
+            .iter()
+            .filter_map(|n| n.mesh_index.map(|mi| reports[mi].input_tris))
+            .sum()
+    };
+    let out_verts: usize = if single_id {
+        reports[0].output_verts
+    } else {
+        decimated
+            .nodes
+            .iter()
+            .filter_map(|n| n.mesh_index.map(|mi| reports[mi].output_verts))
+            .sum()
+    };
+    let out_tris: usize = if single_id {
+        reports[0].output_tris
+    } else {
+        decimated
+            .nodes
+            .iter()
+            .filter_map(|n| n.mesh_index.map(|mi| reports[mi].output_tris))
+            .sum()
+    };
     let collapsed: usize = reports.iter().map(|r| r.collapsed_edges).sum();
     let max_q = reports.iter().map(|r| r.max_quadric_error).fold(0.0f64, f64::max);
     let max_s = reports.iter().map(|r| r.max_surface_error).fold(0.0f64, f64::max);
     let rms_s = reports.iter().map(|r| r.rms_surface_error).fold(0.0f64, f64::max);
-    let after = if reports.len() == 1 {
+    let after = if single_id {
         reports[0].after.clone()
     } else {
         aggregate_scene_diag(&decimated)

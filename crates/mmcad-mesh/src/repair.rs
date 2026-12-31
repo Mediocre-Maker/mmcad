@@ -188,16 +188,30 @@ pub fn repair_mesh(mesh: &IrMesh, cfg: &RepairConfig) -> Result<RepairReport, St
         let inv_h = 1.0 / h;
         let eps_sq = cfg.weld_eps * cfg.weld_eps;
         let mut grid: BTreeMap<(i64, i64, i64), Vec<usize>> = BTreeMap::new();
+        let quant_coord = |val: f64| -> i64 {
+            let q = (val * inv_h).floor();
+            if q <= (i64::MIN as f64) {
+                i64::MIN
+            } else if q >= (i64::MAX as f64) {
+                i64::MAX
+            } else {
+                q as i64
+            }
+        };
         for (vi, remap_slot) in remap.iter_mut().enumerate().take(nv) {
             let p = Vec3::from_array(work.verts[vi]);
-            let gx = (p.x * inv_h).floor() as i64;
-            let gy = (p.y * inv_h).floor() as i64;
-            let gz = (p.z * inv_h).floor() as i64;
+            let gx = quant_coord(p.x);
+            let gy = quant_coord(p.y);
+            let gz = quant_coord(p.z);
             let mut best_rep = usize::MAX;
             for dz in -1..=1 {
                 for dy in -1..=1 {
                     for dx in -1..=1 {
-                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        if let Some(bucket) = grid.get(&(
+                            gx.saturating_add(dx),
+                            gy.saturating_add(dy),
+                            gz.saturating_add(dz),
+                        )) {
                             for &cand in bucket {
                                 if cand < best_rep
                                     && p.dist_sq(Vec3::from_array(work.verts[cand])) <= eps_sq

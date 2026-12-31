@@ -293,8 +293,8 @@ pub fn decimate_mesh(mesh: &IrMesh, cfg: &DecimateConfig) -> Result<DecimateRepo
             max_quadric_error: 0.0,
             max_surface_error,
             rms_surface_error,
+            after: before.clone(),
             before,
-            after: analyze_manifold(mesh),
             content_hash,
         });
     }
@@ -382,15 +382,17 @@ pub fn decimate_mesh(mesh: &IrMesh, cfg: &DecimateConfig) -> Result<DecimateRepo
     let mut vert_is_boundary = vec![false; nv];
 
     for (&(u, v), flist) in &edge_tris {
+        // Track topological boundary / non-manifold vertices independently of preserve_boundary
+        // so pinch and minimum-triangle guards always prevent non-manifold bowties.
+        if flist.len() != 2 {
+            vert_is_boundary[u] = true;
+            vert_is_boundary[v] = true;
+        }
         let flags = edge_constraint_flags(&tris, flist, u, v, &sharp_set, cos_crease, &pos, cfg);
         if flags != 0 {
             constrained_edges.insert((u, v), flags);
             vert_const_edges[u].push((v, flags));
             vert_const_edges[v].push((u, flags));
-            if (flags & FLAG_BOUNDARY) != 0 {
-                vert_is_boundary[u] = true;
-                vert_is_boundary[v] = true;
-            }
             let edge_vec = (pos[v] - pos[u]).normalized_or_zero();
             if edge_vec.len_sq() > 0.5 {
                 let penalty = if (flags & FLAG_BOUNDARY) != 0 {
@@ -653,13 +655,68 @@ pub fn decimate_mesh(mesh: &IrMesh, cfg: &DecimateConfig) -> Result<DecimateRepo
                 continue;
             }
         }
-        // Do not delete an entire closed tetrahedron down below 4 faces.
+        // Never collapse away all remaining triangles on an open mesh or shrink a closed shell below a tetrahedron.
+        if alive_tris <= f_uv.len() {
+            continue;
+        }
         if alive_tris.saturating_sub(f_uv.len()) < 4 && !vert_is_boundary[lo] && !vert_is_boundary[hi]
         {
             continue;
         }
 
+        // Local single-umbrella guard: verify surviving faces around the merged vertex `lo`
+        // still form at most one edge-connected fan (preventing non-manifold bowtie vertices).
+        let mut fan_others: Vec<[usize; 2]> = Vec::new();
+        let mut seen_fan_ti: BTreeSet<usize> = BTreeSet::new();
+        for &src_v in &[lo, hi] {
+            for &ti in &vert_tris[src_v] {
+                let t = &tris[ti];
+                if !t.alive || f_uv.contains(&ti) || !seen_fan_ti.insert(ti) {
+                    continue;
+                }
+                let mut others = [usize::MAX; 2];
+                let mut oi = 0usize;
+                for &v in &t.verts {
+                    if v != lo && v != hi && oi < 2 {
+                        others[oi] = v;
+                        oi += 1;
+                    }
+                }
+                if oi == 2 {
+                    fan_others.push(others);
+                }
+            }
+        }
+        if fan_others.len() > 1 {
+            let mut by_vert: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (fi, &[a, b]) in fan_others.iter().enumerate() {
+                by_vert.entry(a).or_default().push(fi);
+                by_vert.entry(b).or_default().push(fi);
+            }
+            let mut vis = vec![false; fan_others.len()];
+            let mut stack = vec![0usize];
+            vis[0] = true;
+            let mut count = 1usize;
+            while let Some(cur) = stack.pop() {
+                for &nb_v in &fan_others[cur] {
+                    if let Some(group) = by_vert.get(&nb_v) {
+                        for &nf in group {
+                            if !vis[nf] {
+                                vis[nf] = true;
+                                count += 1;
+                                stack.push(nf);
+                            }
+                        }
+                    }
+                }
+            }
+            if count != fan_others.len() {
+                continue;
+            }
+        }
+
         // Reject if collapsing would flip/fold or create a degenerate sliver triangle.
+        let min_tri_area = (1e-15 * diag * diag).clamp(1e-30, 1e-15);
         let mut geom_ok = true;
         for &src_v in &[lo, hi] {
             for &ti in &vert_tris[src_v] {
@@ -676,7 +733,7 @@ pub fn decimate_mesh(mesh: &IrMesh, cfg: &DecimateConfig) -> Result<DecimateRepo
                 let np1 = if b == lo || b == hi { p_new } else { op1 };
                 let np2 = if c == lo || c == hi { p_new } else { op2 };
                 let new_area = tri_area(np0, np1, np2);
-                if new_area <= 1e-15 || !new_area.is_finite() {
+                if new_area <= min_tri_area || !new_area.is_finite() {
                     geom_ok = false;
                     break;
                 }

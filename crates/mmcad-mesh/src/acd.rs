@@ -372,7 +372,7 @@ fn point_in_tri_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
 
 /// Clean-room ear-clipping triangulation of a CCW simple 2D polygon.
 /// Returns index triples referring into `poly_verts`.
-fn ear_clip_ccw(poly_verts: &[usize], coords: &[[f64; 2]]) -> Vec<[usize; 3]> {
+fn ear_clip_ccw(poly_verts: &[usize], coords: &[[f64; 2]], min_cross: f64) -> Vec<[usize; 3]> {
     let mut rem: Vec<usize> = poly_verts.to_vec();
     let mut tris = Vec::new();
     let mut guard = rem.len().saturating_mul(rem.len()).saturating_add(16);
@@ -387,7 +387,7 @@ fn ear_clip_ccw(poly_verts: &[usize], coords: &[[f64; 2]]) -> Vec<[usize; 3]> {
             let a = coords[prev];
             let b = coords[curr];
             let c = coords[next];
-            if cross_2d(a, b, c) <= 1e-14 {
+            if cross_2d(a, b, c) <= min_cross {
                 continue;
             }
             let mut blocked = false;
@@ -602,7 +602,9 @@ fn triangulate_cut_section(
     cut_edges_ccw: &[(usize, usize)],
     verts: &[[f64; 3]],
     plane: Plane,
+    diag: f64,
 ) -> (Vec<[usize; 3]>, f64, f64, usize) {
+    let area_eps = (1e-14 * diag * diag).clamp(1e-30, 1e-14);
     let loops = chain_cut_loops(cut_edges_ccw);
     if loops.is_empty() {
         return (Vec::new(), 0.0, 0.0, 0);
@@ -628,7 +630,7 @@ fn triangulate_cut_section(
         let local_lp: Vec<usize> = lp.iter().map(|v| id_to_local[v]).collect();
         let poly_2d: Vec<[f64; 2]> = local_lp.iter().map(|&li| coords[li]).collect();
         let area = poly_area_2d(&poly_2d);
-        if area.abs() <= 1e-14 {
+        if area.abs() <= area_eps {
             continue;
         }
         if area > 0.0 {
@@ -665,7 +667,7 @@ fn triangulate_cut_section(
 
     let mut tris_ccw: Vec<[usize; 3]> = Vec::new();
     for (_, outer_lp, _) in outers {
-        for [a, b, c] in ear_clip_ccw(&outer_lp, &coords) {
+        for [a, b, c] in ear_clip_ccw(&outer_lp, &coords, area_eps) {
             tris_ccw.push([used_ids[a], used_ids[b], used_ids[c]]);
         }
     }
@@ -737,7 +739,7 @@ fn collect_plane_boundary_edges(
 /// Clip a watertight mesh against `plane`, capping both resulting halves independently from their
 /// exact on-plane boundary loops (supporting coplanar reflex faces, holes, and multiple cut loops).
 fn clip_mesh_by_plane(mesh: &IrMesh, plane: Plane, diag: f64) -> Option<SplitResult> {
-    let eps = 1e-8 * diag.max(1.0);
+    let eps = 1e-8 * diag.max(1e-9);
     let dists: Vec<f64> = mesh
         .verts
         .iter()
@@ -844,11 +846,11 @@ fn clip_mesh_by_plane(mesh: &IrMesh, plane: Plane, diag: f64) -> Option<SplitRes
         return None;
     }
 
-    let cap_eps = 1e-6 * diag.max(1.0);
+    let cap_eps = 1e-6 * diag.max(1e-9);
     // Cap M- (normal +plane.n -> CCW in e1, e2).
     let neg_edges = collect_plane_boundary_edges(&neg_faces, &neg_verts, plane, cap_eps);
     let (neg_cap_tris, neg_area, neg_conc_area, neg_outers) =
-        triangulate_cut_section(&neg_edges, &neg_verts, plane);
+        triangulate_cut_section(&neg_edges, &neg_verts, plane, diag);
     for [a, b, c] in neg_cap_tris {
         push_tri(&mut neg_faces, a, b, c, 0);
     }
@@ -861,7 +863,7 @@ fn clip_mesh_by_plane(mesh: &IrMesh, plane: Plane, diag: f64) -> Option<SplitRes
     };
     let pos_edges = collect_plane_boundary_edges(&pos_faces, &pos_verts, inv_plane, cap_eps);
     let (pos_cap_tris, pos_area, pos_conc_area, pos_outers) =
-        triangulate_cut_section(&pos_edges, &pos_verts, inv_plane);
+        triangulate_cut_section(&pos_edges, &pos_verts, inv_plane, diag);
     for [a, b, c] in pos_cap_tris {
         push_tri(&mut pos_faces, a, b, c, 0);
     }
@@ -885,8 +887,8 @@ fn clip_mesh_by_plane(mesh: &IrMesh, plane: Plane, diag: f64) -> Option<SplitRes
 
     // Light repair to weld any tiny numerical seam along the cut plane.
     let rep_cfg = RepairConfig {
-        weld_eps: 1e-7 * diag.max(1.0),
-        min_area: 1e-13 * diag * diag,
+        weld_eps: 1e-7 * diag.max(1e-9),
+        min_area: (1e-13 * diag * diag).max(1e-30),
         dedup_faces: true,
         fix_non_manifold: true,
         fix_winding: true,
@@ -963,19 +965,69 @@ pub fn decompose_convex(mesh: &IrMesh, cfg: &AcdConfig) -> Result<AcdReport, Str
     let root_hull = convex_hull_points(&repaired.verts)?;
     let root_hull_vol = analyze_manifold(&root_hull).signed_volume.max(0.0);
 
-    // Seed pieces from initial connected components (capped if > max_hulls).
-    let shells = split_connected_shells(&repaired);
-    let mut pieces: Vec<WorkPiece> = Vec::new();
-    for sh in shells {
-        if sh.faces.len() >= 4 {
-            if let Ok(wp) = evaluate_piece(sh, root_diag) {
-                pieces.push(wp);
+    // Seed pieces from initial connected components, strictly enforcing max_hulls.
+    let merge_two_meshes = |a: &IrMesh, b: &IrMesh| -> IrMesh {
+        let mut verts = a.verts.clone();
+        let v_off = verts.len();
+        verts.extend_from_slice(&b.verts);
+        let mut faces = a.faces.clone();
+        for f in &b.faces {
+            let mut nf = f.clone();
+            nf.verts = f.verts.iter().map(|&vi| vi + v_off).collect();
+            faces.push(nf);
+        }
+        IrMesh {
+            verts,
+            faces,
+            ..IrMesh::default()
+        }
+    };
+
+    let mut pieces: Vec<WorkPiece> = if cfg.max_hulls == 1 {
+        vec![evaluate_piece(repaired, root_diag)?]
+    } else {
+        let shells = split_connected_shells(&repaired);
+        let mut seeded: Vec<WorkPiece> = Vec::new();
+        for sh in shells {
+            if sh.faces.len() >= 4 {
+                if let Ok(wp) = evaluate_piece(sh, root_diag) {
+                    seeded.push(wp);
+                }
             }
         }
-    }
-    if pieces.is_empty() {
-        pieces.push(evaluate_piece(repaired, root_diag)?);
-    }
+        if seeded.is_empty() {
+            seeded.push(evaluate_piece(repaired, root_diag)?);
+        }
+        // Deterministically merge the pair adding the least convex-hull dead volume
+        // until pieces.len() <= cfg.max_hulls.
+        while seeded.len() > cfg.max_hulls {
+            let mut best_pair = (0usize, 1usize);
+            let mut best_key = (u64::MAX, usize::MAX, usize::MAX);
+            for i in 0..seeded.len() {
+                for j in (i + 1)..seeded.len() {
+                    let mut combined_pts = seeded[i].hull.verts.clone();
+                    combined_pts.extend_from_slice(&seeded[j].hull.verts);
+                    let cost = match convex_hull_points(&combined_pts) {
+                        Ok(mh) => {
+                            let mv = analyze_manifold(&mh).signed_volume.max(0.0);
+                            (mv - seeded[i].hull_vol - seeded[j].hull_vol).max(0.0)
+                        }
+                        Err(_) => f64::INFINITY,
+                    };
+                    let key = (canon_f64(cost).to_bits(), i, j);
+                    if key < best_key {
+                        best_key = key;
+                        best_pair = (i, j);
+                    }
+                }
+            }
+            let (i, j) = best_pair;
+            let rhs = seeded.remove(j);
+            let merged = merge_two_meshes(&seeded[i].mesh, &rhs.mesh);
+            seeded[i] = evaluate_piece(merged, root_diag)?;
+        }
+        seeded
+    };
 
     // Iteratively split the highest-concavity piece until budget or concavity threshold met.
     while pieces.len() < cfg.max_hulls {
@@ -1183,7 +1235,7 @@ pub fn embed_colliders_in_scene(visual: &IrScene, hulls: &[HullPiece]) -> IrScen
             );
         }
     }
-    let existing_names: BTreeSet<String> = out.nodes.iter().map(|n| n.name.clone()).collect();
+    let mut existing_names: BTreeSet<String> = out.nodes.iter().map(|n| n.name.clone()).collect();
     for h in hulls {
         let mesh_index = out.meshes.len();
         out.meshes.push(h.mesh.clone());
@@ -1195,6 +1247,7 @@ pub fn embed_colliders_in_scene(visual: &IrScene, hulls: &[HullPiece]) -> IrScen
             }
             node_name = format!("{}_{}", h.name, k);
         }
+        existing_names.insert(node_name.clone());
         out.nodes.push(IrNode {
             name: node_name,
             mesh_index: Some(mesh_index),
@@ -1208,59 +1261,60 @@ pub fn embed_colliders_in_scene(visual: &IrScene, hulls: &[HullPiece]) -> IrScen
     out
 }
 
+/// Compute the 4x4 row-major world transform matrix for node `idx` (walking `parent`).
+pub fn node_world_matrix(scene: &IrScene, idx: usize) -> [[f64; 4]; 4] {
+    let n_nodes = scene.nodes.len();
+    let mut chain = Vec::new();
+    let mut cur = Some(idx);
+    let mut steps = 0usize;
+    while let Some(ci) = cur {
+        if steps > n_nodes {
+            break;
+        }
+        chain.push(ci);
+        cur = scene.nodes[ci].parent;
+        steps += 1;
+    }
+    chain.reverse();
+    let mut acc = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    for ci in chain {
+        let tr = scene.nodes[ci].transform;
+        let cx = Vec3::X.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[0];
+        let cy = Vec3::Y.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[1];
+        let cz = Vec3::Z.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[2];
+        let local = [
+            [cx.x, cy.x, cz.x, tr.translation[0]],
+            [cx.y, cy.y, cz.y, tr.translation[1]],
+            [cx.z, cy.z, cz.z, tr.translation[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let mut nxt = [[0.0; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                nxt[r][c] = acc[r][0] * local[0][c]
+                    + acc[r][1] * local[1][c]
+                    + acc[r][2] * local[2][c]
+                    + acc[r][3] * local[3][c];
+            }
+        }
+        acc = nxt;
+    }
+    acc
+}
+
 /// Merge all mesh-bearing nodes of an [`IrScene`] into a single world-space [`IrMesh`]
 /// (applying node parent hierarchy transforms) for compound hull decomposition.
 pub fn flatten_scene_to_mesh(scene: &IrScene) -> IrMesh {
-    let n_nodes = scene.nodes.len();
-    let compute_world = |idx: usize| -> [[f64; 4]; 4] {
-        let mut chain = Vec::new();
-        let mut cur = Some(idx);
-        let mut steps = 0usize;
-        while let Some(ci) = cur {
-            if steps > n_nodes {
-                break;
-            }
-            chain.push(ci);
-            cur = scene.nodes[ci].parent;
-            steps += 1;
-        }
-        chain.reverse();
-        let mut acc = [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ];
-        for ci in chain {
-            let tr = scene.nodes[ci].transform;
-            let cx = Vec3::X.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[0];
-            let cy = Vec3::Y.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[1];
-            let cz = Vec3::Z.rotate_euler_xyz_deg(tr.rotation_deg[0], tr.rotation_deg[1], tr.rotation_deg[2]) * tr.scale[2];
-            let local = [
-                [cx.x, cy.x, cz.x, tr.translation[0]],
-                [cx.y, cy.y, cz.y, tr.translation[1]],
-                [cx.z, cy.z, cz.z, tr.translation[2]],
-                [0.0, 0.0, 0.0, 1.0],
-            ];
-            let mut nxt = [[0.0; 4]; 4];
-            for r in 0..4 {
-                for c in 0..4 {
-                    nxt[r][c] = acc[r][0] * local[0][c]
-                        + acc[r][1] * local[1][c]
-                        + acc[r][2] * local[2][c]
-                        + acc[r][3] * local[3][c];
-                }
-            }
-            acc = nxt;
-        }
-        acc
-    };
-
     let mut out = IrMesh::default();
     for (ni, node) in scene.nodes.iter().enumerate() {
         let Some(mi) = node.mesh_index else { continue };
         let src = &scene.meshes[mi];
-        let wm = compute_world(ni);
+        let wm = node_world_matrix(scene, ni);
         let det3 = wm[0][0] * (wm[1][1] * wm[2][2] - wm[1][2] * wm[2][1])
             - wm[0][1] * (wm[1][0] * wm[2][2] - wm[1][2] * wm[2][0])
             + wm[0][2] * (wm[1][0] * wm[2][1] - wm[1][1] * wm[2][0]);

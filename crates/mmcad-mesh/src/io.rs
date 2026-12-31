@@ -349,20 +349,58 @@ fn euler_xyz_to_glb_quat(rot_deg: [f64; 3], yup: bool) -> [f64; 4] {
     [canon_f64(x / len), canon_f64(y / len), canon_f64(z / len), canon_f64(w / len)]
 }
 
+fn mat3_det(r: [[f64; 3]; 3]) -> f64 {
+    r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0])
+}
+
+fn mat3_inverse_transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let det = mat3_det(m);
+    if !det.is_finite() || det.abs() <= 1e-18 {
+        return m;
+    }
+    let inv = 1.0 / det;
+    // Cofactor matrix divided by det equals (M^-1)^T directly.
+    [
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv,
+            -(m[1][0] * m[2][2] - m[1][2] * m[2][0]) * inv,
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv,
+        ],
+        [
+            -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) * inv,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv,
+            -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) * inv,
+        ],
+        [
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv,
+            -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) * inv,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv,
+        ],
+    ]
+}
+
 fn decompose_mat4_trs(arr: &[JsonVal], convert_yup: bool) -> IrTransform {
     if arr.len() != 16 {
         return IrTransform::default();
     }
     let m: Vec<f64> = arr.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
     let t_raw = [m[12], m[13], m[14]];
-    let sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-12);
+    let mut sx = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().max(1e-12);
     let sy = (m[4] * m[4] + m[5] * m[5] + m[6] * m[6]).sqrt().max(1e-12);
     let sz = (m[8] * m[8] + m[9] * m[9] + m[10] * m[10]).sqrt().max(1e-12);
-    let r = [
+    let mut r = [
         [m[0] / sx, m[4] / sy, m[8] / sz],
         [m[1] / sx, m[5] / sy, m[9] / sz],
         [m[2] / sx, m[6] / sy, m[10] / sz],
     ];
+    if mat3_det(r) < 0.0 {
+        sx = -sx;
+        for row in &mut r {
+            row[0] = -row[0];
+        }
+    }
     let trace = r[0][0] + r[1][1] + r[2][2];
     let q = if trace > 0.0 {
         let s = (trace + 1.0).sqrt() * 2.0;
@@ -418,6 +456,63 @@ fn decode_comp(bin: &[u8], o: usize, ctype: u64, norm: bool) -> f64 {
     }
 }
 
+fn expected_accessor_type(comps: usize) -> Result<&'static str, String> {
+    match comps {
+        1 => Ok("SCALAR"),
+        2 => Ok("VEC2"),
+        3 => Ok("VEC3"),
+        4 => Ok("VEC4"),
+        other => Err(format!("GLB unsupported accessor component count {other}")),
+    }
+}
+
+fn check_accessor_bounds(
+    acc: &JsonVal,
+    bv: &JsonVal,
+    bin_len: usize,
+    count: usize,
+    elem_sz: usize,
+    label: &str,
+) -> Result<(usize, usize), String> {
+    let bv_off = bv.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
+    let bv_len = bv
+        .get("byteLength")
+        .and_then(JsonVal::as_usize)
+        .ok_or_else(|| format!("{label} bufferView missing byteLength"))?;
+    let bv_end = bv_off
+        .checked_add(bv_len)
+        .ok_or_else(|| format!("{label} bufferView range overflow"))?;
+    if bv_end > bin_len {
+        return Err(format!("{label} bufferView exceeds BIN chunk length"));
+    }
+    let acc_off = acc.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
+    if acc_off > bv_len {
+        return Err(format!("{label} accessor byteOffset exceeds bufferView.byteLength"));
+    }
+    let stride = bv
+        .get("byteStride")
+        .and_then(JsonVal::as_usize)
+        .unwrap_or(elem_sz);
+    if count > 0 {
+        if stride < elem_sz {
+            return Err(format!("{label} bufferView byteStride {stride} < element size {elem_sz}"));
+        }
+        let acc_end = acc_off
+            .checked_add((count - 1).saturating_mul(stride))
+            .and_then(|s| s.checked_add(elem_sz))
+            .ok_or_else(|| format!("{label} accessor range overflow"))?;
+        if acc_end > bv_len {
+            return Err(format!(
+                "{label} accessor range ({acc_end} B) exceeds bufferView.byteLength ({bv_len} B)"
+            ));
+        }
+    }
+    let abs_off = bv_off
+        .checked_add(acc_off)
+        .ok_or_else(|| format!("{label} absolute byte offset overflow"))?;
+    Ok((abs_off, stride))
+}
+
 fn read_accessor_vec(
     acc_idx: usize,
     comps: usize,
@@ -428,6 +523,16 @@ fn read_accessor_vec(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| format!("GLB accessor {acc_idx} out of bounds"))?;
+    let expected_type = expected_accessor_type(comps)?;
+    let actual_type = acc
+        .get("type")
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| format!("GLB accessor {acc_idx} missing type"))?;
+    if actual_type != expected_type {
+        return Err(format!(
+            "GLB accessor {acc_idx} type '{actual_type}' != expected '{expected_type}'"
+        ));
+    }
     let bv_i = acc
         .get("bufferView")
         .and_then(JsonVal::as_usize)
@@ -445,24 +550,9 @@ fn read_accessor_vec(
         other => return Err(format!("GLB unsupported componentType {other}")),
     };
     let elem_sz = csz * comps;
-    let bv_off = bv.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
-    let acc_off = acc.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
-    let off = bv_off
-        .checked_add(acc_off)
-        .ok_or("GLB accessor byte offset overflow")?;
-    let stride = bv
-        .get("byteStride")
-        .and_then(JsonVal::as_usize)
-        .unwrap_or(elem_sz);
+    let (off, stride) = check_accessor_bounds(acc, bv, bin.len(), count, elem_sz, "GLB")?;
     if count == 0 {
         return Ok(Vec::new());
-    }
-    let end = off
-        .checked_add((count - 1).saturating_mul(stride))
-        .and_then(|s| s.checked_add(elem_sz))
-        .ok_or("GLB accessor slice overflow")?;
-    if stride < elem_sz || end > bin.len() {
-        return Err("GLB accessor buffer slice out of bounds".to_string());
     }
     let mut vals = Vec::with_capacity(count * comps);
     for i in 0..count {
@@ -487,6 +577,15 @@ fn read_accessor_indices(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| format!("GLB indices accessor {acc_idx} out of bounds"))?;
+    let actual_type = acc
+        .get("type")
+        .and_then(JsonVal::as_str)
+        .ok_or_else(|| format!("GLB indices accessor {acc_idx} missing type"))?;
+    if actual_type != "SCALAR" {
+        return Err(format!(
+            "GLB indices accessor {acc_idx} type '{actual_type}' != expected 'SCALAR'"
+        ));
+    }
     let bv_i = acc
         .get("bufferView")
         .and_then(JsonVal::as_usize)
@@ -502,21 +601,9 @@ fn read_accessor_indices(
         5125 => 4usize,
         other => return Err(format!("GLB unsupported index componentType {other}")),
     };
-    let bv_off = bv.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
-    let acc_off = acc.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
-    let off = bv_off
-        .checked_add(acc_off)
-        .ok_or("GLB indices offset overflow")?;
-    let stride = bv.get("byteStride").and_then(JsonVal::as_usize).unwrap_or(csz);
+    let (off, stride) = check_accessor_bounds(acc, bv, bin.len(), count, csz, "GLB indices")?;
     if count == 0 {
         return Ok(Vec::new());
-    }
-    let end = off
-        .checked_add((count - 1).saturating_mul(stride))
-        .and_then(|s| s.checked_add(csz))
-        .ok_or("GLB indices slice overflow")?;
-    if stride < csz || end > bin.len() {
-        return Err("GLB indices buffer slice out of bounds".to_string());
     }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -665,30 +752,69 @@ pub fn read_glb_scene(bytes: &[u8], yup_override: Option<bool>) -> Result<IrScen
                 let nrm_vals = match attrs.get("NORMAL").and_then(JsonVal::as_usize) {
                     Some(i) => {
                         let v = read_accessor_vec(i, 3, accessors, buffer_views, bin)?;
-                        if v.len() == pos_count * 3 { Some(v) } else { None }
+                        if v.len() != pos_count * 3 {
+                            return Err(format!("GLB mesh {m_idx} NORMAL count != POSITION count"));
+                        }
+                        Some(v)
                     }
                     None => None,
                 };
                 let uv_vals = match attrs.get("TEXCOORD_0").and_then(JsonVal::as_usize) {
                     Some(i) => {
                         let v = read_accessor_vec(i, 2, accessors, buffer_views, bin)?;
-                        if v.len() == pos_count * 2 { Some(v) } else { None }
+                        if v.len() != pos_count * 2 {
+                            return Err(format!("GLB mesh {m_idx} TEXCOORD_0 count != POSITION count"));
+                        }
+                        Some(v)
                     }
                     None => None,
                 };
                 let uv2_vals = match attrs.get("TEXCOORD_1").and_then(JsonVal::as_usize) {
                     Some(i) => {
                         let v = read_accessor_vec(i, 2, accessors, buffer_views, bin)?;
-                        if v.len() == pos_count * 2 { Some(v) } else { None }
+                        if v.len() != pos_count * 2 {
+                            return Err(format!("GLB mesh {m_idx} TEXCOORD_1 count != POSITION count"));
+                        }
+                        Some(v)
                     }
                     None => None,
                 };
                 let col_vals = match attrs.get("COLOR_0").and_then(JsonVal::as_usize) {
                     Some(i) => {
-                        let v4 = read_accessor_vec(i, 4, accessors, buffer_views, bin);
-                        match v4 {
-                            Ok(v) if v.len() == pos_count * 4 => Some(v),
-                            _ => None,
+                        let c_acc = accessors
+                            .get(i)
+                            .ok_or_else(|| format!("GLB COLOR_0 accessor {i} out of bounds"))?;
+                        match c_acc.get("type").and_then(JsonVal::as_str) {
+                            Some("VEC3") => {
+                                let v3 = read_accessor_vec(i, 3, accessors, buffer_views, bin)?;
+                                if v3.len() != pos_count * 3 {
+                                    return Err(format!(
+                                        "GLB mesh {m_idx} COLOR_0 VEC3 count != POSITION count"
+                                    ));
+                                }
+                                let mut v4 = Vec::with_capacity(pos_count * 4);
+                                for k in 0..pos_count {
+                                    v4.push(v3[k * 3]);
+                                    v4.push(v3[k * 3 + 1]);
+                                    v4.push(v3[k * 3 + 2]);
+                                    v4.push(1.0);
+                                }
+                                Some(v4)
+                            }
+                            Some("VEC4") => {
+                                let v4 = read_accessor_vec(i, 4, accessors, buffer_views, bin)?;
+                                if v4.len() != pos_count * 4 {
+                                    return Err(format!(
+                                        "GLB mesh {m_idx} COLOR_0 VEC4 count != POSITION count"
+                                    ));
+                                }
+                                Some(v4)
+                            }
+                            other => {
+                                return Err(format!(
+                                    "GLB COLOR_0 accessor must have type VEC3 or VEC4 (got {other:?})"
+                                ));
+                            }
                         }
                     }
                     None => None,
@@ -1118,8 +1244,9 @@ pub fn write_glb_scene(scene: &IrScene, yup: bool) -> Result<Vec<u8>, String> {
 
     let mut b = GlbBuilder::new();
     let mut gltf_meshes: Vec<JsonVal> = Vec::with_capacity(scene.meshes.len());
+    let mut mesh_remap: Vec<Option<usize>> = vec![None; scene.meshes.len()];
 
-    for mesh in &scene.meshes {
+    for (mi, mesh) in scene.meshes.iter().enumerate() {
         let has_mats = !mesh.materials.is_empty();
         let has_uvs = mesh.faces.iter().any(|f| f.uvs.len() == f.verts.len() && !f.uvs.is_empty());
         let has_uvs2 = mesh.faces.iter().any(|f| f.uvs2.len() == f.verts.len() && !f.uvs2.is_empty());
@@ -1303,11 +1430,18 @@ pub fn write_glb_scene(scene: &IrScene, yup: bool) -> Result<Vec<u8>, String> {
             prims.push(prim);
         }
 
+        if prims.is_empty() {
+            continue;
+        }
         let mut mobj = JsonVal::obj(vec![("primitives", JsonVal::Arr(prims))]);
         if let Some(ex) = extras_to_json_obj(&mesh.node_extras) {
             mobj.obj_push("extras", ex);
         }
+        mesh_remap[mi] = Some(gltf_meshes.len());
         gltf_meshes.push(mobj);
+    }
+    if !scene.meshes.is_empty() && gltf_meshes.is_empty() {
+        return Err("cannot export empty mesh (0 valid triangles) to GLB".to_string());
     }
 
     // Build parent -> children lists and root nodes.
@@ -1324,7 +1458,7 @@ pub fn write_glb_scene(scene: &IrScene, yup: bool) -> Result<Vec<u8>, String> {
     let mut gltf_nodes: Vec<JsonVal> = Vec::with_capacity(scene.nodes.len());
     for (ni, n) in scene.nodes.iter().enumerate() {
         let mut obj = JsonVal::obj(vec![("name", JsonVal::Str(n.name.clone()))]);
-        if let Some(mi) = n.mesh_index {
+        if let Some(mi) = n.mesh_index.and_then(|raw| mesh_remap[raw]) {
             obj.obj_push("mesh", JsonVal::usize_val(mi));
         }
         let t = n.transform.translation;
@@ -1661,21 +1795,45 @@ pub fn write_obj_scene(scene: &IrScene) -> Result<Vec<u8>, String> {
     let mut vt_map: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut vn_map: BTreeMap<(u32, u32, u32), usize> = BTreeMap::new();
 
-    for node in &scene.nodes {
+    for (ni, node) in scene.nodes.iter().enumerate() {
         let Some(mi) = node.mesh_index else { continue };
         let mesh = &scene.meshes[mi];
         if mesh.faces.is_empty() {
             continue;
         }
+        let wm = crate::acd::node_world_matrix(scene, ni);
+        let m3 = [
+            [wm[0][0], wm[0][1], wm[0][2]],
+            [wm[1][0], wm[1][1], wm[1][2]],
+            [wm[2][0], wm[2][1], wm[2][2]],
+        ];
+        let flip = mat3_det(m3) < 0.0;
+        let n_mat = mat3_inverse_transpose(m3);
+        let xform_pos = |v: [f64; 3]| -> [f64; 3] {
+            [
+                canon_f64(wm[0][0] * v[0] + wm[0][1] * v[1] + wm[0][2] * v[2] + wm[0][3]),
+                canon_f64(wm[1][0] * v[0] + wm[1][1] * v[1] + wm[1][2] * v[2] + wm[1][3]),
+                canon_f64(wm[2][0] * v[0] + wm[2][1] * v[1] + wm[2][2] * v[2] + wm[2][3]),
+            ]
+        };
+        let xform_nrm = |n: [f32; 3]| -> [f32; 3] {
+            let nx = n_mat[0][0] * n[0] as f64 + n_mat[0][1] * n[1] as f64 + n_mat[0][2] * n[2] as f64;
+            let ny = n_mat[1][0] * n[0] as f64 + n_mat[1][1] * n[1] as f64 + n_mat[1][2] * n[2] as f64;
+            let nz = n_mat[2][0] * n[0] as f64 + n_mat[2][1] * n[1] as f64 + n_mat[2][2] * n[2] as f64;
+            Vec3::new(nx, ny, nz).normalized_or_zero().to_f32_array()
+        };
+
         let _ = writeln!(s, "o {}", node.name);
         for v in &mesh.verts {
-            let _ = writeln!(s, "v {:.8} {:.8} {:.8}", canon_f64(v[0]), canon_f64(v[1]), canon_f64(v[2]));
+            let tv = xform_pos(*v);
+            let _ = writeln!(s, "v {:.8} {:.8} {:.8}", tv[0], tv[1], tv[2]);
         }
-        // Emit unique UVs and normals for this object.
+        // Emit unique UVs and world-transformed normals for this object.
         let mut local_uvs: Vec<[f32; 2]> = Vec::new();
         let mut local_nrms: Vec<[f32; 3]> = Vec::new();
         vt_map.clear();
         vn_map.clear();
+        let mut face_world_nrms: Vec<Vec<[f32; 3]>> = Vec::with_capacity(mesh.faces.len());
         for f in &mesh.faces {
             if f.uvs.len() == f.verts.len() {
                 for &uv in &f.uvs {
@@ -1688,18 +1846,20 @@ pub fn write_obj_scene(scene: &IrScene) -> Result<Vec<u8>, String> {
                 }
             }
             if f.normals.len() == f.verts.len() {
+                let mut row = Vec::with_capacity(f.normals.len());
                 for &n in &f.normals {
-                    let k = (
-                        canon_f32(n[0]).to_bits(),
-                        canon_f32(n[1]).to_bits(),
-                        canon_f32(n[2]).to_bits(),
-                    );
+                    let tn = xform_nrm(n);
+                    let k = (tn[0].to_bits(), tn[1].to_bits(), tn[2].to_bits());
                     vn_map.entry(k).or_insert_with(|| {
                         let id = local_nrms.len();
-                        local_nrms.push([canon_f32(n[0]), canon_f32(n[1]), canon_f32(n[2])]);
+                        local_nrms.push(tn);
                         id
                     });
+                    row.push(tn);
                 }
+                face_world_nrms.push(row);
+            } else {
+                face_world_nrms.push(Vec::new());
             }
         }
         for uv in &local_uvs {
@@ -1709,7 +1869,7 @@ pub fn write_obj_scene(scene: &IrScene) -> Result<Vec<u8>, String> {
             let _ = writeln!(s, "vn {:.7} {:.7} {:.7}", n[0], n[1], n[2]);
         }
         let mut active_mat: Option<u16> = None;
-        for f in &mesh.faces {
+        for (fi, f) in mesh.faces.iter().enumerate() {
             if !mesh.materials.is_empty() && active_mat != Some(f.mat_id) {
                 active_mat = Some(f.mat_id);
                 let mname = &mesh.materials[f.mat_id as usize].name;
@@ -1718,20 +1878,20 @@ pub fn write_obj_scene(scene: &IrScene) -> Result<Vec<u8>, String> {
             s.push('f');
             let has_uv = f.uvs.len() == f.verts.len() && !f.uvs.is_empty();
             let has_nrm = f.normals.len() == f.verts.len() && !f.normals.is_empty();
-            for (ci, &vi) in f.verts.iter().enumerate() {
+            let corner_order: Vec<usize> = if flip {
+                (0..f.verts.len()).rev().collect()
+            } else {
+                (0..f.verts.len()).collect()
+            };
+            for ci in corner_order {
+                let vi = f.verts[ci];
                 let v1 = v_off + vi + 1;
                 match (has_uv, has_nrm) {
                     (true, true) => {
                         let uv = f.uvs[ci];
-                        let n = f.normals[ci];
+                        let tn = face_world_nrms[fi][ci];
                         let t1 = vt_off + vt_map[&(canon_f32(uv[0]).to_bits(), canon_f32(uv[1]).to_bits())] + 1;
-                        let n1 = vn_off
-                            + vn_map[&(
-                                canon_f32(n[0]).to_bits(),
-                                canon_f32(n[1]).to_bits(),
-                                canon_f32(n[2]).to_bits(),
-                            )]
-                            + 1;
+                        let n1 = vn_off + vn_map[&(tn[0].to_bits(), tn[1].to_bits(), tn[2].to_bits())] + 1;
                         let _ = write!(s, " {v1}/{t1}/{n1}");
                     }
                     (true, false) => {
@@ -1740,14 +1900,8 @@ pub fn write_obj_scene(scene: &IrScene) -> Result<Vec<u8>, String> {
                         let _ = write!(s, " {v1}/{t1}");
                     }
                     (false, true) => {
-                        let n = f.normals[ci];
-                        let n1 = vn_off
-                            + vn_map[&(
-                                canon_f32(n[0]).to_bits(),
-                                canon_f32(n[1]).to_bits(),
-                                canon_f32(n[2]).to_bits(),
-                            )]
-                            + 1;
+                        let tn = face_world_nrms[fi][ci];
+                        let n1 = vn_off + vn_map[&(tn[0].to_bits(), tn[1].to_bits(), tn[2].to_bits())] + 1;
                         let _ = write!(s, " {v1}//{n1}");
                     }
                     (false, false) => {

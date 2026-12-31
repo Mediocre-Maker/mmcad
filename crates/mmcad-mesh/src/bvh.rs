@@ -20,10 +20,32 @@ pub struct TriBvh {
     nodes: Vec<BvhNode>,
 }
 
+/// Exact squared distance from point `p` to segment `(u, v)`.
+#[inline]
+fn point_segment_dist_sq(p: Vec3, u: Vec3, v: Vec3) -> f64 {
+    let uv = v - u;
+    let len_sq = uv.len_sq();
+    if len_sq <= 1e-30 || !len_sq.is_finite() {
+        return p.dist_sq(u);
+    }
+    let t = ((p - u).dot(uv) / len_sq).clamp(0.0, 1.0);
+    p.dist_sq(u + uv * t)
+}
+
+#[inline]
+fn degenerate_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
+    point_segment_dist_sq(p, a, b)
+        .min(point_segment_dist_sq(p, b, c))
+        .min(point_segment_dist_sq(p, c, a))
+}
+
 /// Exact squared distance from point `p` to triangle `(a, b, c)` (standard Voronoi region test).
 pub fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
     let ab = b - a;
     let ac = c - a;
+    if ab.cross(ac).len_sq() <= 1e-30 {
+        return degenerate_tri_dist_sq(p, a, b, c);
+    }
     let ap = p - a;
     let d1 = ab.dot(ap);
     let d2 = ac.dot(ap);
@@ -40,7 +62,11 @@ pub fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
 
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
+        let denom_ab = d1 - d3;
+        if denom_ab <= 1e-30 || !denom_ab.is_finite() {
+            return degenerate_tri_dist_sq(p, a, b, c);
+        }
+        let v = d1 / denom_ab;
         return p.dist_sq(a + ab * v);
     }
 
@@ -53,19 +79,27 @@ pub fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f64 {
 
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
+        let denom_ac = d2 - d6;
+        if denom_ac <= 1e-30 || !denom_ac.is_finite() {
+            return degenerate_tri_dist_sq(p, a, b, c);
+        }
+        let w = d2 / denom_ac;
         return p.dist_sq(a + ac * w);
     }
 
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let denom_bc = (d4 - d3) + (d5 - d6);
+        if denom_bc <= 1e-30 || !denom_bc.is_finite() {
+            return degenerate_tri_dist_sq(p, a, b, c);
+        }
+        let w = (d4 - d3) / denom_bc;
         return p.dist_sq(b + (c - b) * w);
     }
 
     let denom = va + vb + vc;
-    if denom.abs() <= 1e-30 {
-        return p.dist_sq(a);
+    if denom.abs() <= 1e-30 || !denom.is_finite() {
+        return degenerate_tri_dist_sq(p, a, b, c);
     }
     let inv = 1.0 / denom;
     let v = vb * inv;
@@ -259,19 +293,23 @@ pub fn symmetric_surface_error(a: &IrMesh, b: &IrMesh) -> (f64, f64) {
     let mut count = 0usize;
     for p in samples_a {
         let d2 = bvh_b.nearest_dist_sq(p);
-        if d2 > max_d2 {
-            max_d2 = d2;
+        if d2.is_finite() {
+            if d2 > max_d2 {
+                max_d2 = d2;
+            }
+            sum_d2 += d2;
+            count += 1;
         }
-        sum_d2 += d2;
-        count += 1;
     }
     for p in samples_b {
         let d2 = bvh_a.nearest_dist_sq(p);
-        if d2 > max_d2 {
-            max_d2 = d2;
+        if d2.is_finite() {
+            if d2 > max_d2 {
+                max_d2 = d2;
+            }
+            sum_d2 += d2;
+            count += 1;
         }
-        sum_d2 += d2;
-        count += 1;
     }
     if count == 0 {
         (0.0, 0.0)

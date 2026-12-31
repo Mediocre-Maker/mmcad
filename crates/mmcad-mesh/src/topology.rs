@@ -265,6 +265,12 @@ pub fn analyze_manifold(mesh: &IrMesh) -> ManifoldDiagnostics {
     } else {
         [0.0; 3]
     };
+    let diag = if bb.min.is_finite() && bb.max.is_finite() {
+        bb.diag().max(1e-9)
+    } else {
+        1.0
+    };
+    let area_eps = (1e-12 * diag * diag).clamp(1e-30, 1e-12);
 
     let mut tris = 0usize;
     let mut degenerate_faces = 0usize;
@@ -307,7 +313,7 @@ pub fn analyze_manifold(mesh: &IrMesh) -> ManifoldDiagnostics {
             f_area += 0.5 * (p1 - p0).cross(p2 - p0).len();
             f_vol += p0.dot(p1.cross(p2)) / 6.0;
         }
-        if has_dup_v || f_area <= 1e-12 || !f_area.is_finite() {
+        if has_dup_v || f_area <= area_eps || !f_area.is_finite() {
             degenerate_faces += 1;
         }
         surface_area += f_area;
@@ -439,13 +445,14 @@ pub fn analyze_manifold(mesh: &IrMesh) -> ManifoldDiagnostics {
     let euler = ref_verts as i64 - edges as i64 + nf as i64;
     let manifold = non_manifold_edges == 0 && non_manifold_verts == 0;
     let consistent_winding = inconsistent_winding_edges == 0;
+    let vol_eps = (1e-12 * diag.powi(3)).clamp(1e-30, 1e-15);
     let all_closed_shells_outward = shell_vols.iter().all(|(&r, &vol)| {
         let b = shell_boundary.get(&r).copied().unwrap_or(0);
-        b > 0 || vol > 1e-15
+        b > 0 || vol > vol_eps
     });
     let outward_oriented = consistent_winding
         && if boundary_edges == 0 && shells > 0 {
-            all_closed_shells_outward && signed_volume > 1e-15
+            all_closed_shells_outward && signed_volume > vol_eps
         } else {
             true
         };
@@ -610,8 +617,9 @@ pub fn check_convexity(mesh: &IrMesh, rel_tol: f64) -> ConvexityReport {
         min: Vec3::from_array(diag_m.bbox_min),
         max: Vec3::from_array(diag_m.bbox_max),
     };
-    let scale = bb.diag().max(1.0);
+    let scale = bb.diag().max(1e-9);
     let tol = rel_tol.max(0.0) * scale;
+    let min_vol = (1e-9 * scale.powi(3)).max(1e-30);
     let mut max_viol = 0.0f64;
 
     for f in &mesh.faces {
@@ -638,7 +646,7 @@ pub fn check_convexity(mesh: &IrMesh, rel_tol: f64) -> ConvexityReport {
         && diag_m.manifold
         && diag_m.outward_oriented
         && diag_m.degenerate_faces == 0
-        && diag_m.signed_volume > 1e-12
+        && diag_m.signed_volume > min_vol
         && max_viol <= tol;
 
     ConvexityReport {
