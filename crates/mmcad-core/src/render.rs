@@ -1027,7 +1027,8 @@ const fn make_crc32_table() -> [u32; 256] {
 
 const CRC32_TABLE: [u32; 256] = make_crc32_table();
 
-fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
+/// The checksum of a PNG chunk.
+pub fn crc32(tag: &[u8; 4], data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in tag.iter().chain(data.iter()) {
         crc = CRC32_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);

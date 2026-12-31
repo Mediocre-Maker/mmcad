@@ -167,6 +167,7 @@ fn label_pictures_replace_the_reference_and_a_sweep_needs_none() {
     let (code, text) = mmcad(&["compare", &model, "--views", &views, "--limits", &c.path("limits.json")]);
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("sweep: 2 jumps") && text.contains("19.0 -> 20.0") && text.contains("compare_jumps"), "{text}");
+    assert!(text.contains(", parts: "), "{text}");
     let (code, r) = json_of(&["compare", &model, "--json"]);
     assert!(code == 1 && r["error"].as_str().unwrap().contains("--views"), "{r}");
 }

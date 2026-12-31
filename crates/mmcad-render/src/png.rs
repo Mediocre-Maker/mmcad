@@ -1,6 +1,6 @@
 //! Reader for label pictures: PNG files in which every pixel has the exact colour of its region.
 
-use mmcad_core::import::inflate;
+use mmcad_core::{import::inflate, render::crc32};
 use std::collections::BTreeMap;
 
 pub const MAX_SIZE: usize = 4096;
@@ -72,6 +72,10 @@ pub fn read(bytes: &[u8]) -> Result<Picture, String> {
         let cut = "file is cut off";
         let len = be_u32(rest.get(..8).ok_or(cut)?) as usize;
         let body = rest[8..].get(..len).ok_or(cut)?;
+        let sum = rest.get(8 + len..12 + len).ok_or(cut)?;
+        if crc32(&[rest[4], rest[5], rest[6], rest[7]], body) != be_u32(sum) {
+            return Err("the checksum of a chunk is wrong, so the file is damaged".into());
+        }
         match &rest[4..8] {
             b"IHDR" if head.is_none() && len == 13 => head = Some(body),
             b"PLTE" => palette = body,
@@ -82,7 +86,7 @@ pub fn read(bytes: &[u8]) -> Result<Picture, String> {
             kind if kind[0].is_ascii_uppercase() => return Err("unknown critical chunk".into()),
             _ => {}
         }
-        rest = rest.get(12 + len..).ok_or(cut)?;
+        rest = &rest[12 + len..];
     }
     let head = head.ok_or("no IHDR chunk")?;
     let (width, height, depth, kind) = (be_u32(head) as usize, be_u32(&head[4..]) as usize, head[8] as usize, head[9]);

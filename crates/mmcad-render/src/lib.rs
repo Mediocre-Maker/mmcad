@@ -80,7 +80,14 @@ fn round4(v: f64) -> f64 {
 
 /// Label of each part: 1.. for regions, `regions.len() + 1` for everything else.
 /// The material name decides first, then the mesh name, then the node name.
-fn label_parts(model: &Model, views: &Views, who: &str) -> Result<(Vec<Label>, BTreeSet<String>), String> {
+fn label_parts(
+    model: &Model,
+    views: &Views,
+    who: &str,
+    budget: &mut Budget,
+) -> Result<(Vec<Label>, BTreeSet<String>), String> {
+    let names = |p: &glb::Part| p.material.len() + p.mesh.len() + p.node.len();
+    budget.spend(glob_visits(model, names, views.regions.iter().flat_map(|r| &r.1)))?;
     let mut unmapped = BTreeSet::new();
     let mut labels = Vec::with_capacity(model.parts.len());
     for p in &model.parts {
@@ -108,6 +115,75 @@ fn label_parts(model: &Model, views: &Views, who: &str) -> Result<(Vec<Label>, B
     Ok((labels, unmapped))
 }
 
+/// What it takes to try every pattern on the names of every part, whose joint length `names` gives.
+/// A pattern with many `*` looks at every letter of a name for every letter of its own.
+fn glob_visits<'a>(model: &Model, names: impl Fn(&glb::Part) -> usize, patterns: impl Iterator<Item = &'a String>) -> u64 {
+    let letters: u64 = model.parts.iter().map(|p| names(p) as u64 + 50).sum();
+    letters.saturating_mul(patterns.map(|g| g.len() as u64 + 1).sum())
+}
+
+/// The names in the views file that a model does not have.
+#[derive(Default)]
+struct Unknown {
+    morphs: BTreeSet<String>,
+    parts: BTreeSet<String>,
+}
+
+impl Unknown {
+    fn all(mut self) -> BTreeSet<String> {
+        self.morphs.append(&mut self.parts);
+        self.morphs
+    }
+}
+
+/// For each entry of `hidden` the parts it is about. The names are matched only once per run.
+struct Hides(Vec<Vec<bool>>);
+
+impl Hides {
+    fn new(model: &Model, views: &Views, budget: &mut Budget) -> Result<(Self, Unknown), String> {
+        let patterns = views.hidden.iter().flat_map(|h| &h.parts);
+        budget.spend(glob_visits(model, |p| p.mesh.len() + p.node.len(), patterns))?;
+        let mut unknown = Unknown::default();
+        let entry = |h: &config::Hidden| {
+            let mut found = vec![false; model.parts.len()];
+            for g in &h.parts {
+                let mut any = false;
+                for (p, found) in model.parts.iter().zip(&mut found) {
+                    let hit = config::glob(g, &p.node) || config::glob(g, &p.mesh);
+                    (*found, any) = (*found | hit, any | hit);
+                }
+                if !any {
+                    unknown.parts.insert(g.clone());
+                }
+            }
+            found
+        };
+        let hides = Self(views.hidden.iter().map(entry).collect());
+        let known: BTreeSet<&str> = model.parts.iter().flat_map(|p| &p.morphs).map(|m| &*m.name).collect();
+        let own = views.views.iter().flat_map(|v| &v.morphs).map(|(name, _)| name);
+        let named = views.morphs.iter().map(|(name, _)| name).chain(own);
+        unknown.morphs = named.filter(|n| !known.contains(n.as_str())).cloned().collect();
+        Ok((hides, unknown))
+    }
+
+    /// Whether each part is hidden at this yaw.
+    fn at(&self, model: &Model, views: &Views, yaw: f64) -> Vec<bool> {
+        let mut out = vec![false; model.parts.len()];
+        for (_, parts) in views.hidden.iter().zip(&self.0).filter(|(h, _)| h.at(yaw)) {
+            out.iter_mut().zip(parts).for_each(|(o, p)| *o |= p);
+        }
+        out
+    }
+}
+
+type Weights<'a> = BTreeMap<&'a str, f64>;
+
+/// The morph weights at this yaw. `own` goes before the tables.
+fn weights<'a>(views: &'a Views, yaw: f64, own: &'a [(String, f64)]) -> Weights<'a> {
+    let table = views.morphs.iter().map(|(name, curve)| (name.as_str(), curve.at(yaw)));
+    table.chain(own.iter().map(|(name, w)| (name.as_str(), *w))).collect()
+}
+
 /// One part as it is drawn at a yaw.
 struct Fragment<'a> {
     verts: Cow<'a, [Vec3]>,
@@ -115,31 +191,27 @@ struct Fragment<'a> {
     label: Label,
 }
 
-/// The visible parts at this yaw with their morph weights. `own` goes before the tables.
-fn pose<'a>(model: &'a Model, labels: &[Label], views: &Views, yaw: f64, own: &[(String, f64)]) -> Vec<Fragment<'a>> {
-    let table = views.morphs.iter().map(|(name, curve)| (name.as_str(), curve.at(yaw)));
-    let mut weights: BTreeMap<&str, f64> = table.collect();
-    weights.extend(own.iter().map(|(name, w)| (name.as_str(), *w)));
-    let hidden: Vec<_> = views.hidden.iter().filter(|h| h.at(yaw)).flat_map(|h| &h.parts).collect();
-    let shown = |p: &glb::Part| !hidden.iter().any(|g| config::glob(g, &p.node) || config::glob(g, &p.mesh));
-    let parts = model.parts.iter().zip(labels).filter(|(p, _)| shown(p));
-    parts.map(|(p, &label)| Fragment { verts: p.posed(|name| weights.get(name).copied()), tris: &p.tris, label }).collect()
+/// The parts that are not hidden, with these morph weights.
+fn pose<'a>(model: &'a Model, labels: &[Label], hidden: &[bool], weights: &Weights) -> Vec<Fragment<'a>> {
+    let parts = model.parts.iter().zip(labels).zip(hidden).filter(|(_, hidden)| !**hidden);
+    let fragment = |((p, &label), _): ((&'a glb::Part, &Label), &bool)| {
+        Fragment { verts: p.posed(|name| weights.get(name).copied()), tris: &p.tris, label }
+    };
+    parts.map(fragment).collect()
 }
 
 /// A morph or part that no file has is a typing error, not a result.
-fn check_names(views: &Views, models: &[&Model]) -> Result<(), String> {
-    let parts = || models.iter().flat_map(|m| &m.parts);
-    let morphs: BTreeSet<&str> = parts().flat_map(|p| &p.morphs).map(|m| &*m.name).collect();
-    let own = views.views.iter().flat_map(|v| &v.morphs).map(|(name, _)| name);
-    if let Some(name) = views.morphs.iter().map(|(name, _)| name).chain(own).find(|n| !morphs.contains(n.as_str())) {
+fn check_names(model: &Unknown, reference: Option<&Unknown>) -> Result<(), String> {
+    let nowhere = |own: &BTreeSet<String>, other: Option<&BTreeSet<String>>| {
+        own.iter().find(|n| other.map_or(true, |o| o.contains(*n))).cloned()
+    };
+    if let Some(name) = nowhere(&model.morphs, reference.map(|r| &r.morphs)) {
         return Err(format!("no file has a morph target named '{name}'"));
     }
-    for g in views.hidden.iter().flat_map(|h| &h.parts) {
-        if !parts().any(|p| config::glob(g, &p.node) || config::glob(g, &p.mesh)) {
-            return Err(format!("'hidden': '{g}' matches no node or mesh name"));
-        }
+    match nowhere(&model.parts, reference.map(|r| &r.parts)) {
+        Some(g) => Err(format!("'hidden': '{g}' matches no node or mesh name")),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Centre and pixels per unit for a square image of `size` pixels.
@@ -154,11 +226,10 @@ fn fit(model: &Model, views: &Views, size: usize) -> (Vec3, f64) {
     }
 }
 
-/// What `pose` takes, in pixel visits: the vertices, the morphs, and the name patterns of `hidden`.
+/// What `pose` takes, in pixel visits: the vertices, the morphs, and the entries of `hidden`.
 fn pose_visits(model: &Model, views: &Views) -> u64 {
     let moved = |p: &glb::Part| p.verts.len() + p.morphs.iter().map(glb::Morph::len).sum::<usize>();
-    let patterns: usize = views.hidden.iter().map(|h| h.parts.len()).sum();
-    (model.parts.iter().map(moved).sum::<usize>() + model.parts.len() * patterns * 100) as u64
+    (model.parts.iter().map(moved).sum::<usize>() + model.parts.len() * (views.hidden.len() + 1)) as u64
 }
 
 fn visits(fragments: &[Fragment], cam: &Camera) -> Result<u64, String> {
@@ -476,10 +547,14 @@ pub fn compare(job: &Job) -> Result<Report, String> {
     let reference = job.reference.map(|b| glb::read(b).map_err(|e| format!("reference: {e}"))).transpose()?;
     let reference = reference.as_ref();
     let model = glb::read(job.model).map_err(|e| format!("model: {e}"))?;
-    let (ref_labels, ref_unmapped) =
-        reference.map(|r| label_parts(r, &views, "reference")).transpose()?.unwrap_or_default();
-    let (model_labels, model_unmapped) = label_parts(&model, &views, "model")?;
-    check_names(&views, &[&model].into_iter().chain(reference).collect::<Vec<_>>())?;
+    let mut budget = Budget::new(MAX_VISITS, TOO_MUCH_DRAWING);
+    let of_reference = reference.map(|r| label_parts(r, &views, "reference", &mut budget)).transpose()?;
+    let (ref_labels, ref_unmapped) = of_reference.unwrap_or_default();
+    let (model_labels, model_unmapped) = label_parts(&model, &views, "model", &mut budget)?;
+    let (model_hides, model_unknown) = Hides::new(&model, &views, &mut budget)?;
+    let of_reference = reference.map(|r| Hides::new(r, &views, &mut budget)).transpose()?;
+    let (ref_hides, ref_unknown) = of_reference.unzip();
+    check_names(&model_unknown, ref_unknown.as_ref())?;
     for (i, (name, _)) in views.regions.iter().enumerate() {
         // A pattern that matches nothing in the reference is a typing error, not a result.
         let label = i as Label + 1;
@@ -498,12 +573,14 @@ pub fn compare(job: &Job) -> Result<Report, String> {
         true => None,
         false => Some(measure_length(reference, &views)?),
     };
-    let mut budget = Budget::new(MAX_VISITS, TOO_MUCH_DRAWING);
     // Placing the models, and passes over the finished images for counts, contours and widths.
     let mut passes = (views.size * views.size * 16) as u64;
     passes += [&model].into_iter().chain(reference).map(|m| pose_visits(m, &views)).sum::<u64>();
-    let on_reference = |v: &View| reference.map(|r| pose(r, &ref_labels, &views, v.yaw, &v.morphs));
-    let on_model = |v: &View| pose(&model, &model_labels, &views, v.yaw, &v.morphs);
+    let posed = |model, labels, hides: &Hides, v: &View| {
+        pose(model, labels, &hides.at(model, &views, v.yaw), &weights(&views, v.yaw, &v.morphs))
+    };
+    let on_reference = |v: &View| reference.zip(ref_hides.as_ref()).map(|(r, hides)| posed(r, &ref_labels, hides, v));
+    let on_model = |v: &View| posed(&model, &model_labels, &model_hides, v);
     budget.spend(passes.saturating_mul(views.views.len() as u64))?;
     for v in &views.views {
         let (cam, _) = camera(v, &views, reference);
@@ -512,7 +589,7 @@ pub fn compare(job: &Job) -> Result<Report, String> {
             budget.spend(visits(&parts, &cam).map_err(|e| format!("reference: {e}"))?)?;
         }
     }
-    let jumps = views.sweep.as_ref().map(|s| sweep::run(&model, &views, s, &mut budget)).transpose()?;
+    let swept = views.sweep.as_ref().map(|s| sweep::run(&model, &model_hides, &views, s, &mut budget)).transpose()?;
 
     let mut shown = Map::new();
     let mut results = Vec::new();
@@ -545,13 +622,10 @@ pub fn compare(job: &Job) -> Result<Report, String> {
         got.json["clipped"] = json!(r.clipped || m.clipped);
         // What lies outside the image is not measured, so leaving it must not pass. An explicit
         // frame may cut the figure on purpose, but then it cuts the reference on the same side.
-        // A border outside of the clip window is not looked at.
+        // Nothing outside of the clip window is looked at.
         let left = match &window {
             None => m.clipped,
-            Some([x0, y0, x1, y1]) => {
-                let seen = [*x0 == 0, *x1 == views.size, *y0 == 0, *y1 == views.size];
-                (0..4).any(|side| seen[side] && m.crosses[side] && !r.crosses[side])
-            }
+            Some(window) => m.crossed(*window).iter().zip(r.crossed(*window)).any(|(m, r)| *m && !r),
         };
         if left {
             failed.push(json!({
@@ -565,9 +639,16 @@ pub fn compare(job: &Job) -> Result<Report, String> {
             images.push((v.name.clone(), overlay(&r, &m)));
         }
     }
-    if let (Some(jumps), Some(max)) = (&jumps, limits.max_jumps) {
-        if jumps.len() > max {
-            failed.push(json!({ "code": "compare_jumps", "severity": "error", "value": jumps.len(), "max": max }));
+    if let Some(swept) = &swept {
+        if let (Some([yaw, _]), None) = (swept.clipped.first(), views.frame) {
+            failed.push(json!({
+                "code": "compare_clipped", "sweep": yaw, "severity": "error",
+                "message": "the model leaves the image during the sweep, so jumps there are not seen; set a 'frame'",
+            }));
+        }
+        let found = swept.jumps.len();
+        if let Some(max) = limits.max_jumps.filter(|max| found > *max) {
+            failed.push(json!({ "code": "compare_jumps", "severity": "error", "value": found, "max": max }));
         }
     }
 
@@ -587,10 +668,13 @@ pub fn compare(job: &Job) -> Result<Report, String> {
         "unmeasured": verdict.unmeasured,
         "not_visible": verdict.not_visible,
         "unmapped": { "reference": ref_unmapped, "model": model_unmapped },
+        "not_found": { "reference": ref_unknown.map(Unknown::all).unwrap_or_default(), "model": model_unknown.all() },
     });
-    if let (Some(s), Some(jumps)) = (&views.sweep, jumps) {
+    if let (Some(s), Some(swept)) = (&views.sweep, swept) {
         let to = round4(s.from + s.step * s.steps as f64);
-        json["sweep"] = json!({ "from": s.from, "to": to, "step": s.step, "size": s.size, "jumps": jumps });
+        let (jumps, clipped) = (swept.jumps, swept.clipped);
+        json["sweep"] =
+            json!({ "from": s.from, "to": to, "step": s.step, "size": s.size, "jumps": jumps, "clipped": clipped });
     }
     Ok(Report { json, exit_code, overlays: images, labels })
 }

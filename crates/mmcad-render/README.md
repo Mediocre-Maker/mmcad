@@ -66,7 +66,7 @@ A drawing can take the place of the reference model: one label picture per view,
 
 - `ref` is a path relative to the views file. If every view has one, `--ref` is not needed, and `measure` must be a number.
 - `colors` lists the colours of each region, of the background (`empty`) and, if needed, of everything else (`other`). Fully transparent pixels are empty. A colour that is not listed is an error that names the first such pixel, so smoothed edges never count as a region by accident.
-- PNG files with a palette, grey or RGB pixels, with or without alpha, up to 8 bits per channel and not interlaced. Width and height must equal `size`.
+- PNG files with a palette, grey or RGB pixels, with or without alpha, up to 8 bits per channel and not interlaced. Width and height must equal `size`. Checksums are verified. A picture with millions of colours or with many empty compression blocks can take up to a minute, or 1 GB of memory, before it is refused.
 - A picture says nothing about what lies outside of it. If the drawing touches a border of the image, the model may cross that border.
 - `--labels DIR` writes the model itself in these colours, one PNG per view and never clipped. Use it to look at the regions, to make a reference from a model, or to feed your own measuring tools without rendering.
 
@@ -86,7 +86,8 @@ Some models switch or bend parts with the view angle, for example a nose line th
 - `views[].morphs` sets weights for one view and goes before the table. Morphs that are not named keep the weight stored in the file.
 - Names come from `extras.targetNames` of the mesh; without them a target is called `"0"`, `"1"`, ... The weight applies to every mesh with a target of that name.
 - `hidden[]` leaves out parts by node or mesh name from yaw `from` up to, but not including, `to`. The range may run through 0. Without a range the parts are never drawn.
-- Both apply to the model and to a reference `.glb`. A name that no file has is an error.
+- Both apply to the model and to a reference `.glb`. A name that no file has is an error. A name that only one of the two has is listed in the report under `not_found`, `model` or `reference`: a part that is gone from the model shows up there.
+- At most 1024 entries in `hidden`.
 
 ## Sweep
 
@@ -96,16 +97,25 @@ Some models switch or bend parts with the view angle, for example a nose line th
 
 A sweep turns the model alone and lists the steps at which the picture changes suddenly: a part that switches on, or a morph that jumps. It needs no reference, and `views` may be left out.
 
-Each step is compared with the one before, in a grid of 32 x 32 cells and by material. Turning moves every edge a little, so a cell normally changes about as much as in the three steps before and after. It is a jump if it changes more than three times their median plus `min`.
+There are three kinds of jumps:
+
+- **Parts that switch** (`hidden`). Each step in which a part comes or goes is drawn twice from the same camera, with the parts of before and of after. Nothing turns between the two images, so every pixel that differs belongs to the switch. It is a jump from `min_px` pixels on, however thin the part is, and also if it switches in every step.
+- **Morphs that jump.** The same two images, with the weight that the morph would have if it had gone on as before: at most three times as far as the median of the three steps before and after, and in the same direction. It is a jump if a cell changes by at least `min`. A weight that goes back and forth in every step is a jump in every step.
+- **Surfaces that come out at once while turning**, for example where two faces cross. Turning moves every edge a little, so a cell normally changes about as much as in the three steps before and after. It is a jump if it changes more than three times their median plus `min`. Surfaces that flicker in every step, such as two faces in the same place, look usual here and are not found.
+
+Images are compared by material, in a grid of 32 x 32 cells. A part without a material goes by its mesh or node name. A part that switches in front of the same material is not seen inside the outline, and neither is a line that is thinner than a pixel; raise `size` or use a `frame` for those.
 
 | Key | Meaning |
 |---|---|
 | `from`, `to`, `step` | Degrees of yaw, 4 to 3600 whole steps. Default 0, 360, 1. |
 | `pitch` | Default 0. |
-| `size` | Image size in pixels. Default 512. |
+| `size` | Image size in pixels. Default 512. Below 256 the cells are so small that turning alone can look like a jump. A sweep at 4096 takes about 1.5 GB of memory. |
 | `min` | Smallest change that counts, in percent of a cell. Default 25 per degree of `step`, within 10 to 60: that is how far turning alone can move an edge of a model that fills the image. Lower it to look for smaller changes; thin faces seen edge-on then show up too. |
+| `min_px` | Smallest change that counts when parts switch, in pixels of the whole image. Default `size` / 16, which is 32 at the default size: a line 1 pixel wide and 32 long. |
 
-`sweep.jumps` in the report gives for each jump `from`, `to`, the middle of the worst cell `px`, how much of it `changed` and what is `usual` there (percent), the number of `cells`, and the most frequent changes as `materials` `[before, after]`. Only changes of shape, visibility and material are seen, not of textures or vertex colours.
+`sweep.jumps` in the report gives for each jump `from`, `to`, the middle of the worst cell `px`, how much of it `changed` and what is `usual` there (percent), the number of `cells`, and the most frequent changes as `materials` `[before, after]`. `parts` and `morphs` name what has switched or jumped, up to 8 each; both are empty for a jump of the third kind. For the first two kinds `changed` leaves the turning out, and `usual` still has it. Only changes of shape, visibility and material are seen, not of textures or vertex colours.
+
+The image is that of `frame` if there is one, otherwise it fits the bounding sphere of the model with the morph weights stored in the file. Nothing outside of it is seen. `sweep.clipped` lists the yaw ranges `[first, last]` in which the model leaves the image. Without a `frame` that fails with `compare_clipped`; with one it is only reported, because a close-up cuts the model on purpose.
 
 ## Metrics
 
@@ -144,7 +154,7 @@ A part thinner than one pixel can fall between pixel centres and disappear. If t
 - `"max_jumps": n` next to `limits` fails the run if the sweep finds more than `n` jumps.
 - A limited metric that only one side shows is listed in `unmeasured` and fails. This includes `iou` and `area` of a region that is gone from the model, although the report shows them as 0.
 - If neither side shows it in a view, the view is listed in `not_visible` and does not fail, unless no view could measure that limit.
-- A model that reaches outside the image fails with `compare_clipped`. With `frame` or `camera`, cutting the figure is allowed on every side of the image where the reference is cut as well. A model that ends exactly at the border has not left the image. What lies completely outside the frame is not checked.
+- A model that reaches outside the image fails with `compare_clipped`. With `frame` or `camera`, cutting the figure is allowed on every side of the image where the reference is cut as well. With `clip`, only the part of each side that lies in the window counts, for both. A model that ends exactly at the border has not left the image, but that border is not a contour for it: if the reference ends just before the border, `outline_max` is large. What lies completely outside the frame is not checked.
 - Without `--limits` the numbers are only reported: apart from `compare_clipped`, the result is `ok` however different the models are.
 
 Exit codes: `0` passed, `1` usage or file error, `2` a limit failed or could not be measured.
@@ -158,7 +168,7 @@ Grey: same region. Blue: only the reference. Orange: only the model. Magenta: bo
 - Skinned meshes are placed by their joints at the pose stored in the file; animations are not played.
 - Surfaces are drawn opaque and two-sided; textures and transparency are ignored.
 - Per file, after expanding shared meshes: 2 million triangles, 4 million vertices, 100,000 parts, 16 million morph target vertices, 500,000 joints, 4 joint sets per vertex. The file may have 256 MiB, of which 32 MiB JSON.
-- One run may take 40 billion pixel visits. Placing the models (vertices, morph targets, name patterns of `hidden`) counts as well. The sum is worked out before anything is drawn, so a run that is too large fails early. It is enough for more than 500 views of a 250,000-triangle model and its reference at 1024 px, or for a sweep of 360 steps at 2048 px. A separate limit of the same size holds for boundaries between regions; 60 pairs of touching regions in 360 views stay below it.
+- One run may take 40 billion pixel visits. Placing the models (vertices, morph targets, entries of `hidden`) counts as well, and so do name patterns by their length and that of the names. The sum is worked out before anything is drawn, so a run that is too large fails early. It is enough for more than 500 views of a 250,000-triangle model and its reference at 1024 px, or for a sweep of 360 steps at 2048 px. A separate limit of the same size holds for boundaries between regions; 60 pairs of touching regions in 360 views stay below it.
 - Sparse vertex and joint indices, external buffers and compressed meshes are refused.
 
 ## Tests

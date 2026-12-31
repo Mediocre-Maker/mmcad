@@ -287,13 +287,128 @@ fn jumps_can_be_limited_and_need_no_reference() {
     assert_eq!((r["views"]["a"]["iou"]["figure"].as_f64(), r["sweep"]["jumps"].as_array().unwrap().len()), (Some(100.0), 2));
 }
 
-/// Picking and placing the parts is work too, even if they are small in the image.
+/// Every step of a flicker is a jump. There is no quiet step next to it to compare with.
 #[test]
-fn many_name_patterns_count_as_work() {
-    let model = glb(&[bar(2.0), cuboid("arm", [2.0, 0.0, 0.0], [2.1, 0.1, 0.1])]);
-    let hidden = |n: usize| json!([{ "parts": vec!["ar*"; n], "from": 0, "to": 10 }]);
-    let mut v = json!({ "hidden": hidden(100_000), "sweep": { "step": 0.1, "size": 16 } });
-    assert!(run(&model, None, &v, None).err().unwrap().contains("40 billion pixel visits"));
-    v["hidden"] = hidden(100);
-    run(&model, None, &v, None).unwrap();
+fn jumps_in_every_step_are_found() {
+    let patch = cuboid("patch", [-0.3, -1.1, 3.0], [0.3, 1.1, 3.4]);
+    let model = glb(&[bar(4.0), patch]);
+    let flicker = |at: &[f64], sweep: Value| {
+        let hidden: Vec<Value> = at.iter().map(|y| json!({ "parts": ["patch*"], "from": y, "to": y + 1.0 })).collect();
+        jumps(&model, &json!({ "sweep": sweep, "hidden": hidden }))
+    };
+    let found = flicker(&[20.0, 22.0], json!({}));
+    assert_eq!(steps(&found), [(19.0, 20.0), (20.0, 21.0), (21.0, 22.0), (22.0, 23.0)]);
+    assert_eq!((&found[0]["parts"], &found[0]["morphs"]), (&json!(["patch_node"]), &json!([])));
+    // From the side the patch shows only its edges, but it does so in every step of the circle.
+    let every: Vec<f64> = (0..180).map(|i| 2.0 * i as f64).collect();
+    assert_eq!(flicker(&every, json!({})).len(), 360);
+    // At the ends of a sweep there are fewer neighbours.
+    assert_eq!(flicker(&every, json!({ "from": 10, "to": 14 })).len(), 4);
+    let limit = Some(json!({ "max_jumps": 0 }));
+    let v = json!({ "sweep": {}, "hidden": [{ "parts": ["patch*"], "from": 20, "to": 21 }, { "parts": ["patch*"], "from": 22, "to": 23 }] });
+    assert_eq!(run(&model, None, &v, limit).unwrap().exit_code, 2);
+
+    let up = all([0.0, 0.0, 0.6], &TOP);
+    let model = morphed(&[bar(3.0)], &[("up", &up)], |_| {});
+    let saw = |from: usize, to: usize| {
+        let points: Vec<Value> = (from..to).flat_map(|i| [json!([i, i % 2]), json!([i, 1 - i % 2])]).collect();
+        jumps(&model, &json!({ "sweep": {}, "morphs": [{ "name": "up", "at": points }] }))
+    };
+    let found = saw(20, 30);
+    assert_eq!(steps(&found), (19..29).map(|i| (i as f64, i as f64 + 1.0)).collect::<Vec<_>>());
+    assert_eq!((&found[0]["parts"], &found[0]["morphs"]), (&json!([]), &json!(["up"])));
+    assert_eq!(saw(0, 360).len(), 360);
+}
+
+/// A part that shrinks to nothing in the step in which it is hidden: each of the two hides the other.
+#[test]
+fn a_switch_and_a_morph_in_the_same_step_are_seen() {
+    let flat = all([0.0, 0.0, -2.0], &TOP);
+    let model = morphed(&[bar(2.0), cuboid("base", [-1.0, -1.0, -1.0], [1.0, 1.0, 0.0])], &[("flat", &flat)], |_| {});
+    let both = json!({ "sweep": {}, "hidden": [{ "parts": ["bar*"], "from": 50, "to": 300 }],
+        "morphs": [{ "name": "flat", "at": [[50, 0], [50, 1], [300, 1], [300, 0]] }] });
+    let found = jumps(&model, &both);
+    assert_eq!(steps(&found), [(49.0, 50.0), (299.0, 300.0)]);
+    assert_eq!((&found[0]["parts"], &found[0]["morphs"]), (&json!(["bar_node"]), &json!(["flat"])));
+}
+
+/// Eyebrows and lines are thinner than a cell and may lie on the border between two of them.
+#[test]
+fn thin_parts_that_switch_are_found() {
+    let per_px = 24f64.sqrt() / (0.9 * 512.0);
+    let hidden = json!([{ "parts": ["line*"], "from": 20, "to": 340 }]);
+    for px in [1.0, 2.0, 4.0, 6.0, 8.0] {
+        for tilt in [0.0, 0.7] {
+            let w = px * per_px / 2.0;
+            let mut line = cuboid("line", [-w, -1.02, 2.0], [w, -1.0, 3.0]);
+            line.verts.iter_mut().for_each(|v| v[0] += (v[2] - 2.5) * tilt);
+            let model = glb(&[bar(4.0), line]);
+            let found = jumps(&model, &json!({ "sweep": {}, "hidden": hidden }));
+            assert_eq!(steps(&found), [(19.0, 20.0), (339.0, 340.0)], "{px} px, tilt {tilt}");
+        }
+    }
+    // What nobody can see is no jump, and `min_px` says how much that is.
+    let inside = glb(&[bar(4.0), cuboid("line", [-0.5, -0.5, 1.0], [0.5, 0.5, 2.0])]);
+    assert_eq!(jumps(&inside, &json!({ "sweep": { "min_px": 1 }, "hidden": hidden })), Vec::<Value>::new());
+    let model = glb(&[bar(4.0), cuboid("line", [-0.02, -1.02, 2.0], [0.02, -1.0, 3.0])]);
+    assert_eq!(jumps(&model, &json!({ "sweep": { "min_px": 2000 }, "hidden": hidden })), Vec::<Value>::new());
+    assert!(run(&model, None, &json!({ "sweep": { "min_px": 0 } }), None).err().unwrap().contains("at least 1"));
+}
+
+/// Parts without a material are told apart by their mesh.
+#[test]
+fn a_switch_of_unnamed_materials_is_seen() {
+    let model = glb_with(&[bar(4.0), cuboid("patch", [-0.3, -1.1, 3.0], [0.3, 1.1, 3.4])], |doc, _| {
+        doc["materials"].as_array_mut().unwrap().iter_mut().for_each(|m| *m = json!({}));
+    });
+    let v = json!({ "sweep": {}, "hidden": [{ "parts": ["patch*"], "from": 20, "to": 171 }] });
+    assert_eq!(steps(&jumps(&model, &v)), [(19.0, 20.0), (170.0, 171.0)]);
+}
+
+#[test]
+fn leaving_the_image_during_a_sweep_is_reported() {
+    let up = all([0.0, 0.0, 3.0], &TOP);
+    let model = morphed(&[bar(3.0)], &[("up", &up)], |_| {});
+    let mut v = json!({ "sweep": {}, "morphs": [{ "name": "up", "at": [[0, 0], [100, 1], [120, 1], [120, 1.6], [200, 1.6], [360, 0]] }] });
+    let r = run(&model, None, &v, Some(json!({ "max_jumps": 0 }))).unwrap();
+    assert_eq!((r.exit_code, &r.json["violations"][0]["code"]), (2, &json!("compare_clipped")));
+    let ranges = r.json["sweep"]["clipped"].as_array().unwrap();
+    assert!(ranges.len() == 1 && ranges[0][0].as_f64().unwrap() < 60.0 && ranges[0][1].as_f64().unwrap() > 300.0, "{ranges:?}");
+    // A frame may cut the model on purpose, so then it is only said.
+    v["frame"] = json!({ "center": [0, 0, 2], "height": 4 });
+    let r = run(&model, None, &v, None).unwrap();
+    assert_eq!((r.exit_code, r.json["sweep"]["clipped"].as_array().unwrap().is_empty()), (0, false));
+    v["frame"]["height"] = json!(40);
+    assert_eq!(run(&model, None, &v, None).unwrap().json["sweep"]["clipped"], json!([]));
+}
+
+/// A name that only the reference has is not an error, but it must not go unsaid.
+#[test]
+fn names_that_one_side_lacks_are_listed() {
+    let up = all([0.0, 0.0, 2.0], &TOP);
+    let full = morphed(&[bar(2.0), cuboid("ear", [1.0, -0.2, 0.5], [1.4, 0.2, 1.0])], &[("up", &up)], |_| {});
+    let bare = glb(&[bar(2.0)]);
+    let mut v = views(json!([{ "name": "a", "morphs": { "up": 0.5 } }]));
+    v["hidden"] = json!([{ "parts": ["ear*", "bar_m*"], "from": 90, "to": 180 }]);
+    let of = |model: &[u8], reference: &[u8]| run(model, Some(reference), &v, None).unwrap().json["not_found"].clone();
+    assert_eq!(of(&bare, &full), json!({ "reference": [], "model": ["ear*", "up"] }));
+    assert_eq!(of(&full, &bare), json!({ "reference": ["ear*", "up"], "model": [] }));
+    assert_eq!(of(&full, &full), json!({ "reference": [], "model": [] }));
+    assert!(run(&bare, Some(&bare), &v, None).is_err());
+}
+
+/// Long names and long patterns are work too.
+#[test]
+fn name_patterns_count_by_their_length() {
+    let shapes: Vec<Shape> = (0..40).map(|i| cuboid(&format!("{}{i}", "a".repeat(4000)), [0.0; 3], [1.0; 3])).collect();
+    let model = glb(&shapes);
+    let of = |letters: usize, count: usize| {
+        let pattern = format!("{}*", "*a".repeat(letters / 2));
+        let v = json!({ "size": 16, "sweep": { "size": 16 }, "hidden": [{ "parts": vec![pattern; count] }] });
+        run(&model, None, &v, None)
+    };
+    assert!(of(2000, 200).err().unwrap().contains("40 billion pixel visits"));
+    of(10, 20).unwrap();
+    let many: Vec<Value> = (0..1025).map(|_| json!({ "parts": ["a*"] })).collect();
+    assert!(run(&model, None, &json!({ "sweep": {}, "hidden": many }), None).err().unwrap().contains("at most 1024"));
 }

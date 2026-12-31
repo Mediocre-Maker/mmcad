@@ -171,7 +171,25 @@ pub fn png(kind: u8, depth: usize, w: usize, h: usize, chunks: &[(&[u8; 4], &[u8
         out.extend(body);
         out.extend([0; 4]);
     }
-    out
+    sealed(out)
+}
+
+/// Write the right checksum behind every chunk.
+#[allow(dead_code)]
+pub fn sealed(mut png: Vec<u8>) -> Vec<u8> {
+    let mut at = 8;
+    while let Some(len) = png.get(at..at + 4) {
+        let end = at + 8 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+        if end + 4 > png.len() {
+            break;
+        }
+        let crc = !png[at + 4..end].iter().fold(!0u32, |c, &v| {
+            (0..8).fold(c ^ v as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })
+        });
+        png[end..end + 4].copy_from_slice(&crc.to_be_bytes());
+        at = end + 4;
+    }
+    png
 }
 
 pub fn rgb_png(w: usize, h: usize, colour: impl Fn(usize, usize) -> [u8; 3]) -> Vec<u8> {

@@ -148,6 +148,22 @@ fn a_model_that_leaves_the_picture_fails() {
             assert_eq!(r.exit_code, if side == i { 0 } else { 2 }, "model leaves at {i}, drawing touches {side}");
         }
     }
+    // Only the part of a border that lies in the clip window counts, for the model and for the drawing.
+    // The arm leaves on the right between 1 and 2 above the feet, which is row 50 to 69.
+    let arm = glb(&[cuboid("body", [-1.0, 0.0, 0.0], [1.0, 1.0, 3.0]), cuboid("hat", [-1.0, 0.0, 3.0], [1.0, 1.0, 4.0]), cuboid("body", [0.0, 0.0, 1.0], [9.0, 1.0, 2.0])]);
+    let at_the_border = |rows: std::ops::Range<usize>| file(rgb_png(100, 100, move |x, y| if x > 95 && rows.contains(&y) { RED } else { drawn(x, y) }));
+    for (clip, rows, code) in [
+        ([0, 0, 100, 45], 0..0, 0),   // the arm is outside of the window
+        ([0, 0, 100, 60], 0..0, 2),   // it is inside
+        ([0, 0, 100, 80], 85..95, 2), // the drawing touches the same border, but outside of the window
+        ([0, 0, 100, 80], 55..60, 0),
+        ([0, 0, 90, 80], 0..0, 0), // the window does not reach the border
+    ] {
+        let mut views = drawn_views();
+        views["views"][0]["clip"] = json!(clip);
+        let r = job(&arm, None, &at_the_border(rows.clone()), &views, None).unwrap();
+        assert_eq!(r.exit_code, code, "{clip:?} {rows:?}");
+    }
 }
 
 #[test]
@@ -235,18 +251,25 @@ fn damaged_pictures_give_errors_and_never_panic() {
             let at = s as usize % bad.len().min(400);
             bad[at] = (s >> 32) as u8;
         }
-        let _ = read(&bad);
+        assert!(bad == good || read(&bad).is_err());
+        let _ = read(&sealed(bad));
     }
     // A changed pixel that is still a valid colour shows in the checksum only.
     let plain = rgb_png(100, 100, drawn);
     let at = plain.windows(3).position(|w| w == RED).unwrap();
     let mut bad = plain.clone();
     bad[at..at + 3].copy_from_slice(&BLUE);
-    assert!(read(&plain).is_ok() && read(&bad).err().unwrap().contains("damaged"));
+    assert!(read(&plain).is_ok() && read(&bad).err().unwrap().contains("checksum of a chunk"));
+    assert!(read(&sealed(bad)).err().unwrap().contains("pixel data is damaged"));
+    // Two colours of a palette that have changed places.
+    let red = good.windows(3).position(|w| w == RED).unwrap();
+    let mut swapped = good.clone();
+    swapped[red..red + 6].copy_from_slice(&[BLUE, RED].concat());
+    assert!(read(&swapped).err().unwrap().contains("checksum of a chunk"));
     let head = |at: usize, value: u8| {
         let mut bad = good.clone();
         bad[16 + at] = value;
-        read(&bad).err().unwrap()
+        read(&sealed(bad)).err().unwrap()
     };
     assert!(head(0, 1).contains("pixels; 1 to 4096"));
     assert!(head(3, 0).contains("pixels; 1 to 4096"));

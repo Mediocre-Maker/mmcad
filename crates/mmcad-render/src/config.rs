@@ -13,6 +13,7 @@ pub const FIGURE: &str = "figure";
 const EMPTY: &str = "empty";
 const MAX_VIEWS: usize = 512;
 const MAX_STEPS: f64 = 3600.0;
+const MAX_HIDDEN: usize = 1024;
 
 pub enum Measure {
     Height,
@@ -84,6 +85,8 @@ pub struct Sweep {
     pub size: usize,
     /// Smallest change that counts, in percent of a cell.
     pub min: f64,
+    /// Smallest change that counts when parts switch on or off, in pixels.
+    pub min_px: usize,
 }
 
 pub struct Views {
@@ -346,6 +349,9 @@ pub fn views(src: &str) -> Result<Views, String> {
         morphs.push((name, Curve(points)));
     }
     let mut hidden = Vec::new();
+    if array(o, "hidden", file)?.len() > MAX_HIDDEN {
+        return Err(format!("{file}: at most {MAX_HIDDEN} entries in 'hidden' are supported"));
+    }
     for (i, v) in array(o, "hidden", file)?.iter().enumerate() {
         let at = format!("hidden[{i}]");
         let h = object(v, &at, &["parts", "from", "to"])?;
@@ -360,7 +366,7 @@ pub fn views(src: &str) -> Result<Views, String> {
         None => None,
         Some(v) => {
             let at = "views file 'sweep'";
-            let s = object(v, at, &["from", "to", "step", "pitch", "size", "min"])?;
+            let s = object(v, at, &["from", "to", "step", "pitch", "size", "min", "min_px"])?;
             let get = |key: &str, default: f64| number(s, key, at).map(|n| n.unwrap_or(default));
             let (from, to, step) = (get("from", 0.0)?, get("to", 360.0)?, get("step", 1.0)?);
             // Turning by one degree moves an edge of a model that fills the image by up to a quarter
@@ -373,7 +379,12 @@ pub fn views(src: &str) -> Result<Views, String> {
             if !(min > 0.0 && min <= 100.0) {
                 return Err(format!("{at}: 'min' must be above 0 and at most 100 (percent of a cell)"));
             }
-            Some(Sweep { from, step, steps: steps as usize, pitch: get("pitch", 0.0)?, size: image_size(s, 512, at)?, min })
+            let size = image_size(s, 512, at)?;
+            let min_px = whole(s, "min_px", at)?.unwrap_or(size / 16);
+            if min_px == 0 {
+                return Err(format!("{at}: 'min_px' must be at least 1"));
+            }
+            Some(Sweep { from, step, steps: steps as usize, pitch: get("pitch", 0.0)?, size, min, min_px })
         }
     };
 

@@ -113,9 +113,10 @@ pub struct Canvas {
     pub labels: Vec<Label>,
     /// Part of the model lies outside the image.
     pub clipped: bool,
-    /// Borders the figure crosses: left, right, top, bottom. It does so when it covers a pixel of
-    /// the ring around the image; touching the border from inside is not enough.
-    pub crosses: [bool; 4],
+    /// Where the figure crosses the borders left, right, top and bottom: one entry per row or column.
+    /// It does so when it covers a pixel of the ring around the image; touching the border from
+    /// inside is not enough.
+    crosses: [Vec<bool>; 4],
     depth: Vec<f64>,
 }
 
@@ -139,16 +140,28 @@ fn owns_edge(a: Corner, b: Corner) -> bool {
 impl Canvas {
     pub fn new(size: usize) -> Self {
         let depth = vec![f64::INFINITY; size * size];
-        Self { size, labels: vec![0; size * size], clipped: false, crosses: [false; 4], depth }
+        Self { size, labels: vec![0; size * size], clipped: false, crosses: [0; 4].map(|_| vec![false; size]), depth }
     }
 
     /// A finished label image. A picture says nothing about what lies outside of it, so a figure
     /// that touches a border counts as crossing it.
     pub fn from_labels(size: usize, labels: Vec<Label>) -> Self {
-        let any = |at: &dyn Fn(usize) -> usize| (0..size).any(|i| labels[at(i)] != 0);
+        let along = |at: &dyn Fn(usize) -> usize| (0..size).map(|i| labels[at(i)] != 0).collect::<Vec<_>>();
         let last = size - 1;
-        let crosses = [any(&|i| i * size), any(&|i| i * size + last), any(&|i| i), any(&|i| last * size + i)];
-        Self { size, labels, clipped: crosses.contains(&true), crosses, depth: Vec::new() }
+        let crosses = [along(&|i| i * size), along(&|i| i * size + last), along(&|i| i), along(&|i| last * size + i)];
+        Self { size, clipped: crosses.iter().flatten().any(|c| *c), labels, crosses, depth: Vec::new() }
+    }
+
+    /// Without the depth, which only drawing needs and which takes most of the memory.
+    pub fn finished(self) -> Self {
+        Self { depth: Vec::new(), ..self }
+    }
+
+    /// Borders of the image that the figure crosses within this window: left, right, top, bottom.
+    pub fn crossed(&self, [x0, y0, x1, y1]: [usize; 4]) -> [bool; 4] {
+        let seen = [(x0 == 0, y0..y1), (x1 == self.size, y0..y1), (y0 == 0, x0..x1), (y1 == self.size, x0..x1)];
+        let mut sides = seen.into_iter().zip(&self.crosses);
+        [0; 4].map(|_| sides.next().is_some_and(|((at_border, part), crosses)| at_border && crosses[part].contains(&true)))
     }
 
     pub fn draw(&mut self, cam: &Camera, verts: &[Vec3], tris: &[[u32; 3]], label: Label) -> Result<(), String> {
@@ -190,11 +203,14 @@ impl Canvas {
                 continue;
             }
             if py < 0 || py == ring {
-                self.crosses[2 + usize::from(py == ring)] |= from < ring && to >= 0;
+                if from < ring && to >= 0 {
+                    let part = from.max(0) as usize..=to.min(ring - 1) as usize;
+                    self.crosses[2 + usize::from(py == ring)][part].fill(true);
+                }
                 continue;
             }
-            self.crosses[0] |= from < 0;
-            self.crosses[1] |= to == ring;
+            self.crosses[0][py as usize] |= from < 0;
+            self.crosses[1][py as usize] |= to == ring;
             let (from, to) = (from.max(0), to.min(ring - 1));
             for (w, (_, _, step, _)) in w.iter_mut().zip(&edges) {
                 *w += step * from;

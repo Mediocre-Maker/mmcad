@@ -55,13 +55,21 @@ fn print_text(json: &Value, bin: &str) {
             println!("    {pair}: mean={}% max={}% at {}", show(&g["mean"]), show(&g["max"]), show(&g["px"]));
         }
     }
+    let by = |j: &Value| {
+        let names = |key: &str| j[key].as_array().into_iter().flatten().map(show).collect::<Vec<_>>().join(", ");
+        let list = [("parts", names("parts")), ("morphs", names("morphs"))];
+        list.iter().filter(|(_, n)| !n.is_empty()).map(|(key, n)| format!(", {key}: {n}")).collect::<String>()
+    };
     if let Some(jumps) = json["sweep"]["jumps"].as_array() {
         println!("- sweep: {} jumps from {} to {} degrees", jumps.len(), json["sweep"]["from"], json["sweep"]["to"]);
         for j in jumps {
             println!(
-                "    {} -> {}: {}% of a cell at {} (usual {}%), {} cells, {}",
-                j["from"], j["to"], j["changed"], j["px"], j["usual"], j["cells"], j["materials"]
+                "    {} -> {}: {}% of a cell at {} (usual {}%), {} cells, {}{}",
+                j["from"], j["to"], j["changed"], j["px"], j["usual"], j["cells"], j["materials"], by(j)
             );
+        }
+        for range in json["sweep"]["clipped"].as_array().into_iter().flatten() {
+            println!("    the model leaves the image from {} to {} degrees", range[0], range[1]);
         }
     }
     for key in ["violations", "unmeasured", "waived", "unused_waivers", "not_visible"] {
@@ -73,6 +81,10 @@ fn print_text(json: &Value, bin: &str) {
         let names = json["unmapped"][side].as_array().map_or(&[][..], Vec::as_slice);
         if !names.is_empty() {
             println!("unmapped in {side} (region 'other'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
+        }
+        let names = json["not_found"][side].as_array().map_or(&[][..], Vec::as_slice);
+        if !names.is_empty() {
+            println!("not found in {side} ('hidden' or 'morphs'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
         }
     }
 }
