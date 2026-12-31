@@ -28,11 +28,16 @@ dependencies = [
 name = "mmcad-core"
 version = "0.4.1"
 dependencies = [
+ "mmcad-ir",
  "serde",
  "serde_json",
  "smallvec",
  "thiserror",
 ]
+
+[[package]]
+name = "mmcad-ir"
+version = "0.4.1"
 
 [[package]]
 name = "mmcad-lang"
@@ -54,6 +59,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmcad-mech"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-ir",
+ "mmcad-mesh",
+ "mmcad-model",
+ "mmcad-rig",
+]
+
+[[package]]
+name = "mmcad-mesh"
+version = "0.4.1"
+dependencies = [
+ "mmcad-ir",
+]
+
+[[package]]
+name = "mmcad-model"
+version = "0.4.1"
+dependencies = [
+ "mmcad-ir",
+]
+
+[[package]]
 name = "mmcad-render"
 version = "0.4.1"
 dependencies = [
@@ -61,6 +91,13 @@ dependencies = [
  "mmcad-lang",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mmcad-rig"
+version = "0.4.1"
+dependencies = [
+ "mmcad-ir",
 ]
 
 [[package]]

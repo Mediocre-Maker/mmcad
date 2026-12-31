@@ -18,6 +18,7 @@ pub mod dfm;
 pub mod export;
 pub mod import;
 pub mod invariants;
+pub mod ir;
 pub mod math;
 pub mod mesh;
 pub mod nature;

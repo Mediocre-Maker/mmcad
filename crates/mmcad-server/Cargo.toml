@@ -1,7 +1,7 @@
 [package]
 name = "mmcad-server"
-version = "0.4.1"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Zero-dependency headless multi-threaded HTTP microservice for mmcad 3D synthesis & runtime asset processing"

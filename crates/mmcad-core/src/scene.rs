@@ -449,6 +449,11 @@ impl Scene {
             .ok_or_else(|| SceneError::UnknownPart(name.to_string(), self.part_list_str()))
     }
 
+    /// Return the optional [`InstanceSpec`] metadata for a named scene part.
+    pub fn part_instance(&self, name: &str) -> Option<&InstanceSpec> {
+        self.parts.get(name).and_then(|entry| entry.instance.as_ref())
+    }
+
     pub fn push_undo(&mut self) {
         self.undo_stack.push(SceneSnapshot {
             parts: self.parts.clone(),

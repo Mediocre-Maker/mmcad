@@ -424,6 +424,13 @@ impl PolyMesh {
         }
     }
 
+    pub(crate) fn push_raw_face(&mut self, face: Face) {
+        if face.lineage >= self.next_lineage {
+            self.next_lineage = face.lineage.saturating_add(1);
+        }
+        self.faces.push(face);
+    }
+
     /// Return true if any face carries per-corner linear `COLOR_0` RGBA values.
     #[inline]
     pub fn has_vertex_colors(&self) -> bool {

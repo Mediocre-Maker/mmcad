@@ -1,0 +1,9 @@
+[package]
+name = "mmcad-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency pure-Rust shared mesh, material, socket, and scene-node IR for mmcad"
+
+[dependencies]

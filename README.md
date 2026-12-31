@@ -173,6 +173,7 @@ const png = await renderPng(`flange = box(4, 2, 0.4) | cut(cyl(0.5, 1))`, 512);
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Full agent integration guide:** [`AGENTS.md`](AGENTS.md)
+- **Monorepo crate boundaries & CLI/JSON contract:** [`docs/AGENT_CLI_CONTRACT.md`](docs/AGENT_CLI_CONTRACT.md)
 - **Constrained-decoding grammar:** [`grammar/mmcad_pipe.gbnf`](grammar/mmcad_pipe.gbnf) (`mmcad spec --gbnf`)
 
 ### Agent-First CLI (`mmcad`)

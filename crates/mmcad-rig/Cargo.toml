@@ -1,0 +1,10 @@
+[package]
+name = "mmcad-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in rigging and socket hierarchy extension crate for mmcad (excluded from default builds)"
+
+[dependencies]
+mmcad-ir = { path = "../mmcad-ir" }

@@ -456,6 +456,10 @@ fn cmd_version(args: &[String], bin: &str, as_json: bool) {
     for arg in args {
         match arg.as_str() {
             "--json" => {}
+            "-h" | "--help" if !as_json => {
+                print_help(bin);
+                return;
+            }
             other => exit_error(as_json, EXIT_ERROR, &format!("unknown argument '{other}' for version")),
         }
     }

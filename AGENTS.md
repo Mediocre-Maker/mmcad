@@ -76,6 +76,8 @@ query: section(part, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.0
 4. **Optional Visual Check for VLMs**: Render a 4-view (`Front / Right / Top / Iso`) studio preview via `--render preview.png` or `export(path="preview.png")` in ~4 ms with zero GPU, then inspect the image.
 5. **Safe Exploration**: Use `tx(action="checkpoint", tag="v1")` before risky boolean/bevel steps and `tx(action="rollback", tag="v1")` on error.
 
+> Monorepo crate boundaries, shared zero-dependency IR (`mmcad-ir`), and the agent CLI/JSON exit-code contract are documented in [`docs/AGENT_CLI_CONTRACT.md`](docs/AGENT_CLI_CONTRACT.md).
+
 ---
 
 ## 4. Zero-Syntax-Error Constrained Decoding (GBNF)

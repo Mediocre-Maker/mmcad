@@ -1,20 +1,26 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/mmcad-ir",
     "crates/mmcad-core",
     "crates/mmcad-lang",
     "crates/mmcad-cli",
     "crates/mmcad-mcp",
-    "crates/mmcad-server",
     "crates/mmcad-wasm",
+    "crates/mmcad-model",
+    "crates/mmcad-mesh",
+    "crates/mmcad-rig",
+    "crates/mmcad-mech",
     "crates/mmcad-render",
+    "crates/mmcad-server",
 ]
 default-members = [
+    "crates/mmcad-ir",
     "crates/mmcad-core",
     "crates/mmcad-lang",
     "crates/mmcad-cli",
     "crates/mmcad-mcp",
-    "crates/mmcad-render",
+    "crates/mmcad-wasm",
 ]
 
 [workspace.package]
