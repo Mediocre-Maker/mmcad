@@ -21,6 +21,8 @@ use std::ops::{Range, RangeInclusive};
 const GRID: usize = 32;
 /// A jump changes more than this many times what the neighbouring steps change.
 const FACTOR: u64 = 3;
+/// A morph that glides moves at most this many times as far as in the next steps on one side.
+const GLIDE: f64 = 1.5;
 /// At most this many names of parts or morphs in a jump.
 const NAMES: usize = 8;
 /// A morph that jumps by less than this part of its range is not worth a word if nothing shows.
@@ -61,14 +63,13 @@ fn median2(list: &mut [u32]) -> u64 {
 }
 
 /// The part of a morph's step that is no glide. A glide comes from before or goes on afterwards: it
-/// moves at most `FACTOR` times as far as the steps on that side do, and in the same direction. So
-/// neither the ends of a glide nor its turning point is a jump.
-fn sudden(step: f64, before: &mut [f64], after: &mut [f64]) -> f64 {
-    let rest = |near: &mut [f64]| {
-        near.sort_unstable_by(f64::total_cmp);
-        let n = near.len();
-        let glide = if n == 0 { 0.0 } else { FACTOR as f64 * 0.5 * (near[(n - 1) / 2] + near[n / 2]) };
-        step - glide.clamp(step.min(0.0), step.max(0.0))
+/// moves at most `GLIDE` times as far as each of the two nearest steps on that side, and in the same
+/// direction. So neither the ends of a glide nor its turning point is a jump. The factor is small, as
+/// one side is enough: what jumps by half and glides on for three steps moves three times as far.
+fn sudden(step: f64, before: [f64; 2], after: [f64; 2]) -> f64 {
+    let rest = |near: [f64; 2]| {
+        let [a, b] = near.map(|s| (GLIDE * s).clamp(step.min(0.0), step.max(0.0)));
+        step - if a.abs() < b.abs() { a } else { b }
     };
     let (a, b) = (rest(before), rest(after));
     if a.abs() < b.abs() { a } else { b }
@@ -183,9 +184,10 @@ pub fn run(model: &Model, hides: &Hides, views: &Views, sweep: &Sweep, budget: &
         let at: Vec<f64> = (0..=steps).map(|k| curve.at(turned(k))).collect();
         let range = at.iter().copied().fold(f64::MIN, f64::max) - at.iter().copied().fold(f64::MAX, f64::min);
         for (k, sprung) in sprung.iter_mut().enumerate() {
-            let step = |j: usize| at[j + 1] - at[j];
-            let side = |distances| around(k, distances, steps, closed).into_iter().map(step).collect::<Vec<_>>();
-            let by = sudden(step(k), &mut side(-REACH..=-1), &mut side(1..=REACH));
+            // The curve is known outside of the sweep as well.
+            let near = [-2.0, -1.0, 0.0, 1.0, 2.0, 3.0].map(|d| curve.at(turned(k) + d * sweep.step));
+            let step = |j: usize| near[j + 1] - near[j];
+            let by = sudden(step(2), [step(0), step(1)], [step(3), step(4)]);
             if by.abs() > 1e-9 {
                 sprung.push((name, at[k + 1] - by, by.abs() / range));
             }

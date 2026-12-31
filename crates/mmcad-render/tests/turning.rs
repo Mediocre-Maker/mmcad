@@ -376,6 +376,35 @@ fn thin_parts_that_a_morph_changes_are_found() {
         // It jumps to the side by 30 pixels.
         assert_eq!(with(&model(px, long, [30.0 * per_px, 0.0, 0.0]), &once), [(19.0, 20.0), (339.0, 340.0)], "{px} x {long} moves");
     }
+    // A glide that goes on after the jump, or leads to it, does not hide it. One or two steps are no
+    // glide yet, so they may be listed as well.
+    let morph_jumps = |model: &[u8], at: Vec<Value>| {
+        let mut found = jumps(model, &json!({ "sweep": {}, "morphs": [{ "name": "fold", "at": at }] }));
+        found.retain(|j| j["morphs"] == json!(["fold"]));
+        steps(&found)
+    };
+    for (px, long, far) in [(4.0, 94.0, 30.0), (1.0, 94.0, 100.0), (2.0, 180.0, 60.0)] {
+        let model = model(px, long, [far * per_px, 0.0, 0.0]);
+        for (jump, glide) in [(0.8, 1), (0.6, 2), (0.5, 2), (0.5, 3), (0.4, 4), (0.3, 7), (0.5, 10), (0.7, 20)] {
+            let slow = |i: usize| (1.0 - jump) * i as f64 / glide as f64;
+            let end = 20 + glide;
+            let mut after = vec![json!([20, 0])];
+            after.extend((0..=glide).map(|i| json!([20 + i, jump + slow(i)])));
+            let mut before: Vec<Value> = (0..=glide).map(|i| json!([20 + i, slow(i)])).collect();
+            before.push(json!([end + 1, 1]));
+            for (mut at, from) in [(after, 19.0), (before, end as f64)] {
+                at.extend([json!([200, 1]), json!([260, 0])]);
+                let mut found = morph_jumps(&model, at);
+                if glide < 3 {
+                    found.retain(|j| j.0 == from);
+                }
+                assert_eq!(found, [(from, from + 1.0)], "{px} x {long}, {far} px: {jump}, {glide} steps");
+            }
+        }
+        // It stops on the way.
+        let at = [[20.0, 0.0], [21.0, 0.3], [22.0, 0.3], [23.0, 0.5], [24.0, 0.8], [25.0, 1.0], [200.0, 1.0], [260.0, 0.0]];
+        assert!(morph_jumps(&model, at.iter().map(|p| json!(p)).collect()).contains(&(20.0, 21.0)), "{px} x {long}");
+    }
     // In every step, and seen from the front all the time.
     let saw: Vec<Value> = (0..=40).map(|i| json!([i, i % 2])).collect();
     let v = json!({ "sweep": { "from": 0, "to": 40 }, "morphs": [{ "name": "fold", "at": saw }] });
@@ -405,6 +434,20 @@ fn gliding_morphs_are_no_jumps() {
                 assert_eq!((&r["jumps"], &r["unseen"]), (&json!([]), &json!([])), "{by:?} {at}");
             }
         }
+    }
+}
+
+/// A sweep over a part of the circle knows what the morph does before and after it.
+#[test]
+fn a_sweep_may_start_and_end_in_a_glide() {
+    let whole = all([0.4, 0.0, 0.0], &[0, 1, 2, 3, 4, 5, 6, 7]);
+    let line = cuboid("line", [-0.01, -1.02, 2.0], [0.01, -1.0, 3.0]);
+    let model = morphed(&[line, bar(4.0)], &[("glide", &whole)], |_| {});
+    let at = json!([[0, 1], [22, 0], [22, 1], [42, 1], [42, 0], [64, 1]]);
+    for (from, to, expected) in [(20, 44, vec![(21.0, 22.0), (41.0, 42.0)]), (22, 41, vec![]), (5, 21, vec![]), (18, 22, vec![(21.0, 22.0)])] {
+        let v = json!({ "sweep": { "from": from, "to": to }, "morphs": [{ "name": "glide", "at": at }] });
+        let r = run(&model, None, &v, None).unwrap().json["sweep"].clone();
+        assert_eq!((steps(r["jumps"].as_array().unwrap()), &r["unseen"]), (expected, &json!([])), "{from} to {to}");
     }
 }
 

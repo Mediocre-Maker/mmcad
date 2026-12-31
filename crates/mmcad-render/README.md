@@ -100,7 +100,7 @@ A sweep turns the model alone and lists the steps at which the picture changes s
 There are three kinds of jumps:
 
 - **Parts that switch** (`hidden`). Each step in which a part comes or goes is drawn twice from the same camera, with the parts of before and of after. Nothing turns between the two images, so every pixel that differs belongs to the switch. It is a jump from `min_px` pixels on, however thin the part is, and also if it switches in every step.
-- **Morphs that jump.** The same two images, with the weight that the morph would have if it had only glided: at most three times as far as the median of the three steps before, or of the three steps after, and in the same direction. So a glide may start, end and turn back. It is a jump from `min_px` pixels on, not counting what an edge explains that moves by one pixel, or if a cell changes by at least `min`. Thin lines that fold away are found, and a weight that goes back and forth in every step is a jump in every step.
+- **Morphs that jump.** The same two images, with the weight that the morph would have if it had only glided: at most 1.5 times as far as in each of the two steps before, or in each of the two steps after, and in the same direction. So a glide may start, end and turn back, but a jump that a glide leads to or that glides on afterwards is found. It is a jump from `min_px` pixels on, not counting what an edge explains that moves by one pixel, or if a cell changes by at least `min`. Thin lines that fold away are found, and a weight that goes back and forth in every step is a jump in every step.
 - **Surfaces that come out at once while turning**, for example where two faces cross. Turning moves every edge a little, so a cell normally changes about as much as in the three steps before and after. It is a jump if it changes more than three times their median plus `min`. Surfaces that flicker in every step, such as two faces in the same place, look usual here and are not found.
 
 Images are compared by material, in a grid of 32 x 32 cells. A part without a material goes by its mesh or node name. A part that switches in front of the same material is not seen inside the outline, and neither is a line that is thinner than a pixel; raise `size` or use a `frame` for the latter. Such steps are listed in `sweep.unseen`, so no jumps does not mean that nothing has switched. What comes and goes between two steps is neither found nor listed; use a smaller `step`.
@@ -109,7 +109,7 @@ Images are compared by material, in a grid of 32 x 32 cells. A part without a ma
 |---|---|
 | `from`, `to`, `step` | Degrees of yaw, 4 to 3600 whole steps. Default 0, 360, 1. |
 | `pitch` | Default 0. |
-| `size` | Image size in pixels. Default 512. Below 256 the cells are so small that turning alone can look like a jump. A sweep at 4096 takes up to 1.7 GB of memory. |
+| `size` | Image size in pixels. Default 512. Below 256 the cells are so small that turning alone can look like a jump. A sweep at 4096 takes up to 1.8 GB of memory. |
 | `min` | Smallest change that counts, in percent of a cell. Default 25 per degree of `step`, within 10 to 60: that is how far turning alone can move an edge of a model that fills the image. Lower it to look for smaller changes; thin faces seen edge-on then show up too. |
 | `min_px` | Smallest change that counts when parts switch or morphs jump, in pixels of the whole image. Default `size` / 16, which is 32 at the default size: a line 1 pixel wide and 32 long. |
 
