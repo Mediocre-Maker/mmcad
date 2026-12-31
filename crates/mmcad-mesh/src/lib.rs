@@ -1,14 +1,64 @@
-//! Opt-in mesh conditioning extension boundary for `mmcad`.
+//! Opt-in pure-Rust mesh conditioning extension crate and CLI for `mmcad`.
 //!
 //! Strictly excluded from default `mmcad`, `mmcad-mcp`, and `mmcad-wasm` builds.
-//! Depends exclusively on the zero-dependency `mmcad-ir` crate.
+//! Depends exclusively on the zero-dependency `mmcad-ir` crate (`0` external crates).
+//!
+//! Deferred follow-up scope (explicitly out of scope for this module version):
+//! - `#31`: `mmcad-mesh compare` post-conditioning assembly fidelity gate & motion clearance
+//! - `#33`: pose-invariant morph targets / skinned step-back LOD bundles
+//! - `#38`: pre-unwrap occluded-face culling / `+Y` tangent verification
+//! - `#41`: alpha-cutout cards / far-LOD brightness matching / `--merge-atlas` / joint-safe LOD seams
+
+pub mod acd;
+pub mod bvh;
+pub mod cli;
+pub mod decimate;
+pub mod hull;
+pub mod io;
+pub mod json;
+pub mod lod;
+pub mod math;
+pub mod repair;
+pub mod smooth;
+pub mod topology;
+
+pub use acd::{
+    decompose_convex, embed_colliders_in_scene, flatten_scene_to_mesh, hulls_to_scene, AcdConfig,
+    AcdReport, HullPiece,
+};
+pub use bvh::{point_triangle_dist_sq, symmetric_surface_error, TriBvh};
+pub use decimate::{decimate_mesh, decimate_scene, DecimateConfig, DecimatePass, DecimateReport};
+pub use hull::{convex_hull_points, downsample_convex_hull};
+pub use io::{
+    check_output_path_collisions, read_glb_scene, read_obj_scene, read_scene_bytes,
+    read_scene_file, read_stl_mesh, write_glb_scene, write_obj_scene, write_scene_bytes,
+    write_scene_file, write_stl_ascii_mesh, write_stl_binary_mesh, MeshFormat,
+    MAX_MESH_FACES, MAX_MESH_IMPORT_BYTES,
+};
+pub use lod::{generate_lods, generate_scene_lods, LodChainReport, LodConfig, LodLevel, LodTargetSpec};
+pub use math::{mesh_content_hash, scene_content_hash, sha256_bytes, sha256_hex, Aabb, SymMat4, Vec3};
+pub use repair::{repair_mesh, repair_scene, RepairConfig, RepairPass, RepairReport};
+pub use smooth::{auto_smooth_mesh, auto_smooth_scene, AutoSmoothConfig, AutoSmoothPass, AutoSmoothReport};
+pub use topology::{
+    analyze_manifold, check_convexity, compact_vertices, extract_submesh, split_connected_shells,
+    triangulate_ir_mesh, ConvexityReport, ManifoldDiagnostics,
+};
 
 use mmcad_ir::{ExtensionDescriptor, IrMesh, IrScene, MeshPass, ScenePass};
 
 pub const DESCRIPTOR: ExtensionDescriptor = ExtensionDescriptor {
     crate_name: "mmcad-mesh",
     domain: "mesh-conditioning",
-    capabilities: &["triangle-budget-check", "normal-presence-audit"],
+    capabilities: &[
+        "triangle-budget-check",
+        "normal-presence-audit",
+        "qem-decimate",
+        "auto-smooth",
+        "half-edge-manifold-repair",
+        "deterministic-lod-chain",
+        "convex-hull",
+        "approximate-convex-decomposition",
+    ],
 };
 
 /// Budget constraints checked by [`ConditioningAuditPass`].

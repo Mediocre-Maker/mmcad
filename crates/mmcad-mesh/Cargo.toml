@@ -6,5 +6,9 @@ license.workspace = true
 repository.workspace = true
 description = "Opt-in mesh conditioning extension crate for mmcad (excluded from default builds)"
 
+[[bin]]
+name = "mmcad-mesh"
+path = "src/main.rs"
+
 [dependencies]
 mmcad-ir = { path = "../mmcad-ir" }
