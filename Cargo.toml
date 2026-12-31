@@ -7,12 +7,14 @@ members = [
     "crates/mmcad-mcp",
     "crates/mmcad-server",
     "crates/mmcad-wasm",
+    "crates/mmcad-render",
 ]
 default-members = [
     "crates/mmcad-core",
     "crates/mmcad-lang",
     "crates/mmcad-cli",
     "crates/mmcad-mcp",
+    "crates/mmcad-render",
 ]
 
 [workspace.package]

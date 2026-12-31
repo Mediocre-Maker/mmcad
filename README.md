@@ -197,6 +197,17 @@ mmcad spec --json && mmcad version --json                                    # l
 
 Under `--json`, `mmcad` always emits **exactly one valid JSON object to `stdout`**—including on exit codes `1` and `2` (with `"ok": false`, `"exit_code": 1|2`, `"error"`, and structured `"violations"` / `"dfm"` fields). All existing `mmcad` commands remain supported on the shared binary.
 
+#### Opt-in: `mmcad compare`
+
+Compares a `.glb` with a reference `.glb` as region maps from several orthographic cameras, and reports outline, region-boundary and width errors per view, with limits and waivers (exit `2` on failure). It is a cargo feature that is off by default, so default binaries and the npm package do not contain it:
+
+```bash
+cargo build --release -p mmcad-cli --features compare
+mmcad compare model.glb --ref ref.glb --views views.json --limits limits.json --overlay out --json
+```
+
+File formats and metrics: [`crates/mmcad-render/README.md`](crates/mmcad-render/README.md).
+
 ### MCP Server Setup (`mmcad-mcp`)
 
 Add the compiled native `mmcad-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:

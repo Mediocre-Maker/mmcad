@@ -20,6 +20,7 @@ version = "0.4.1"
 dependencies = [
  "mmcad-core",
  "mmcad-lang",
+ "mmcad-render",
  "serde_json",
 ]
 
@@ -53,6 +54,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmcad-render"
+version = "0.4.1"
+dependencies = [
+ "mmcad-core",
+ "mmcad-lang",
+ "serde_json",
+]
+
+[[package]]
 name = "mmcad-server"
 version = "0.4.1"
 dependencies = [
@@ -67,6 +77,7 @@ version = "0.4.1"
 dependencies = [
  "mmcad-core",
  "mmcad-lang",
+ "mmcad-render",
  "serde_json",
 ]
 

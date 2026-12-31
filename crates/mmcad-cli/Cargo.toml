@@ -9,7 +9,16 @@ repository.workspace = true
 name = "mmcad"
 path = "src/mmcad.rs"
 
+[features]
+# `mmcad compare`. Off by default, so default binaries do not contain any of it.
+compare = ["dep:mmcad-render"]
+
+[[test]]
+name = "compare_cli"
+required-features = ["compare"]
+
 [dependencies]
 mmcad-core = { path = "../mmcad-core" }
 mmcad-lang = { path = "../mmcad-lang" }
+mmcad-render = { path = "../mmcad-render", optional = true }
 serde_json = "1.0"
