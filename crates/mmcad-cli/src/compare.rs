@@ -1,6 +1,6 @@
 //! `mmcad compare` (cargo feature `compare`, off by default).
 
-use super::{exit_error, split_long_flag, take_val, EXIT_ERROR, EXIT_OK};
+use super::{exit_error, out_println, split_long_flag, take_val, EXIT_ERROR, EXIT_OK};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process;
@@ -42,9 +42,9 @@ fn show(v: &Value) -> String {
 const MAX_UNSEEN: usize = 20;
 
 fn print_text(json: &Value, bin: &str) {
-    println!("{bin} compare: {}", if json["ok"] == true { "ok" } else { "FAILED" });
+    out_println!("{bin} compare: {}", if json["ok"] == true { "ok" } else { "FAILED" });
     for (name, v) in json["views"].as_object().into_iter().flatten() {
-        println!(
+        out_println!(
             "- {name}: iou={}% outline mean={}% max={}% at {} width={}% at height {}%{}",
             show(&v["iou"]["figure"]),
             show(&v["outline_mean"]),
@@ -55,7 +55,7 @@ fn print_text(json: &Value, bin: &str) {
             if v["clipped"] == true { " (clipped by the image)" } else { "" },
         );
         for (pair, g) in v["inner"].as_object().into_iter().flatten() {
-            println!("    {pair}: mean={}% max={}% at {}", show(&g["mean"]), show(&g["max"]), show(&g["px"]));
+            out_println!("    {pair}: mean={}% max={}% at {}", show(&g["mean"]), show(&g["max"]), show(&g["px"]));
         }
     }
     let by = |j: &Value| {
@@ -64,40 +64,40 @@ fn print_text(json: &Value, bin: &str) {
         list.iter().filter(|(_, n)| !n.is_empty()).map(|(key, n)| format!(", {key}: {n}")).collect::<String>()
     };
     if let Some(jumps) = json["sweep"]["jumps"].as_array() {
-        println!("- sweep: {} jumps from {} to {} degrees", jumps.len(), json["sweep"]["from"], json["sweep"]["to"]);
+        out_println!("- sweep: {} jumps from {} to {} degrees", jumps.len(), json["sweep"]["from"], json["sweep"]["to"]);
         for j in jumps {
-            println!(
+            out_println!(
                 "    {} -> {}: {}% of a cell at {} (usual {}%), {} cells, {}{}",
                 j["from"], j["to"], j["changed"], j["px"], j["usual"], j["cells"], j["materials"], by(j)
             );
         }
         let unseen = json["sweep"]["unseen"].as_array().map_or(&[][..], Vec::as_slice);
         if !unseen.is_empty() {
-            println!("    not visible in the image, steps in which a part switches or a morph jumps: {}", unseen.len());
+            out_println!("    not visible in the image, steps in which a part switches or a morph jumps: {}", unseen.len());
         }
         for j in unseen.iter().take(MAX_UNSEEN) {
-            println!("        {} -> {}{}", j["from"], j["to"], by(j));
+            out_println!("        {} -> {}{}", j["from"], j["to"], by(j));
         }
         if unseen.len() > MAX_UNSEEN {
-            println!("        ... (all of them with --json)");
+            out_println!("        ... (all of them with --json)");
         }
         for range in json["sweep"]["clipped"].as_array().into_iter().flatten() {
-            println!("    the model leaves the image from {} to {} degrees", range[0], range[1]);
+            out_println!("    the model leaves the image from {} to {} degrees", range[0], range[1]);
         }
     }
     for key in ["violations", "unmeasured", "waived", "unused_waivers", "not_visible"] {
         for e in json[key].as_array().into_iter().flatten() {
-            println!("{key}: {e}");
+            out_println!("{key}: {e}");
         }
     }
     for side in ["reference", "model"] {
         let names = json["unmapped"][side].as_array().map_or(&[][..], Vec::as_slice);
         if !names.is_empty() {
-            println!("unmapped in {side} (region 'other'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
+            out_println!("unmapped in {side} (region 'other'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
         }
         let names = json["not_found"][side].as_array().map_or(&[][..], Vec::as_slice);
         if !names.is_empty() {
-            println!("not found in {side} ('hidden' or 'morphs'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
+            out_println!("not found in {side} ('hidden' or 'morphs'): {}", names.iter().map(show).collect::<Vec<_>>().join(", "));
         }
     }
 }
@@ -122,9 +122,9 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
             }
             "-h" | "--help" => {
                 if as_json {
-                    println!("{}", serde_json::to_string(&schema()).unwrap());
+                    out_println!("{}", serde_json::to_string(&schema()).unwrap());
                 } else {
-                    println!("USAGE:\n  {bin} {USAGE}");
+                    out_println!("USAGE:\n  {bin} {USAGE}");
                 }
                 return;
             }
@@ -196,7 +196,7 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
         report.json["labels"] = save(dir, &report.labels);
     }
     if as_json {
-        println!("{}", report.json);
+        out_println!("{}", report.json);
     } else {
         print_text(&report.json, bin);
     }

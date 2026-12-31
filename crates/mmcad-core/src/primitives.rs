@@ -305,9 +305,23 @@ pub fn make_revolve_ex(
     if !pts.iter().any(|&(r, _)| r > 1e-7) {
         return Err("revolve profile requires at least one point with positive radius".into());
     }
-    let closed_loop = crate::det_math::hypot(pts[0].0 - pts.last().unwrap().0, pts[0].1 - pts.last().unwrap().1) < 1e-7;
-    if closed_loop {
+    let raw_closed_loop =
+        crate::det_math::hypot(pts[0].0 - pts.last().unwrap().0, pts[0].1 - pts.last().unwrap().1)
+            < 1e-7;
+    let closed_loop = if raw_closed_loop {
         pts.pop();
+        true
+    } else if pts.len() >= 3 && pts.iter().all(|&(r, _)| r > 1e-7) {
+        let scale = crate::curves::poly_scale_2d(&pts);
+        let area = crate::curves::poly_area_2d(&pts);
+        let valid_annulus = area.abs() > (1e-8 * scale * scale).max(1e-14)
+            && !crate::curves::poly_has_self_intersection_2d(&pts, (1e-8 * scale).max(1e-12));
+        if !valid_annulus {
+            pts.insert(0, (0.0, pts[0].1));
+            let lz = pts.last().unwrap().1;
+            pts.push((0.0, lz));
+        }
+        valid_annulus
     } else {
         if pts[0].0 > 1e-7 {
             pts.insert(0, (0.0, pts[0].1));
@@ -316,7 +330,8 @@ pub fn make_revolve_ex(
             let lz = pts.last().unwrap().1;
             pts.push((0.0, lz));
         }
-    }
+        false
+    };
 
     let use_pleats = pleats > 0 && depth.abs() > 0.0;
     let mut m = PolyMesh::new();
@@ -611,7 +626,68 @@ fn resample_closed_2d(pts_raw: &[(f64, f64)], n: usize) -> Result<Vec<(f64, f64)
     Ok(sampled)
 }
 
+fn rotate_ring_to_angle_zero(pts: &mut [(f64, f64)]) {
+    let n = pts.len();
+    if n == 0 {
+        return;
+    }
+    let (mut cx, mut cy) = (0.0, 0.0);
+    for &(x, y) in pts.iter() {
+        cx += x;
+        cy += y;
+    }
+    cx /= n as f64;
+    cy /= n as f64;
+    let mut best_i = 0usize;
+    let mut best_ang = f64::INFINITY;
+    for (i, &(x, y)) in pts.iter().enumerate() {
+        let ang = crate::det_math::atan2(y - cy, x - cx).abs();
+        if ang < best_ang {
+            best_ang = ang;
+            best_i = i;
+        }
+    }
+    pts.rotate_left(best_i);
+}
+
+fn clean_loft_poly_2d(pts_raw: &[(f64, f64)]) -> Result<Vec<(f64, f64)>, String> {
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(pts_raw.len());
+    for &(x, y) in pts_raw {
+        if let Some(&(px, py)) = pts.last() {
+            if crate::det_math::hypot(x - px, y - py) <= 1e-9 {
+                continue;
+            }
+        }
+        pts.push((x, y));
+    }
+    while pts.len() >= 2 {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if crate::det_math::hypot(last.0 - first.0, last.1 - first.1) <= 1e-9 {
+            pts.pop();
+        } else {
+            break;
+        }
+    }
+    if pts.len() < 3 {
+        return Err("loft profile requires at least 3 2D points".into());
+    }
+    let scale = crate::curves::poly_scale_2d(&pts);
+    let area = crate::curves::poly_area_2d(&pts);
+    if !area.is_finite() || area.abs() <= (1e-11 * scale * scale).max(1e-15) {
+        return Err("loft profile is degenerate (zero area)".into());
+    }
+    if area < 0.0 {
+        pts.reverse();
+    }
+    if crate::curves::poly_has_self_intersection_2d(&pts, (1e-8 * scale).max(1e-12)) {
+        return Err("loft profile self-intersects".into());
+    }
+    Ok(pts)
+}
+
 /// Watertight loft interpolating arbitrary 2D cross-section polygons across elevations `(z, poly_2d)`.
+/// Automatically pins sharp profile corners so polygon corners are never rounded off during resampling.
 pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -> Result<PolyMesh, String> {
     if sections.len() < 2 {
         return Err("loft requires at least 2 (z, profile) sections".into());
@@ -621,7 +697,6 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
             return Err("loft sections must have finite coordinates".into());
         }
     }
-    let segs = segs.clamp(8, 128);
     let mut ordered = sections.to_vec();
     for i in 1..ordered.len() {
         let mut j = i;
@@ -634,19 +709,114 @@ pub fn make_loft(sections: &[(f64, Vec<(f64, f64)>)], segs: usize, op_id: u32) -
         }
     }
 
+    let mut clean_secs: Vec<(f64, Vec<(f64, f64)>)> = Vec::with_capacity(ordered.len());
+    let mut corners_per_sec: Vec<Vec<usize>> = Vec::with_capacity(ordered.len());
+    for (z, prof) in ordered {
+        let pts = clean_loft_poly_2d(&prof)?;
+        let corners = crate::curves::detect_sharp_corners_2d(&pts, 25.0);
+        clean_secs.push((z, pts));
+        corners_per_sec.push(corners);
+    }
+
+    let max_k = corners_per_sec.iter().map(Vec::len).max().unwrap_or(0);
+    let eff_segs = segs.clamp(8, 128).max(max_k);
+    let all_same_sharp = max_k > 0 && corners_per_sec.iter().all(|c| c.len() == max_k);
+
+    let mut sampled_rings: Vec<Vec<(f64, f64)>> = Vec::with_capacity(clean_secs.len());
+    if max_k == 0 {
+        for (_, pts) in &clean_secs {
+            sampled_rings.push(resample_closed_2d(pts, eff_segs)?);
+        }
+    } else if all_same_sharp {
+        let k = max_k;
+        {
+            let pts0 = &clean_secs[0].1;
+            let (mut cx, mut cy) = (0.0, 0.0);
+            for &(x, y) in pts0 {
+                cx += x;
+                cy += y;
+            }
+            cx /= pts0.len() as f64;
+            cy /= pts0.len() as f64;
+            let mut best_c = 0usize;
+            let mut best_ang = f64::INFINITY;
+            for (ci, &vi) in corners_per_sec[0].iter().enumerate() {
+                let ang = crate::det_math::atan2(pts0[vi].1 - cy, pts0[vi].0 - cx).abs();
+                if ang < best_ang {
+                    best_ang = ang;
+                    best_c = ci;
+                }
+            }
+            corners_per_sec[0].rotate_left(best_c);
+        }
+        for s in 1..clean_secs.len() {
+            let prev_pts = &clean_secs[s - 1].1;
+            let prev_c = &corners_per_sec[s - 1];
+            let curr_pts = &clean_secs[s].1;
+            let curr_c = &corners_per_sec[s];
+            let mut best_shift = 0usize;
+            let mut best_cost = f64::INFINITY;
+            for shift in 0..k {
+                let mut cost = 0.0;
+                for c in 0..k {
+                    let a = prev_pts[prev_c[c]];
+                    let b = curr_pts[curr_c[(c + shift) % k]];
+                    let dx = a.0 - b.0;
+                    let dy = a.1 - b.1;
+                    cost += dx * dx + dy * dy;
+                }
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_shift = shift;
+                }
+            }
+            corners_per_sec[s].rotate_left(best_shift);
+        }
+        let mut mean_fracs = vec![0.0; k];
+        for (s, (_, pts)) in clean_secs.iter().enumerate() {
+            let (lens, total) = crate::curves::span_arc_lengths_2d(pts, &corners_per_sec[s]);
+            for c in 0..k {
+                mean_fracs[c] += lens[c] / total;
+            }
+        }
+        let span_segs = crate::curves::allocate_span_segs(&mean_fracs, eff_segs);
+        for (s, (_, pts)) in clean_secs.iter().enumerate() {
+            let (ring_pts, _) =
+                crate::curves::resample_spans_2d(pts, &corners_per_sec[s], &span_segs);
+            sampled_rings.push(ring_pts);
+        }
+    } else {
+        for (s, (_, pts)) in clean_secs.iter().enumerate() {
+            let mut ring_pts = if corners_per_sec[s].is_empty() {
+                resample_closed_2d(pts, eff_segs)?
+            } else {
+                let (lens, _) = crate::curves::span_arc_lengths_2d(pts, &corners_per_sec[s]);
+                let span_segs = crate::curves::allocate_span_segs(&lens, eff_segs);
+                crate::curves::resample_spans_2d(pts, &corners_per_sec[s], &span_segs).0
+            };
+            if s == 0 {
+                rotate_ring_to_angle_zero(&mut ring_pts);
+            } else {
+                let shift = crate::curves::best_cyclic_shift_2d(&sampled_rings[s - 1], &ring_pts);
+                ring_pts.rotate_left(shift);
+            }
+            sampled_rings.push(ring_pts);
+        }
+    }
+
     let mut m = PolyMesh::new();
-    let mut rings = Vec::with_capacity(ordered.len());
-    for (z, prof) in &ordered {
-        let resampled = resample_closed_2d(prof, segs)?;
-        let mut ring = Vec::with_capacity(segs);
-        for (x, y) in resampled {
+    let mut rings = Vec::with_capacity(clean_secs.len());
+    for ((z, _), ring_pts) in clean_secs.iter().zip(sampled_rings.into_iter()) {
+        let mut ring = Vec::with_capacity(ring_pts.len());
+        for (x, y) in ring_pts {
             ring.push(m.add_vert(Vec3::new(x, y, *z)));
         }
         rings.push(ring);
     }
+    let ring_len = rings[0].len();
     for s in 0..(rings.len() - 1) {
-        for i in 0..segs {
-            let j = (i + 1) % segs;
+        for i in 0..ring_len {
+            let j = (i + 1) % ring_len;
             m.add_face(
                 smallvec![rings[s][i], rings[s][j], rings[s + 1][j], rings[s + 1][i]],
                 op_id,

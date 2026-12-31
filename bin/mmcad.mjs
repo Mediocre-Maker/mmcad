@@ -14,6 +14,10 @@ const VERSION = "0.4.1";
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
 const CLI_COMMANDS = ["eval", "render", "draw", "spec", "mcp", "version"];
 
+process.stdout.on("error", (err) => {
+  if (err && err.code === "EPIPE") process.exit(0);
+});
+
 function exitCliError(code, msg, asJson) {
   process.stderr.write(`ERR: ${msg}\n`);
   if (asJson) {
@@ -223,7 +227,7 @@ async function main() {
   }
 
   if (cmd !== "eval" && cmd !== "render" && cmd !== "draw") {
-    exitCliError(2, `unknown subcommand '${cmd}'. Run 'mmcad --help'.`, asJson);
+    exitCliError(1, `unknown subcommand '${cmd}'. Run 'mmcad --help'.`, asJson);
   }
 
   let dialect = "pipe";
@@ -250,25 +254,25 @@ async function main() {
       dialect = args[++i];
     } else if (a === "--unit" || a === "-u") {
       cliUnit = args[++i];
-      if (!cliUnit) {
-        exitCliError(2, "--unit requires value (mm|cm|m|in)", asJson);
+      if (!cliUnit || cliUnit.startsWith("-")) {
+        exitCliError(1, "--unit requires value (mm|cm|m|in)", asJson);
       }
     } else if (a === "--print-check") {
       printCheckFlag = true;
     } else if (a === "--min-wall") {
       minWall = Number(args[++i]);
       if (!Number.isFinite(minWall) || minWall <= 0) {
-        exitCliError(2, "--min-wall must be a finite positive number (mm)", asJson);
+        exitCliError(1, "--min-wall must be a finite positive number (mm)", asJson);
       }
     } else if (a === "--max-overhang") {
       maxOverhang = Number(args[++i]);
       if (!Number.isFinite(maxOverhang) || maxOverhang <= 0 || maxOverhang >= 90) {
-        exitCliError(2, "--max-overhang must be between 0 and 90 degrees", asJson);
+        exitCliError(1, "--max-overhang must be between 0 and 90 degrees", asJson);
       }
     } else if (a === "--bed") {
       bedSpec = args[++i];
-      if (!bedSpec) {
-        exitCliError(2, "--bed requires WxDxH in mm", asJson);
+      if (!bedSpec || bedSpec.startsWith("-")) {
+        exitCliError(1, "--bed requires WxDxH in mm", asJson);
       }
     } else if (a === "--out" || a === "-o") {
       const p = args[++i];
@@ -316,6 +320,13 @@ async function main() {
     } else {
       inFile = a;
     }
+  }
+
+  if (cmd === "render" && !renderPath) {
+    exitCliError(1, "render requires --out <preview.png>", asJson);
+  }
+  if (cmd === "draw" && !drawPath) {
+    exitCliError(1, "draw requires --out <blueprint.svg>", asJson);
   }
 
   let src;
@@ -460,6 +471,26 @@ async function main() {
     obs.elapsed_ms = Number(ms.toFixed(2));
     obs.text = obs.text.replace("[0.00ms]", `[${ms.toFixed(2)}ms]`);
 
+    const partNames = Object.keys(obs.parts || {});
+    if ((strict || cmd === "render" || cmd === "draw") && partNames.length === 0) {
+      const msg = "evaluation produced 0 exported parts (parts=0)";
+      if (asJson) {
+        process.stdout.write(
+          JSON.stringify({
+            ...obs,
+            ok: false,
+            exit_code: 2,
+            error: msg,
+            violations: [{ severity: "error", code: "empty_export", message: msg }],
+          }) + "\n"
+        );
+      } else {
+        process.stdout.write(obs.text + "\n");
+        process.stderr.write(`ERR [empty_export]: ${msg}\n`);
+      }
+      process.exit(2);
+    }
+
     if (outPath) {
       const ext = extname(outPath).replace(/^\./, "").toLowerCase();
       const bytes = session.exportBytes(ext, { size: renderSize, scene: exportScene, view: renderView, quantize });
@@ -483,13 +514,35 @@ async function main() {
       dfmSummary = summary;
     }
 
+    const strictFail = strict && !obs.ok;
+    const dfmFail = Boolean(dfmReport && !dfmReport.pass);
+    const gateFail = strictFail || dfmFail;
+    const exitCode = gateFail ? 2 : 0;
     if (asJson) {
       if (dfmReport) {
+        const errMsg = dfmFail
+          ? (dfmReport.errors || []).map((e) => e.message).join("; ") || "DFM gate failed"
+          : strictFail
+          ? "strict evaluation failed"
+          : undefined;
         process.stdout.write(
-          JSON.stringify({ ...obs, ok: obs.ok && dfmReport.pass, print_check: dfmReport }) + "\n"
+          JSON.stringify({
+            ...obs,
+            ok: !gateFail,
+            exit_code: exitCode,
+            ...(errMsg ? { error: errMsg } : {}),
+            print_check: dfmReport,
+          }) + "\n"
         );
       } else {
-        process.stdout.write(JSON.stringify(obs) + "\n");
+        process.stdout.write(
+          JSON.stringify({
+            ...obs,
+            ok: !gateFail,
+            exit_code: exitCode,
+            ...(gateFail ? { error: "strict evaluation failed" } : {}),
+          }) + "\n"
+        );
       }
     } else {
       process.stdout.write(obs.text + "\n");
@@ -497,17 +550,14 @@ async function main() {
         process.stdout.write(dfmSummary + "\n");
       }
     }
-    if (strict && !obs.ok) {
-      process.exit(3);
-    }
-    if (dfmReport && !dfmReport.pass) {
-      process.exit(4);
+    if (exitCode !== 0) {
+      process.exit(exitCode);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const lower = msg.toLowerCase();
     const isAssert = lower.includes("assertion failed");
-    const isInv = isAssert || lower.includes("invariant violation on ");
+    const isInv = isAssert || lower.includes("invariant violation on ") || lower.includes("authoring trap [");
     const code = isInv ? 2 : 1;
     const at = isAssert ? parseAtCoords(msg) : null;
     if (asJson) {

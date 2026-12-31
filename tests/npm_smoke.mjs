@@ -617,6 +617,40 @@ assert wall_around_hole(box(20, 10, 4, z0=0) | cut(cyl(2, 12), tag="h"), "h") >=
     assert.ok(fifoRes.stderr.includes("ERR:"));
   }
 
+  // 2B unified 0/1/2 exit-code parity on bin/mmcad.mjs (JSON and human modes)
+  for (const badArgs of [
+    ["bogus_cmd", "--json"],
+    ["eval", "--min-wall", "-1", "--json"],
+    ["eval", "--max-overhang", "95", "--json"],
+    ["eval", "--unit", "--json"],
+    ["eval", "--bed", "--json"],
+    ["render", "--json"],
+    ["draw", "--json"],
+  ]) {
+    const r = await runCliAsync(badArgs, "");
+    assert.equal(r.code, 1, `expected exit 1 for ${JSON.stringify(badArgs)}, got ${r.code}: ${r.stdout} ${r.stderr}`);
+    const j = JSON.parse(r.stdout.trim());
+    assert.equal(j.ok, false);
+    assert.equal(j.exit_code, 1);
+  }
+  for (const [label, script, extraArgs] of [
+    ["strict_overlap", "p = array(box(2,2,2), count=2, step=(1,0,0), union=false)", []],
+    ["authoring_trap", "p = box(10,10,10) | color(255, 0, 0)", []],
+    ["empty_export", "_tmp = box(10,10,10)", []],
+    ["thin_wall_dfm", "p = box(10, 10, 0.3, z0=0)", ["--print-check"]],
+  ]) {
+    const rJson = await runCliAsync(["eval", "--strict", ...extraArgs, "--json"], script);
+    assert.equal(rJson.code, 2, `expected exit 2 (json) for ${label}, got ${rJson.code}: ${rJson.stdout} ${rJson.stderr}`);
+    const jj = JSON.parse(rJson.stdout.trim());
+    assert.equal(jj.ok, false, `${label}: expected ok=false`);
+    assert.equal(jj.exit_code, 2, `${label}: expected exit_code=2`);
+    if (label === "thin_wall_dfm") {
+      assert.equal(jj.print_check.pass, false);
+    }
+    const rHuman = await runCliAsync(["eval", "--strict", ...extraArgs], script);
+    assert.equal(rHuman.code, 2, `expected exit 2 (human) for ${label}, got ${rHuman.code}: ${rHuman.stdout} ${rHuman.stderr}`);
+  }
+
   console.log("PASS 9/9: Issue #12 DSL & MCP boundary hardening (non-finite/axis/dup arg, >8 MiB frame recovery, empty args, streaming FIFO, --help, --json errors)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });

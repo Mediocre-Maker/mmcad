@@ -166,6 +166,32 @@ fn tokenize_line(raw: &str) -> Vec<(String, usize)> {
     out
 }
 
+fn validate_compact_part_id(id: &str, line: usize, col: usize) -> Result<(), String> {
+    if matches!(
+        id,
+        "pi" | "PI"
+            | "all"
+            | "def"
+            | "assert"
+            | "for"
+            | "in"
+            | "true"
+            | "True"
+            | "false"
+            | "False"
+            | "none"
+            | "None"
+            | "@"
+            | "z0"
+            | "rot"
+    ) {
+        return Err(format!(
+            "line {line}, col {col}: cannot assign to reserved keyword '{id}'"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse a primitive expression starting at `tokens[idx]`, returning `(mesh, next_idx, multi_at)`.
 #[cfg_attr(not(target_arch = "wasm32"), cold)]
 fn parse_prim(
@@ -564,6 +590,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                     return Err(format!("line {line}, col {cmd_col}: new requires ID prim..."));
                 }
                 let id = tokens[1].0.as_str();
+                validate_compact_part_id(id, line, tokens[1].1)?;
                 let (mut mesh, _, placements) = parse_prim(scene, &tokens, 2, line)?;
                 if placements.len() > 1 {
                     return err_lc(
@@ -825,6 +852,7 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                     return Err(format!("line {line}, col {cmd_col}: {other} requires ID ..."));
                 }
                 let id = tokens[1].0.as_str();
+                validate_compact_part_id(id, line, tokens[1].1)?;
                 let mut reordered = Vec::with_capacity(tokens.len() - 1);
                 reordered.push(tokens[0].clone());
                 reordered.extend(tokens[2..].iter().cloned());

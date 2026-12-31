@@ -2197,6 +2197,12 @@ pub fn shell_solid(
             if crate::boolean::has_self_intersections(&res) {
                 return Err(solidify_err);
             }
+            if open_top {
+                let rinv = MeshInvariants::compute(&res);
+                if crate::dfm::count_solid_shells(&res) != rinv.components {
+                    return Err("shell(open_top=true) failed to open top surface".into());
+                }
+            }
             Ok(res)
         }
     }

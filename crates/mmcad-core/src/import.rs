@@ -1785,6 +1785,704 @@ pub fn read_3mf_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     read_3mf_bytes_with_unit(bytes).map(|(mesh, _)| mesh)
 }
 
+const MAX_STEP_ENTITIES: usize = 500_000;
+const MAX_BSPLINE_DEGREE: usize = 16;
+const MAX_BSPLINE_CTRL_DIM: usize = 256;
+const MAX_BSPLINE_CTRL_PTS: usize = 16_384;
+const MAX_BSPLINE_DISTINCT_KNOTS: usize = 512;
+const MAX_BSPLINE_KNOT_MULTIPLICITY: usize = 32;
+const MAX_BSPLINE_KNOT_VECTOR_LEN: usize = 1_024;
+
+fn step_split_top_level<'a>(s: &'a str, sep: char) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+        } else if b == b'\'' {
+            in_str = true;
+        } else if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == sep as u8 && depth == 0 {
+            out.push(s[start..i].trim());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn step_unwrap_parens(s: &str) -> &str {
+    let t = s.trim();
+    if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn step_parse_ref(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let rest = t
+        .strip_prefix('#')
+        .ok_or_else(|| format!("STEP expected entity reference, got '{t}'"))?;
+    rest.parse::<u64>()
+        .map_err(|e| format!("STEP invalid entity reference '{t}': {e}"))
+}
+
+fn step_parse_bool(s: &str) -> Option<bool> {
+    match s.trim() {
+        ".T." | ".t." => Some(true),
+        ".F." | ".f." => Some(false),
+        _ => None,
+    }
+}
+
+fn step_parse_knot_multiplicities(raw: &str, deg: usize, axis: char) -> Result<Vec<usize>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS {axis}_multiplicities must be a list"))?;
+    let items = step_split_top_level(inner, ',');
+    if items.is_empty() || items.len() > MAX_BSPLINE_DISTINCT_KNOTS {
+        return Err(format!(
+            "STEP B_SPLINE_SURFACE_WITH_KNOTS {axis}_multiplicities count {} exceeds safe upper bound ({MAX_BSPLINE_DISTINCT_KNOTS})",
+            items.len()
+        ));
+    }
+    let mut mults = Vec::with_capacity(items.len());
+    let mut total = 0usize;
+    let deg_limit = deg.saturating_add(1).min(MAX_BSPLINE_KNOT_MULTIPLICITY);
+    for it in items {
+        let m: i64 = it
+            .trim()
+            .parse()
+            .map_err(|_| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS invalid {axis} knot multiplicity '{it}'"))?;
+        if m < 1 || (m as u64) > (deg_limit as u64) {
+            return Err(format!(
+                "STEP B_SPLINE_SURFACE_WITH_KNOTS {axis} knot multiplicity {m} exceeds safe upper bound ({deg_limit})"
+            ));
+        }
+        let mu = m as usize;
+        total = total
+            .checked_add(mu)
+            .ok_or_else(|| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS {axis} knot multiplicity sum overflow"))?;
+        if total > MAX_BSPLINE_KNOT_VECTOR_LEN {
+            return Err(format!(
+                "STEP B_SPLINE_SURFACE_WITH_KNOTS {axis} expanded knot vector length exceeds safe upper bound ({MAX_BSPLINE_KNOT_VECTOR_LEN})"
+            ));
+        }
+        mults.push(mu);
+    }
+    Ok(mults)
+}
+
+fn step_parse_knots(raw: &str, mults: &[usize], axis: char) -> Result<Vec<f64>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or_else(|| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS {axis}_knots must be a list"))?;
+    let items = step_split_top_level(inner, ',');
+    if items.len() != mults.len() {
+        return Err(format!(
+            "STEP B_SPLINE_SURFACE_WITH_KNOTS {axis} knot count ({}) != multiplicity count ({})",
+            items.len(),
+            mults.len()
+        ));
+    }
+    let total_len: usize = mults.iter().sum();
+    let mut expanded = Vec::with_capacity(total_len);
+    let mut prev = f64::NEG_INFINITY;
+    for (it, &m) in items.iter().zip(mults.iter()) {
+        let k: f64 = it
+            .trim()
+            .parse()
+            .map_err(|_| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS invalid {axis} knot '{it}'"))?;
+        if !k.is_finite() || k < prev {
+            return Err(format!(
+                "STEP B_SPLINE_SURFACE_WITH_KNOTS {axis} knots must be finite and non-decreasing"
+            ));
+        }
+        prev = k;
+        for _ in 0..m {
+            expanded.push(k);
+        }
+    }
+    Ok(expanded)
+}
+
+fn step_eval_bspline_basis(knots: &[f64], deg: usize, n_ctrl: usize, u: f64) -> Vec<f64> {
+    let mut basis = vec![0.0f64; n_ctrl];
+    let last_u = knots[n_ctrl];
+    if (u - last_u).abs() <= 1e-12 {
+        basis[n_ctrl - 1] = 1.0;
+        return basis;
+    }
+    for i in 0..n_ctrl {
+        if u >= knots[i] && u < knots[i + 1] {
+            basis[i] = 1.0;
+            break;
+        }
+    }
+    for d in 1..=deg {
+        for i in 0..n_ctrl {
+            let d1 = knots[i + d] - knots[i];
+            let t1 = if d1.abs() > 1e-15 {
+                ((u - knots[i]) / d1) * basis[i]
+            } else {
+                0.0
+            };
+            let t2 = if i + 1 < n_ctrl {
+                let d2 = knots[i + d + 1] - knots[i + 1];
+                if d2.abs() > 1e-15 {
+                    ((knots[i + d + 1] - u) / d2) * basis[i + 1]
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            basis[i] = t1 + t2;
+        }
+    }
+    basis
+}
+
+fn step_strip_comments_and_split(data: &str) -> Result<Vec<(u64, &str)>, String> {
+    let mut out = Vec::new();
+    let bytes = data.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut stmt_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            let stmt = data[stmt_start..i].trim();
+            stmt_start = i + 1;
+            if let Some(rest) = stmt.strip_prefix('#') {
+                if let Some(eq) = rest.find('=') {
+                    if let Ok(id) = rest[..eq].trim().parse::<u64>() {
+                        if out.len() >= MAX_STEP_ENTITIES {
+                            return Err(format!(
+                                "STEP exceeds max entity budget ({MAX_STEP_ENTITIES})"
+                            ));
+                        }
+                        out.push((id, rest[eq + 1..].trim()));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn step_extract_complex_sub<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    let inner = body.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let bytes = inner.as_bytes();
+    let nb = name.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if depth == 0 && i + nb.len() < bytes.len() && inner[i..i + nb.len()].eq_ignore_ascii_case(name) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let mut j = i + nb.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prev_ok && j < bytes.len() && bytes[j] == b'(' {
+                let start = j + 1;
+                let mut d = 1usize;
+                let mut k = start;
+                let mut qs = false;
+                while k < bytes.len() && d > 0 {
+                    let c = bytes[k];
+                    if qs {
+                        if c == b'\'' {
+                            if k + 1 < bytes.len() && bytes[k + 1] == b'\'' {
+                                k += 2;
+                                continue;
+                            }
+                            qs = false;
+                        }
+                    } else if c == b'\'' {
+                        qs = true;
+                    } else if c == b'(' {
+                        d += 1;
+                    } else if c == b')' {
+                        d -= 1;
+                        if d == 0 {
+                            return Some(inner[start..k].trim());
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn step_parse_bspline_surface(
+    body: &str,
+    points: &HashMap<u64, Vec3>,
+) -> Result<(Vec<Vec<Vec3>>, Option<Vec<Vec<f64>>>, usize, usize, Vec<f64>, Vec<f64>), String> {
+    let (u_deg_s, v_deg_s, grid_s, u_mult_s, v_mult_s, u_knot_s, v_knot_s, weights_s) =
+        if body.trim_start().starts_with('(') {
+            let bs = step_extract_complex_sub(body, "B_SPLINE_SURFACE")
+                .ok_or("STEP complex B_SPLINE_SURFACE_WITH_KNOTS missing B_SPLINE_SURFACE")?;
+            let bk = step_extract_complex_sub(body, "B_SPLINE_SURFACE_WITH_KNOTS")
+                .ok_or("STEP complex entity missing B_SPLINE_SURFACE_WITH_KNOTS")?;
+            let ba = step_split_top_level(bs, ',');
+            let ka = step_split_top_level(bk, ',');
+            if ba.len() < 3 || ka.len() < 4 {
+                return Err("STEP complex B_SPLINE_SURFACE_WITH_KNOTS has too few arguments".into());
+            }
+            let ws = step_extract_complex_sub(body, "RATIONAL_B_SPLINE_SURFACE");
+            (ba[0], ba[1], ba[2], ka[0], ka[1], ka[2], ka[3], ws)
+        } else {
+            let open = body
+                .find('(')
+                .ok_or("STEP B_SPLINE_SURFACE_WITH_KNOTS missing '('")?;
+            let close = body
+                .rfind(')')
+                .ok_or("STEP B_SPLINE_SURFACE_WITH_KNOTS missing ')'")?;
+            let args = step_split_top_level(&body[open + 1..close], ',');
+            if args.len() < 12 {
+                return Err("STEP B_SPLINE_SURFACE_WITH_KNOTS has too few arguments".into());
+            }
+            (args[1], args[2], args[3], args[8], args[9], args[10], args[11], None)
+        };
+
+    let u_deg: usize = u_deg_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS invalid u_degree '{u_deg_s}'"))?;
+    let v_deg: usize = v_deg_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS invalid v_degree '{v_deg_s}'"))?;
+    if u_deg == 0 || v_deg == 0 || u_deg > MAX_BSPLINE_DEGREE || v_deg > MAX_BSPLINE_DEGREE {
+        return Err(format!(
+            "STEP B_SPLINE_SURFACE_WITH_KNOTS degree ({u_deg}, {v_deg}) exceeds safe upper bound ({MAX_BSPLINE_DEGREE})"
+        ));
+    }
+
+    // Validate knot multiplicities before allocating expanded knot vectors or control-point grids.
+    let u_mults = step_parse_knot_multiplicities(u_mult_s, u_deg, 'u')?;
+    let v_mults = step_parse_knot_multiplicities(v_mult_s, v_deg, 'v')?;
+    let u_knots = step_parse_knots(u_knot_s, &u_mults, 'u')?;
+    let v_knots = step_parse_knots(v_knot_s, &v_mults, 'v')?;
+
+    let row_strs = step_split_top_level(step_unwrap_parens(grid_s), ',');
+    let nu = row_strs.len();
+    if nu < u_deg + 1 || nu > MAX_BSPLINE_CTRL_DIM {
+        return Err(format!(
+            "STEP B_SPLINE_SURFACE_WITH_KNOTS u control-point rows ({nu}) out of bounds ({}..={MAX_BSPLINE_CTRL_DIM})",
+            u_deg + 1
+        ));
+    }
+    let mut ctrl = Vec::with_capacity(nu);
+    let mut nv = 0usize;
+    for (ri, rs) in row_strs.iter().enumerate() {
+        let cols = step_split_top_level(step_unwrap_parens(rs), ',');
+        if ri == 0 {
+            nv = cols.len();
+            if nv < v_deg + 1 || nv > MAX_BSPLINE_CTRL_DIM || nu.saturating_mul(nv) > MAX_BSPLINE_CTRL_PTS {
+                return Err(format!(
+                    "STEP B_SPLINE_SURFACE_WITH_KNOTS control grid {nu}x{nv} exceeds safe upper bound ({MAX_BSPLINE_CTRL_PTS})"
+                ));
+            }
+        } else if cols.len() != nv {
+            return Err("STEP B_SPLINE_SURFACE_WITH_KNOTS control grid is not rectangular".into());
+        }
+        let mut row = Vec::with_capacity(nv);
+        for cs in cols {
+            let pid = step_parse_ref(cs)?;
+            let p = *points
+                .get(&pid)
+                .ok_or_else(|| format!("STEP B_SPLINE_SURFACE_WITH_KNOTS missing point #{pid}"))?;
+            row.push(p);
+        }
+        ctrl.push(row);
+    }
+
+    if u_knots.len() != nu + u_deg + 1 || v_knots.len() != nv + v_deg + 1 {
+        return Err(format!(
+            "STEP B_SPLINE_SURFACE_WITH_KNOTS knot count mismatch (u: {} vs {}, v: {} vs {})",
+            u_knots.len(),
+            nu + u_deg + 1,
+            v_knots.len(),
+            nv + v_deg + 1
+        ));
+    }
+
+    let weights = if let Some(ws) = weights_s {
+        let w_rows = step_split_top_level(step_unwrap_parens(ws), ',');
+        if w_rows.len() != nu {
+            return Err("STEP RATIONAL_B_SPLINE_SURFACE weight row count mismatch".into());
+        }
+        let mut wg = Vec::with_capacity(nu);
+        for wr in w_rows {
+            let w_cols = step_split_top_level(step_unwrap_parens(wr), ',');
+            if w_cols.len() != nv {
+                return Err("STEP RATIONAL_B_SPLINE_SURFACE weight column count mismatch".into());
+            }
+            let mut row = Vec::with_capacity(nv);
+            for wc in w_cols {
+                let w: f64 = wc
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("STEP invalid B-spline weight '{wc}'"))?;
+                if !w.is_finite() || w <= 0.0 {
+                    return Err("STEP B-spline weights must be finite and positive".into());
+                }
+                row.push(w);
+            }
+            wg.push(row);
+        }
+        Some(wg)
+    } else {
+        None
+    };
+
+    Ok((ctrl, weights, u_deg, v_deg, u_knots, v_knots))
+}
+
+/// Import a faceted ISO 10303-21 STEP file (plus bounded `B_SPLINE_SURFACE_WITH_KNOTS` surfaces)
+/// from bytes, enforcing strict knot-multiplicity and control-grid memory guards.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+pub fn read_step_bytes_with_unit(bytes: &[u8]) -> Result<(PolyMesh, LengthUnit), String> {
+    if bytes.len() > MAX_IMPORT_BYTES {
+        return Err(format!("STEP exceeds max size ({MAX_IMPORT_BYTES} bytes)"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|e| format!("STEP invalid UTF-8: {e}"))?;
+    let data_pos = text
+        .find("DATA;")
+        .ok_or("STEP missing DATA; section")?;
+    let after_data = &text[data_pos + 5..];
+    let end_pos = after_data
+        .find("ENDSEC;")
+        .ok_or("STEP missing ENDSEC; in DATA section")?;
+    let stmts = step_strip_comments_and_split(&after_data[..end_pos])?;
+
+    let mut unit = LengthUnit::Mm;
+    let mut saw_inch = false;
+    let mut points: HashMap<u64, Vec3> = HashMap::new();
+    let mut vertex_pts: HashMap<u64, u64> = HashMap::new();
+    let mut edge_curves: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut oriented_edges: HashMap<u64, (u64, bool)> = HashMap::new();
+    let mut edge_loops: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut poly_loops: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut face_bounds: HashMap<u64, (u64, bool)> = HashMap::new();
+    let mut faces: Vec<(Vec<u64>, u64, bool)> = Vec::new();
+    let mut bspline_ids: HashMap<u64, &str> = HashMap::new();
+
+    for (id, body) in stmts {
+        let bt = body.trim();
+        if bt.starts_with('(') {
+            if bt.contains("CONVERSION_BASED_UNIT") && bt.contains("'INCH'") {
+                saw_inch = true;
+            } else if !saw_inch && bt.contains("LENGTH_UNIT") && bt.contains("SI_UNIT") {
+                if bt.contains(".CENTI.") {
+                    unit = LengthUnit::Cm;
+                } else if bt.contains("$,.METRE.") {
+                    unit = LengthUnit::M;
+                } else {
+                    unit = LengthUnit::Mm;
+                }
+            }
+            if bt.contains("B_SPLINE_SURFACE_WITH_KNOTS") {
+                bspline_ids.insert(id, bt);
+            }
+            continue;
+        }
+        let Some(paren) = bt.find('(') else { continue };
+        let Some(close) = bt.rfind(')') else { continue };
+        let kind = bt[..paren].trim();
+        let args_raw = &bt[paren + 1..close];
+
+        if kind.eq_ignore_ascii_case("CARTESIAN_POINT") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() < 2 {
+                continue;
+            }
+            let coords = step_split_top_level(step_unwrap_parens(args[1]), ',');
+            if coords.len() >= 3 {
+                let x: f64 = coords[0].parse().map_err(|_| format!("STEP point #{id} bad x"))?;
+                let y: f64 = coords[1].parse().map_err(|_| format!("STEP point #{id} bad y"))?;
+                let z: f64 = coords[2].parse().map_err(|_| format!("STEP point #{id} bad z"))?;
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(format!("STEP point #{id} contains non-finite coordinate"));
+                }
+                points.insert(id, Vec3::new(x, y, z));
+            }
+        } else if kind.eq_ignore_ascii_case("VERTEX_POINT") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 2 {
+                vertex_pts.insert(id, step_parse_ref(args[1])?);
+            }
+        } else if kind.eq_ignore_ascii_case("EDGE_CURVE") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 3 {
+                edge_curves.insert(id, (step_parse_ref(args[1])?, step_parse_ref(args[2])?));
+            }
+        } else if kind.eq_ignore_ascii_case("ORIENTED_EDGE") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 5 {
+                let ec = step_parse_ref(args[3])?;
+                let ss = step_parse_bool(args[4]).unwrap_or(true);
+                oriented_edges.insert(id, (ec, ss));
+            }
+        } else if kind.eq_ignore_ascii_case("EDGE_LOOP") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 2 {
+                let refs = step_split_top_level(step_unwrap_parens(args[1]), ',');
+                let mut list = Vec::with_capacity(refs.len());
+                for r in refs {
+                    if !r.is_empty() {
+                        list.push(step_parse_ref(r)?);
+                    }
+                }
+                edge_loops.insert(id, list);
+            }
+        } else if kind.eq_ignore_ascii_case("POLY_LOOP") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 2 {
+                let refs = step_split_top_level(step_unwrap_parens(args[1]), ',');
+                let mut list = Vec::with_capacity(refs.len());
+                for r in refs {
+                    if !r.is_empty() {
+                        list.push(step_parse_ref(r)?);
+                    }
+                }
+                poly_loops.insert(id, list);
+            }
+        } else if kind.eq_ignore_ascii_case("FACE_OUTER_BOUND") || kind.eq_ignore_ascii_case("FACE_BOUND") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 3 {
+                let lp = step_parse_ref(args[1])?;
+                let ss = step_parse_bool(args[2]).unwrap_or(true);
+                face_bounds.insert(id, (lp, ss));
+            }
+        } else if kind.eq_ignore_ascii_case("ADVANCED_FACE") || kind.eq_ignore_ascii_case("FACE_SURFACE") {
+            let args = step_split_top_level(args_raw, ',');
+            if args.len() >= 4 {
+                let bs = step_split_top_level(step_unwrap_parens(args[1]), ',');
+                let mut blist = Vec::with_capacity(bs.len());
+                for b in bs {
+                    if !b.is_empty() {
+                        blist.push(step_parse_ref(b)?);
+                    }
+                }
+                let surf = step_parse_ref(args[2])?;
+                let ss = step_parse_bool(args[3]).unwrap_or(true);
+                faces.push((blist, surf, ss));
+            }
+        } else if kind.eq_ignore_ascii_case("B_SPLINE_SURFACE_WITH_KNOTS") {
+            bspline_ids.insert(id, bt);
+        }
+    }
+    if saw_inch {
+        unit = LengthUnit::In;
+    }
+
+    // Validate every B_SPLINE_SURFACE_WITH_KNOTS entity before allocating any surface mesh.
+    let mut bspline_ids_sorted: Vec<u64> = bspline_ids.keys().copied().collect();
+    bspline_ids_sorted.sort_unstable();
+    let mut parsed_bsplines = Vec::with_capacity(bspline_ids_sorted.len());
+    for bid in bspline_ids_sorted {
+        parsed_bsplines.push(step_parse_bspline_surface(bspline_ids[&bid], &points)?);
+    }
+
+    let mut mesh = PolyMesh::new();
+    let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
+    let add_pt = |mesh: &mut PolyMesh, weld: &mut HashMap<(i64, i64, i64), usize>, p: Vec3| -> usize {
+        *weld.entry(weld_key(p)).or_insert_with(|| mesh.add_vert(p))
+    };
+
+    for (blist, surf_id, face_same) in &faces {
+        if bspline_ids.contains_key(surf_id) {
+            continue;
+        }
+        let Some(&fb_id) = blist.first() else { continue };
+        let Some(&(loop_id, bound_same)) = face_bounds.get(&fb_id) else { continue };
+        let mut ring: SmallVec<[usize; 4]> = SmallVec::new();
+        if let Some(oes) = edge_loops.get(&loop_id) {
+            for &oe_id in oes {
+                let Some(&(ec_id, oe_same)) = oriented_edges.get(&oe_id) else { continue };
+                let Some(&(v0, v1)) = edge_curves.get(&ec_id) else { continue };
+                let start_vp = if oe_same { v0 } else { v1 };
+                let Some(&cp_id) = vertex_pts.get(&start_vp) else { continue };
+                let Some(&p) = points.get(&cp_id) else { continue };
+                let vi = add_pt(&mut mesh, &mut weld, p);
+                if ring.last().copied() != Some(vi) {
+                    ring.push(vi);
+                }
+            }
+        } else if let Some(cps) = poly_loops.get(&loop_id) {
+            for &cp_id in cps {
+                let Some(&p) = points.get(&cp_id) else { continue };
+                let vi = add_pt(&mut mesh, &mut weld, p);
+                if ring.last().copied() != Some(vi) {
+                    ring.push(vi);
+                }
+            }
+        }
+        while ring.len() >= 2 && ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        if mesh.faces.len() >= MAX_IMPORT_FACES {
+            return Err(format!("STEP exceeds max face budget ({MAX_IMPORT_FACES})"));
+        }
+        if *face_same != bound_same {
+            ring.reverse();
+        }
+        mesh.add_face(ring, 1, None);
+    }
+
+    for (ctrl, weights, u_deg, v_deg, u_knots, v_knots) in parsed_bsplines {
+        let nu = ctrl.len();
+        let nv = ctrl[0].len();
+        let u_steps = ((nu - 1) * 4).clamp(4, 24);
+        let v_steps = ((nv - 1) * 4).clamp(4, 24);
+        let u0 = u_knots[u_deg];
+        let u1 = u_knots[nu];
+        let v0 = v_knots[v_deg];
+        let v1 = v_knots[nv];
+        let mut grid: Vec<Vec<usize>> = Vec::with_capacity(u_steps + 1);
+        for iu in 0..=u_steps {
+            let u = u0 + (u1 - u0) * (iu as f64) / (u_steps as f64);
+            let bu = step_eval_bspline_basis(&u_knots, u_deg, nu, u);
+            let mut row = Vec::with_capacity(v_steps + 1);
+            for iv in 0..=v_steps {
+                let v = v0 + (v1 - v0) * (iv as f64) / (v_steps as f64);
+                let bv = step_eval_bspline_basis(&v_knots, v_deg, nv, v);
+                let mut num = Vec3::ZERO;
+                let mut den = 0.0f64;
+                for i in 0..nu {
+                    let ni = bu[i];
+                    if ni == 0.0 {
+                        continue;
+                    }
+                    for j in 0..nv {
+                        let nj = bv[j];
+                        if nj == 0.0 {
+                            continue;
+                        }
+                        let w = weights.as_ref().map_or(1.0, |wg| wg[i][j]);
+                        let wt = ni * nj * w;
+                        num += ctrl[i][j] * wt;
+                        den += wt;
+                    }
+                }
+                let p = if den.abs() > 1e-15 { num / den } else { ctrl[0][0] };
+                if !p.is_finite() {
+                    return Err("STEP B_SPLINE_SURFACE_WITH_KNOTS evaluated to non-finite point".into());
+                }
+                row.push(add_pt(&mut mesh, &mut weld, p));
+            }
+            grid.push(row);
+        }
+        for iu in 0..u_steps {
+            for iv in 0..v_steps {
+                if mesh.faces.len() >= MAX_IMPORT_FACES {
+                    return Err(format!("STEP exceeds max face budget ({MAX_IMPORT_FACES})"));
+                }
+                let q = SmallVec::from_slice(&[
+                    grid[iu][iv],
+                    grid[iu + 1][iv],
+                    grid[iu + 1][iv + 1],
+                    grid[iu][iv + 1],
+                ]);
+                mesh.add_face(q, 1, None);
+            }
+        }
+    }
+
+    if mesh.faces.is_empty() {
+        return Err("STEP contained no valid faces or B-spline surfaces".into());
+    }
+    ensure_outward_winding_if_closed(&mut mesh);
+    Ok((mesh, unit))
+}
+
+/// Import a STEP file from bytes.
+#[cfg_attr(not(target_arch = "wasm32"), cold)]
+pub fn read_step_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
+    read_step_bytes_with_unit(bytes).map(|(mesh, _)| mesh)
+}
+
 /// Import mesh bytes by format extension (`glb`, `3mf`, `obj`, `stl`) with optional `yup` override for `.glb`
 /// and optional detected `LengthUnit` metadata (`.3mf` header or `.glb` meter convention).
 pub fn import_mesh_bytes_with_meta(

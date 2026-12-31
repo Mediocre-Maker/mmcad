@@ -453,6 +453,31 @@ pub fn solidify_mesh(
     if keep_faces.is_empty() {
         return Err("solidify: no faces left after removing top".into());
     }
+    if open_top && keep_faces.len() == mesh.faces.len() {
+        let inv = crate::invariants::MeshInvariants::compute(mesh);
+        if inv.boundary_edges == 0 {
+            let sz = bb.size();
+            let avail = sz.z - thickness;
+            let cut_drop = thickness.max(0.08 * sz.z).min(0.45 * avail);
+            if !cut_drop.is_finite() || cut_drop <= 1e-9 || avail - cut_drop <= 1e-6 {
+                return Err("solidify thickness leaves insufficient height for open_top".into());
+            }
+            let z_cut = bb.max.z - cut_drop;
+            let clipped = crate::remesh::bisect_mesh(mesh, Vec3::Z, z_cut, false, op_id)?;
+            let cbb = clipped.aabb();
+            let cz_tol = (1e-4 * cbb.size().z).max(1e-9);
+            let has_top_cap = clipped.faces.iter().enumerate().any(|(fi, f)| {
+                clipped.face_normal(fi).z > 0.85
+                    && f.verts
+                        .iter()
+                        .all(|&vi| (clipped.verts[vi].z - cbb.max.z).abs() < cz_tol)
+            });
+            if !has_top_cap {
+                return Err("solidify failed to open curved top surface".into());
+            }
+            return solidify_mesh(&clipped, thickness, offset, true, op_id);
+        }
+    }
 
     // Compute angle-weighted vertex pseudonormals and unique-plane offset vectors
     let nv = mesh.verts.len();

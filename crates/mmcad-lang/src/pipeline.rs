@@ -575,7 +575,19 @@ struct MacroDef {
 fn is_reserved_ident(s: &str) -> bool {
     matches!(
         s,
-        "def" | "assert" | "for" | "in" | "true" | "True" | "false" | "False" | "none" | "None" | "pi" | "PI"
+        "def"
+            | "assert"
+            | "for"
+            | "in"
+            | "all"
+            | "true"
+            | "True"
+            | "false"
+            | "False"
+            | "none"
+            | "None"
+            | "pi"
+            | "PI"
     )
 }
 
@@ -1516,6 +1528,16 @@ impl<'a> Parser<'a> {
                 while matches!(self.peek(), Tok::Newline) {
                     self.bump();
                 }
+                if matches!(self.peek(), Tok::Ident(ref rhs) if rhs == "all")
+                    && self
+                        .toks
+                        .get(self.pos + 1)
+                        .is_none_or(|(t, _)| matches!(t, Tok::Newline | Tok::Eof))
+                {
+                    return Err(format!(
+                        "line {stmt_line}: 'all' is a selector keyword, not a part or value; use union([...]) or component(...) to combine parts"
+                    ));
+                }
                 let val = self.parse_expr()?;
                 if name.starts_with('_') {
                     // Local `_`-prefixed binding: keep in evaluation scope only, excluded from scene.parts
@@ -1589,6 +1611,17 @@ impl<'a> Parser<'a> {
                 self.globals.insert(name, val);
                 return Ok(());
             }
+        }
+        if matches!(self.peek(), Tok::Ident(ref id) if id == "all")
+            && self
+                .toks
+                .get(self.pos + 1)
+                .is_none_or(|(t, _)| matches!(t, Tok::Newline | Tok::Eof))
+        {
+            return Err(format!(
+                "line {}: 'all' is a selector keyword, not a part or value; use union([...]) or component(...) to combine parts",
+                self.line()
+            ));
         }
         let val = self.parse_expr()?;
         // If a standalone expression evaluates to a mesh and scene has no parts yet, keep it as "result"
@@ -1669,12 +1702,16 @@ impl<'a> Parser<'a> {
             let v = self.parse_expr()?;
             if matches!(self.peek(), Tok::Comma) {
                 self.bump();
-                if matches!(self.peek(), Tok::Ident(ref s) if s == "msg" || s == "label")
-                    && self.pos + 1 < self.end
-                    && matches!(self.toks[self.pos + 1].0, Tok::Eq)
-                {
-                    self.bump();
-                    self.bump();
+                if let Tok::Ident(k) = self.peek().clone() {
+                    if self.pos + 1 < self.end && matches!(self.toks[self.pos + 1].0, Tok::Eq) {
+                        if k != "msg" && k != "label" {
+                            return Err(format!(
+                                "line {line}: assert(): unknown keyword argument '{k}' (valid: msg, label)"
+                            ));
+                        }
+                        self.bump();
+                        self.bump();
+                    }
                 }
                 let lv = self.parse_expr()?;
                 label = Some(lv.as_str(&Ctx::call(Span::new(line as u32, 1), "assert"))?.to_string());

@@ -3043,31 +3043,21 @@ fn check_overlap_and_self_impl(
     let min_cross = (1e-13 * mesh_scale * mesh_scale).max(1e-30);
     let min_solid_vol = (1e-15 * mesh_scale.powi(3)).max(1e-45);
 
-    // 3. Shell-level BVH query: find candidate component pairs with overlapping AABBs
+    // 3. Shell-level BVH query: find components whose AABBs truly overlap another component
     let mut cand: Vec<u32> = Vec::new();
     if check_overlap {
         let shell_bvh = AabbBvh::build(&comp_bbs);
-        let mut shell_budget: usize = 500_000;
-        let mut overlap_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut any_overlap = false;
         let mut active = vec![false; nc];
         for ci in 0..nc {
-            if shell_budget == 0 {
-                break;
-            }
-            shell_bvh.query_aabb(&comp_bbs[ci], aabb_eps, shell_budget, &mut cand);
-            shell_budget = shell_budget.saturating_sub(cand.len());
-            for &cj_u32 in &cand {
-                let cj = cj_u32 as usize;
-                if cj > ci {
-                    overlap_pairs.push((ci, cj));
-                    active[ci] = true;
-                    active[cj] = true;
-                }
+            if shell_bvh.has_overlapping_other(&comp_bbs, ci, aabb_eps) {
+                active[ci] = true;
+                any_overlap = true;
             }
         }
 
         // 4. Inter-component triangle overlap + lazy containment for active shell pairs
-        if !overlap_pairs.is_empty() {
+        if any_overlap {
             let mut active_faces: Vec<(u64, usize)> = Vec::new();
             for (fi, &cid32) in face_comp.iter().enumerate() {
                 if active[cid32 as usize] {
@@ -3121,7 +3111,7 @@ fn check_overlap_and_self_impl(
                     visit_budget = visit_budget.saturating_sub(cand.len());
                     for &j_u32 in &cand {
                         let j = j_u32 as usize;
-                        if j > i && tri_comp[j] != ci {
+                        if j > i && tri_comp[j] != ci && ti.aabb.overlaps(&tri_aabbs[j], aabb_eps) {
                             if tri_budget == 0 {
                                 break;
                             }
@@ -3135,32 +3125,31 @@ fn check_overlap_and_self_impl(
 
                 // Solid-inside-solid full containment using signed enclosing parity (handles outer(+) -> cavity(-) -> core(+))
                 let mut comp_bvhs: Vec<Option<AabbBvh>> = (0..nc).map(|_| None).collect();
-                let mut comp_checked = vec![false; nc];
-                for &(ci, cj) in &overlap_pairs {
-                    for &c_in in &[ci, cj] {
-                        if comp_checked[c_in] || comp_vols[c_in] <= min_solid_vol {
+                for c_in in 0..nc {
+                    if !active[c_in] || comp_vols[c_in] <= min_solid_vol {
+                        continue;
+                    }
+                    let Some(p) = comp_sample[c_in] else { continue };
+                    let p_bb = Aabb { min: p, max: p };
+                    shell_bvh.query_aabb(&p_bb, aabb_eps, nc, &mut cand);
+                    let mut depth = 0i32;
+                    for &o_u32 in &cand {
+                        let o = o_u32 as usize;
+                        if o == c_in || comp_vols[o].abs() <= comp_vols[c_in].abs() {
                             continue;
                         }
-                        comp_checked[c_in] = true;
-                        let Some(p) = comp_sample[c_in] else { continue };
-                        let mut depth = 0i32;
-                        for o in 0..nc {
-                            if o == c_in || comp_vols[o].abs() <= comp_vols[c_in].abs() {
-                                continue;
-                            }
-                            if comp_bbs[o].overlaps(&Aabb { min: p, max: p }, aabb_eps) {
-                                let (s, e) = comp_range[o];
-                                if e > s {
-                                    let bvh_o = comp_bvhs[o].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
-                                    if bvh_point_inside_filtered(bvh_o, &comp_bbs[o], &tris[s..e], None, 0, p) {
-                                        depth += if comp_vols[o] > 0.0 { 1 } else { -1 };
-                                    }
+                        if comp_bbs[o].overlaps(&p_bb, aabb_eps) {
+                            let (s, e) = comp_range[o];
+                            if e > s {
+                                let bvh_o = comp_bvhs[o].get_or_insert_with(|| AabbBvh::build(&tri_aabbs[s..e]));
+                                if bvh_point_inside_filtered(bvh_o, &comp_bbs[o], &tris[s..e], None, 0, p) {
+                                    depth += if comp_vols[o] > 0.0 { 1 } else { -1 };
                                 }
                             }
                         }
-                        if depth > 0 {
-                            return (true, false);
-                        }
+                    }
+                    if depth > 0 {
+                        return (true, false);
                     }
                 }
             }
@@ -3289,7 +3278,26 @@ fn mesh_slice_has_self_intersection(
             }
         }
         match shared {
-            1 => false,
+            1 => {
+                if *budget == 0 {
+                    return false;
+                }
+                let bbi = tri_aabb(vi);
+                let bbj = tri_aabb(vj);
+                if !bbi.overlaps(&bbj, aabb_eps) {
+                    return false;
+                }
+                *budget -= 1;
+                let ia = [vi[0] as usize, vi[1] as usize, vi[2] as usize];
+                let ib = [vj[0] as usize, vj[1] as usize, vj[2] as usize];
+                tri_pair_self_intersects(
+                    [verts[ia[0]], verts[ia[1]], verts[ia[2]]],
+                    ia,
+                    [verts[ib[0]], verts[ib[1]], verts[ib[2]]],
+                    ib,
+                    mesh_scale,
+                )
+            }
             2 => {
                 let vi0 = verts[vi[0] as usize];
                 let vi1 = verts[vi[1] as usize];

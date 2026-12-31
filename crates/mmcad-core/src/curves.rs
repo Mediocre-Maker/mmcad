@@ -606,7 +606,7 @@ pub(crate) fn validate_outer_and_holes_2d(outer: &[(f64, f64)], holes: &[Vec<(f6
     validate_extrude2d_contours(outer, holes).is_ok()
 }
 
-fn poly_scale_2d(pts: &[(f64, f64)]) -> f64 {
+pub(crate) fn poly_scale_2d(pts: &[(f64, f64)]) -> f64 {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
@@ -3100,7 +3100,7 @@ fn detect_sharp_corners_3d(pts: &[Vec3], crease_angle_deg: f64) -> Vec<usize> {
     out
 }
 
-fn detect_sharp_corners_2d(pts: &[(f64, f64)], crease_angle_deg: f64) -> Vec<usize> {
+pub(crate) fn detect_sharp_corners_2d(pts: &[(f64, f64)], crease_angle_deg: f64) -> Vec<usize> {
     let m = pts.len();
     let mut out = Vec::new();
     for i in 0..m {
@@ -3158,7 +3158,7 @@ fn span_arc_lengths_3d(pts: &[Vec3], corners: &[usize]) -> Result<(Vec<f64>, f64
     Ok((lens, total))
 }
 
-fn span_arc_lengths_2d(pts: &[(f64, f64)], corners: &[usize]) -> (Vec<f64>, f64) {
+pub(crate) fn span_arc_lengths_2d(pts: &[(f64, f64)], corners: &[usize]) -> (Vec<f64>, f64) {
     let m = pts.len();
     let k = corners.len();
     let mut lens = Vec::with_capacity(k);
@@ -3183,7 +3183,7 @@ fn span_arc_lengths_2d(pts: &[(f64, f64)], corners: &[usize]) -> (Vec<f64>, f64)
 }
 
 /// Deterministic Largest-Remainder integer allocation across `mean_fracs` with >= 1 per span.
-fn allocate_span_segs(mean_fracs: &[f64], total: usize) -> Vec<usize> {
+pub(crate) fn allocate_span_segs(mean_fracs: &[f64], total: usize) -> Vec<usize> {
     let k = mean_fracs.len();
     if k == 0 {
         return Vec::new();
@@ -3265,7 +3265,7 @@ fn resample_spans_3d(pts: &[Vec3], corners: &[usize], span_segs: &[usize]) -> (V
     (out, corner_idx)
 }
 
-fn resample_spans_2d(
+pub(crate) fn resample_spans_2d(
     pts: &[(f64, f64)],
     corners: &[usize],
     span_segs: &[usize],
@@ -3320,7 +3320,7 @@ fn resample_spans_2d(
     (out, corner_idx)
 }
 
-fn best_cyclic_shift_2d(prev: &[(f64, f64)], curr: &[(f64, f64)]) -> usize {
+pub(crate) fn best_cyclic_shift_2d(prev: &[(f64, f64)], curr: &[(f64, f64)]) -> usize {
     let n = prev.len();
     let mut best_s = 0usize;
     let mut best_cost = f64::INFINITY;

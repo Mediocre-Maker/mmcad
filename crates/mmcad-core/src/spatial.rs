@@ -137,6 +137,38 @@ impl AabbBvh {
             }
         }
     }
+
+    pub(crate) fn has_overlapping_other(&self, aabbs: &[Aabb], self_idx: usize, eps: f64) -> bool {
+        if self.nodes.is_empty() || self_idx >= aabbs.len() {
+            return false;
+        }
+        let query = &aabbs[self_idx];
+        if !self.root_aabb.overlaps(query, eps) {
+            return false;
+        }
+        let mut stack: SmallVec<[u32; 64]> = SmallVec::new();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if !node.aabb.overlaps(query, eps) {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.left as usize;
+                let e = s + node.count as usize;
+                for &idx_u32 in &self.indices[s..e] {
+                    let idx = idx_u32 as usize;
+                    if idx != self_idx && aabbs[idx].overlaps(query, eps) {
+                        return true;
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
