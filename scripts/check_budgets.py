@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -65,7 +66,7 @@ def check_native_budget(
 ) -> list[str]:
     if stripped_bytes > max_bytes:
         return [
-            f"stripped native mmcad binary {stripped_bytes} B exceeds ceiling {max_bytes} B "
+            f"stripped native mmcad binary ({platform.machine()}) {stripped_bytes} B exceeds ceiling {max_bytes} B "
             f"(+{stripped_bytes - max_bytes} B)"
         ]
     return []
@@ -212,6 +213,7 @@ def main() -> int:
 
     print(
         f"PASS budget gate: "
+        f"arch={platform.machine()} "
         f"native_stripped={stripped_native}/{MAX_STRIPPED_NATIVE_BYTES}B "
         f"(unstripped={unstripped_native}B) "
         f"wasm_gzip={wasm_gzip}/{MAX_WASM_GZIP_BYTES}B (raw={wasm_raw}B) "

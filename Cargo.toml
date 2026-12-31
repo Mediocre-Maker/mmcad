@@ -29,6 +29,10 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/Mediocre-Maker/mmcad"
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"

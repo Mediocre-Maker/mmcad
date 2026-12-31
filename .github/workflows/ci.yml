@@ -44,9 +44,6 @@ jobs:
       - name: Test all workspace members including opt-in crates
         run: cargo test --workspace --release --locked -- --test-threads=1
 
-      - name: Test opt-in compare CLI feature
-        run: cargo test --release --locked -p mmcad-cli --features compare --test compare_cli -- --test-threads=1
-
       - name: Clippy strict (clean and new crates/tests)
         run: |
           cargo clippy --no-deps --locked -p mmcad-ir -p mmcad-model -p mmcad-mesh -p mmcad-rig -p mmcad-mech -p mmcad-mcp -p mmcad-server -p mmcad-wasm --all-targets -- -D warnings
@@ -74,3 +71,6 @@ jobs:
 
       - name: Run budget, isolation, license gates and self-tests
         run: ./scripts/run_ci_gates.sh
+
+      - name: Test opt-in compare CLI feature
+        run: cargo test --release --locked -p mmcad-cli --features compare --test compare_cli -- --test-threads=1
