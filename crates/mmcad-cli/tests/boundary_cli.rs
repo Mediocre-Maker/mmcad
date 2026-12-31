@@ -62,3 +62,39 @@ fn test_cli_rejects_oversized_stdin_and_mesh_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_help_json_and_no_strict_overflow() {
+    let out_help = Command::new(mmcad_bin())
+        .args(["eval", "--help", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out_help.status.code(), Some(0));
+    let help_txt = String::from_utf8(out_help.stdout).unwrap();
+    assert_eq!(help_txt.trim().lines().count(), 1);
+    let help_json: serde_json::Value = serde_json::from_str(help_txt.trim()).unwrap();
+    assert!(help_json.is_object());
+
+    let out_ovf = Command::new(mmcad_bin())
+        .args([
+            "eval",
+            "--no-strict",
+            "--json",
+            "-e",
+            "b = box(1,1,1) | move(1e308,0,0) | move(1e308,0,0)",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out_ovf.status.code(), Some(1));
+    let ovf_txt = String::from_utf8(out_ovf.stdout).unwrap();
+    assert_eq!(ovf_txt.trim().lines().count(), 1);
+    let ovf_json: serde_json::Value = serde_json::from_str(ovf_txt.trim()).unwrap();
+    assert_eq!(ovf_json["ok"], false);
+    assert_eq!(ovf_json["exit_code"], 1);
+}

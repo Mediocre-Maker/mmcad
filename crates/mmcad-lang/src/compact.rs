@@ -7,16 +7,40 @@ use mmcad_core::{PolyMesh, Scene};
 
 #[cold]
 #[inline(never)]
+fn fmt_lc(line: usize, col: usize, args: std::fmt::Arguments<'_>) -> String {
+    format!("line {line}, col {col}: {args}")
+}
+
+#[cold]
+#[inline(never)]
+fn fmt_lc_disp(line: usize, col: usize, err: &dyn std::fmt::Display) -> String {
+    format!("line {line}, col {col}: {err}")
+}
+
+#[inline(always)]
+fn err_lc<T>(line: usize, col: usize, args: std::fmt::Arguments<'_>) -> Result<T, String> {
+    Err(fmt_lc(line, col, args))
+}
+
+#[inline(always)]
+fn map_err_lc<T, E: std::fmt::Display>(res: Result<T, E>, line: usize, col: usize) -> Result<T, String> {
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => Err(fmt_lc_disp(line, col, &e)),
+    }
+}
+
+#[inline(never)]
 fn parse_finite_atom(s: &str, full: &str, line: usize, col: usize) -> Result<f64, String> {
     let low = s.to_ascii_lowercase();
     if matches!(low.as_str(), "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity") {
-        return Err(format!("line {line}, col {col}: non-finite numeric literal '{s}'"));
+        return err_lc(line, col, format_args!("non-finite numeric literal '{s}'"));
     }
     let v = s
         .parse::<f64>()
         .map_err(|_| format!("line {line}, col {col}: expected number, got '{full}'"))?;
     if !v.is_finite() {
-        return Err(format!("line {line}, col {col}: non-finite numeric literal '{s}'"));
+        return err_lc(line, col, format_args!("non-finite numeric literal '{s}'"));
     }
     Ok(v)
 }
@@ -28,11 +52,11 @@ fn parse_f(s: &str, line: usize, col: usize) -> Result<f64, String> {
         let x = parse_finite_atom(a, s, line, col)?;
         let y = parse_finite_atom(b, s, line, col)?;
         if y == 0.0 {
-            return Err(format!("line {line}, col {col}: division by zero in '{s}'"));
+            return err_lc(line, col, format_args!("division by zero in '{s}'"));
         }
         let r = x / y;
         if !r.is_finite() {
-            return Err(format!("line {line}, col {col}: non-finite numeric result in '{s}'"));
+            return err_lc(line, col, format_args!("non-finite numeric result in '{s}'"));
         }
         return Ok(r);
     }
@@ -40,11 +64,11 @@ fn parse_f(s: &str, line: usize, col: usize) -> Result<f64, String> {
         let x = parse_finite_atom(a, s, line, col)?;
         let y = parse_finite_atom(b, s, line, col)?;
         if y == 0.0 {
-            return Err(format!("line {line}, col {col}: modulo by zero in '{s}'"));
+            return err_lc(line, col, format_args!("modulo by zero in '{s}'"));
         }
         let r = x % y;
         if !r.is_finite() {
-            return Err(format!("line {line}, col {col}: non-finite numeric result in '{s}'"));
+            return err_lc(line, col, format_args!("non-finite numeric result in '{s}'"));
         }
         return Ok(r);
     }
@@ -53,38 +77,36 @@ fn parse_f(s: &str, line: usize, col: usize) -> Result<f64, String> {
         let y = parse_finite_atom(b, s, line, col)?;
         let r = x * y;
         if !r.is_finite() {
-            return Err(format!("line {line}, col {col}: non-finite numeric result in '{s}'"));
+            return err_lc(line, col, format_args!("non-finite numeric result in '{s}'"));
         }
         return Ok(r);
     }
     parse_finite_atom(s, s, line, col)
 }
 
-#[cold]
+#[inline(never)]
 fn parse_axis_tok(s: &str, line: usize, col: usize) -> Result<char, String> {
     match s {
         "x" | "X" => Ok('x'),
         "y" | "Y" => Ok('y'),
         "z" | "Z" => Ok('z'),
-        _ => Err(format!(
-            "line {line}, col {col}: invalid axis '{s}' (expected x, y, or z)"
-        )),
+        _ => err_lc(line, col, format_args!("invalid axis '{s}' (expected x, y, or z)")),
     }
 }
 
-#[cold]
+#[inline(never)]
 fn parse_pair(s: &str, line: usize, col: usize) -> Result<(f64, f64), String> {
-    let (a, b) = s
-        .split_once(',')
-        .ok_or_else(|| format!("line {line}, col {col}: expected 'r,z' pair, got '{s}'"))?;
+    let Some((a, b)) = s.split_once(',') else {
+        return err_lc(line, col, format_args!("expected 'r,z' pair, got '{s}'"));
+    };
     Ok((parse_f(a, line, col)?, parse_f(b, line, col + a.len() + 1)?))
 }
 
-#[cold]
+#[inline(never)]
 fn parse_triple(s: &str, line: usize, col: usize) -> Result<Vec3, String> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 3 {
-        return Err(format!("line {line}, col {col}: expected 'x,y,z' triple, got '{s}'"));
+        return err_lc(line, col, format_args!("expected 'x,y,z' triple, got '{s}'"));
     }
     let c1 = col + parts[0].len() + 1;
     let c2 = c1 + parts[1].len() + 1;
@@ -543,12 +565,24 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 }
                 let id = tokens[1].0.as_str();
                 let (mut mesh, _, placements) = parse_prim(scene, &tokens, 2, line)?;
+                if placements.len() > 1 {
+                    return err_lc(
+                        line,
+                        cmd_col,
+                        format_args!("multiple '@' placements are only valid on add/sub/int"),
+                    );
+                }
                 if placements[0].len_sq() > 1e-12 {
                     mesh.translate(placements[0]);
                 }
-                scene
-                    .set_part(id, mesh)
-                    .map_err(|e| format!("line {line}, col {cmd_col}: {e}"))?;
+                if mesh.verts.iter().any(|v| !v.is_finite()) {
+                    return err_lc(
+                        line,
+                        cmd_col,
+                        format_args!("non-finite vertex coordinates after transform"),
+                    );
+                }
+                map_err_lc(scene.set_part(id, mesh), line, cmd_col)?;
             }
             "add" | "sub" | "int" => {
                 if tokens.len() < 3 {
@@ -795,12 +829,24 @@ pub fn eval_compact(scene: &mut Scene, src: &str) -> Result<(), String> {
                 reordered.push(tokens[0].clone());
                 reordered.extend(tokens[2..].iter().cloned());
                 let (mut mesh, _, placements) = parse_prim(scene, &reordered, 0, line)?;
+                if placements.len() > 1 {
+                    return err_lc(
+                        line,
+                        cmd_col,
+                        format_args!("multiple '@' placements are only valid on add/sub/int"),
+                    );
+                }
                 if placements[0].len_sq() > 1e-12 {
                     mesh.translate(placements[0]);
                 }
-                scene
-                    .set_part(id, mesh)
-                    .map_err(|e| format!("line {line}, col {cmd_col}: {e}"))?;
+                if mesh.verts.iter().any(|v| !v.is_finite()) {
+                    return err_lc(
+                        line,
+                        cmd_col,
+                        format_args!("non-finite vertex coordinates after transform"),
+                    );
+                }
+                map_err_lc(scene.set_part(id, mesh), line, cmd_col)?;
             }
             other => {
                 return Err(format!(

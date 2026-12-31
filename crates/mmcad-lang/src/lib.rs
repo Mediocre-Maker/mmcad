@@ -287,7 +287,7 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Mmcad-Pipe // Remesh, Bisect & Import:\n\
              - `remesh(voxel_size=0.08)` — pure-Rust Surface Nets voxel remesh (heals dirty/multi-shell meshes to watertight)\n\
              - `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — exact watertight half-space plane cut + planar cap\n\
-             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in mmcad-server)"
+             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or in-memory asset key)"
         ),
         "scene" => Ok(
             "Mmcad-Pipe // Multi-Object glTF Scene Graph, Rendering & Materials:\n\

@@ -100,6 +100,12 @@ def _test_license_gate() -> None:
     errs = check_licenses.audit_metadata(missing_lic)
     _assert(any("dep-1@1.0.0" in e for e in errs), f"expected missing license error, got {errs}")
 
+    _assert(not check_licenses.audit_package_json({"dependencies": {}}), "expected empty npm deps to pass")
+    errs = check_licenses.audit_package_json({"dependencies": {"foo": "1.0.0"}})
+    _assert(any("dependencies" in e and "foo" in e for e in errs), f"expected npm dep rejection, got {errs}")
+    errs = check_licenses.audit_package_json({"optionalDependencies": {"bar": "2.0.0"}})
+    _assert(any("optionalDependencies" in e and "bar" in e for e in errs), f"expected optionalDep rejection, got {errs}")
+
 
 def _test_isolation_gate() -> None:
     defaults = sorted(check_opt_in_isolation.EXPECTED_DEFAULT_MEMBERS)
@@ -159,6 +165,28 @@ def _test_isolation_gate() -> None:
     _assert(any("wasm gzip" in e for e in errs), f"expected wasm gzip delta error, got {errs}")
     errs = check_opt_in_isolation.check_binary_deltas(100, 100, 50, 50, 20, 20, b"ab", b"a")
     _assert(any("wire mismatch" in e for e in errs), f"expected mcp wire mismatch, got {errs}")
+
+    _assert(
+        not check_opt_in_isolation.check_feature_tree_output(
+            "mmcad-cli", 'mmcad-cli v0.4.1\nmmcad-core feature "default"\nmmcad-ir v0.4.1\n'
+        ),
+        "expected clean feature tree to pass",
+    )
+    errs = check_opt_in_isolation.check_feature_tree_output(
+        "mmcad-cli", 'mmcad-core feature "inflate"\nmmcad-cli feature "compare"\n'
+    )
+    _assert(
+        any("mmcad-core/inflate" in e for e in errs) and any("mmcad-cli/compare" in e for e in errs),
+        f"expected opt-in feature detection, got {errs}",
+    )
+    _assert(
+        not check_opt_in_isolation.check_binary_markers("clean", b"mmcad_mesh default"),
+        "expected 3MF default mmcad_mesh name not to trigger false positive",
+    )
+    errs = check_opt_in_isolation.check_binary_markers("dirty", b"error from mmcad-model here")
+    _assert(any("mmcad-model" in e for e in errs), f"expected hyphenated marker detection, got {errs}")
+    errs = check_opt_in_isolation.check_binary_markers("dirty2", b"mmcad-server error")
+    _assert(any("mmcad-server" in e for e in errs), f"expected mmcad-server marker detection, got {errs}")
 
 
 def _test_budget_gate(encoding) -> None:

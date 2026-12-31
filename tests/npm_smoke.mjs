@@ -530,7 +530,94 @@ assert wall_around_hole(box(20, 10, 4, z0=0) | cut(cyl(2, 12), tag="h"), "h") >=
   for (const idx of [2, 3, 4]) {
     assert.equal(mcpBoundary[idx].result.isError, true, `expected isError=true for response ${idx}`);
   }
-  console.log("PASS 9/9: Issue #12 DSL & MCP boundary hardening (non-finite/axis/dup arg, >8 MiB frame recovery, empty args)");
+
+  // Subcommand --help (must exit 0 immediately without ENOENT or blocking on stdin)
+  for (const sub of ["eval", "render", "draw", "spec", "mcp"]) {
+    const hOut = execFileSync(process.execPath, [cli, sub, "--help"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf-8",
+      timeout: 5000,
+    });
+    assert.ok(hOut.includes("USAGE:"), `expected USAGE for ${sub} --help, got: ${hOut}`);
+  }
+  const hJsonRaw = execFileSync(process.execPath, [cli, "eval", "--help", "--json"], {
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf-8",
+    timeout: 5000,
+  });
+  assert.equal(hJsonRaw.trim().split("\n").length, 1);
+  const hJson = JSON.parse(hJsonRaw.trim());
+  assert.equal(hJson.ok, true);
+  assert.equal(hJson.exit_code, 0);
+
+  // --json error contract on missing file and oversized stdin
+  const runCliAsync = (args, inputBuf = null) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, ...args], { stdio: ["pipe", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d.toString()));
+      child.stderr.on("data", (d) => (stderr += d.toString()));
+      child.stdin.on("error", () => {});
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      if (inputBuf !== null) child.stdin.end(inputBuf);
+      else child.stdin.end();
+    });
+
+  const missingRes = await runCliAsync(["eval", join(tmp, "does_not_exist.fp"), "--json"]);
+  assert.equal(missingRes.code, 1);
+  assert.equal(missingRes.stdout.trim().split("\n").length, 1);
+  assert.equal(JSON.parse(missingRes.stdout.trim()).ok, false);
+  assert.ok(missingRes.stderr.includes("ERR:"));
+
+  const bigStdinRes = await runCliAsync(["eval", "--json", "-"], Buffer.alloc(4 * 1024 * 1024 + 64, 0x23));
+  assert.equal(bigStdinRes.code, 1);
+  assert.equal(bigStdinRes.stdout.trim().split("\n").length, 1);
+  const bigStdinJson = JSON.parse(bigStdinRes.stdout.trim());
+  assert.equal(bigStdinJson.ok, false);
+  assert.equal(bigStdinJson.exit_code, 1);
+  assert.ok(bigStdinJson.error.includes("exceeds max size"), bigStdinJson.error);
+  assert.ok(bigStdinRes.stderr.includes("ERR:"));
+
+  // Bounded streaming FIFO read (Linux/POSIX)
+  if (process.platform !== "win32") {
+    const fifoPath = join(tmp, "huge_stream.fp");
+    execFileSync("mkfifo", [fifoPath]);
+    const fifoChild = spawn(process.execPath, [cli, "eval", fifoPath, "--json"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let fOut = "";
+    let fErr = "";
+    fifoChild.stdout.on("data", (d) => (fOut += d.toString()));
+    fifoChild.stderr.on("data", (d) => (fErr += d.toString()));
+    const fifoDone = new Promise((resolve, reject) => {
+      fifoChild.on("error", reject);
+      fifoChild.on("close", (code) => resolve({ code, stdout: fOut, stderr: fErr }));
+    });
+    const writer = fsMod.createWriteStream(fifoPath);
+    writer.on("error", () => {});
+    const chunk = Buffer.alloc(256 * 1024, 0x23);
+    for (let i = 0; i < 24; i++) {
+      if (fifoChild.exitCode !== null) break;
+      try {
+        writer.write(chunk);
+      } catch {
+        break;
+      }
+    }
+    writer.end();
+    const fifoRes = await fifoDone;
+    assert.equal(fifoRes.code, 1);
+    assert.equal(fifoRes.stdout.trim().split("\n").length, 1);
+    const fifoJson = JSON.parse(fifoRes.stdout.trim());
+    assert.equal(fifoJson.ok, false);
+    assert.equal(fifoJson.exit_code, 1);
+    assert.ok(fifoJson.error.includes("exceeds max size"), fifoJson.error);
+    assert.ok(fifoRes.stderr.includes("ERR:"));
+  }
+
+  console.log("PASS 9/9: Issue #12 DSL & MCP boundary hardening (non-finite/axis/dup arg, >8 MiB frame recovery, empty args, streaming FIFO, --help, --json errors)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

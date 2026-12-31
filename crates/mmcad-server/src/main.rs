@@ -354,6 +354,23 @@ fn handle_process(body: &[u8]) -> HttpResponse {
     }
 }
 
+const MAX_HEADER_LINE_BYTES: usize = 65_536;
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    let n = reader.take((max_bytes + 1) as u64).read_line(buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "header line too long",
+        ));
+    }
+    Ok(n)
+}
+
 fn handle_connection(mut stream: TcpStream, workers: usize) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -364,8 +381,18 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     });
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-        return;
+    match read_line_bounded(&mut reader, &mut req_line, MAX_HEADER_LINE_BYTES) {
+        Ok(0) | Err(_) if req_line.len() <= MAX_HEADER_LINE_BYTES => return,
+        Err(_) => {
+            HttpResponse::json(
+                431,
+                "Request Header Fields Too Large",
+                json!({ "error": "request line exceeds max length" }),
+            )
+            .write_to(&mut stream);
+            return;
+        }
+        Ok(_) => {}
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
@@ -378,8 +405,18 @@ fn handle_connection(mut stream: TcpStream, workers: usize) {
     let mut headers: HashMap<String, String> = HashMap::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match read_line_bounded(&mut reader, &mut line, MAX_HEADER_LINE_BYTES) {
+            Ok(0) => break,
+            Err(_) => {
+                HttpResponse::json(
+                    431,
+                    "Request Header Fields Too Large",
+                    json!({ "error": "header line exceeds max length" }),
+                )
+                .write_to(&mut stream);
+                return;
+            }
+            Ok(_) => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -471,5 +508,26 @@ fn main() {
             }
             Err(e) => eprintln!("WARN: accept failed: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn test_read_line_bounded_accepts_normal_and_rejects_oversized() {
+        let mut ok_reader = BufReader::new(Cursor::new(b"GET /health HTTP/1.1\r\n".to_vec()));
+        let mut line = String::new();
+        assert!(read_line_bounded(&mut ok_reader, &mut line, 64).is_ok());
+        assert_eq!(line, "GET /health HTTP/1.1\r\n");
+
+        let huge = vec![b'a'; MAX_HEADER_LINE_BYTES + 16];
+        let mut bad_reader = BufReader::new(Cursor::new(huge));
+        let mut bad_line = String::new();
+        let err = read_line_bounded(&mut bad_reader, &mut bad_line, MAX_HEADER_LINE_BYTES)
+            .expect_err("expected oversized header error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

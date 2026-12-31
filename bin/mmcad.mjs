@@ -4,15 +4,38 @@
  * Supports: eval, render, draw, spec, mcp, version, --help
  */
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadMmcad } from "../lib/index.mjs";
 
 const VERSION = "0.4.1";
 const MAX_SCRIPT_BYTES = 4 * 1024 * 1024;
+const CLI_COMMANDS = ["eval", "render", "draw", "spec", "mcp", "version"];
 
-function printHelp() {
+function exitCliError(code, msg, asJson) {
+  process.stderr.write(`ERR: ${msg}\n`);
+  if (asJson) {
+    process.stdout.write(JSON.stringify({ ok: false, exit_code: code, error: msg }) + "\n");
+  }
+  process.exit(code);
+}
+
+function printHelp(asJson = false) {
+  if (asJson) {
+    process.stdout.write(
+      JSON.stringify({
+        ok: true,
+        exit_code: 0,
+        tool: "mmcad",
+        version: VERSION,
+        runtime: "wasm",
+        commands: CLI_COMMANDS,
+      }) + "\n"
+    );
+    return;
+  }
   process.stdout.write(
     `mmcad ${VERSION} (WASM) — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\n` +
       `USAGE:\n` +
@@ -25,29 +48,36 @@ function printHelp() {
   );
 }
 
-async function readStdin() {
+async function readBoundedStream(stream, label) {
   const chunks = [];
   let total = 0;
-  for await (const chunk of process.stdin) {
-    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    total += buf.length;
-    if (total > MAX_SCRIPT_BYTES) {
-      throw new Error(`stdin script exceeds max size (${MAX_SCRIPT_BYTES} bytes)`);
+  try {
+    for await (const chunk of stream) {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > MAX_SCRIPT_BYTES) {
+        if (typeof stream.destroy === "function") stream.destroy();
+        throw new Error(`${label} exceeds max size (${MAX_SCRIPT_BYTES} bytes)`);
+      }
+      chunks.push(buf);
     }
-    chunks.push(buf);
+  } catch (err) {
+    if (typeof stream.destroy === "function" && !stream.destroyed) stream.destroy();
+    throw err;
   }
   return Buffer.concat(chunks).toString("utf-8");
+}
+
+async function readStdin() {
+  return readBoundedStream(process.stdin, "stdin script");
 }
 
 async function readScriptFile(path) {
   if (!path.trim()) {
     throw new Error("script file path must not be empty");
   }
-  const st = await stat(path);
-  if (st.isFile() && st.size > MAX_SCRIPT_BYTES) {
-    throw new Error(`script file '${path}' exceeds max size (${MAX_SCRIPT_BYTES} bytes)`);
-  }
-  return readFile(path, "utf-8");
+  const stream = createReadStream(path);
+  return readBoundedStream(stream, `script file '${path}'`);
 }
 
 function normPathCi(p) {
@@ -128,16 +158,29 @@ function previewVariantSlug(spec) {
   return entries.length > 0 ? entries.join("_") : null;
 }
 
+const TOP_ARGS = process.argv.slice(2);
+const TOP_AS_JSON = TOP_ARGS.includes("--json");
+
 async function main() {
-  const args = process.argv.slice(2);
+  const args = TOP_ARGS;
+  let asJson = TOP_AS_JSON;
   if (args.length === 0 || args[0] === "-h" || args[0] === "--help" || args[0] === "help") {
-    printHelp();
+    printHelp(asJson);
     return;
   }
 
   const cmd = args[0];
+  if (args.slice(1).some((a) => a === "-h" || a === "--help")) {
+    printHelp(asJson);
+    return;
+  }
+
   if (cmd === "version" || cmd === "--version" || cmd === "-V") {
-    process.stdout.write(`mmcad ${VERSION}\n`);
+    process.stdout.write(
+      asJson
+        ? JSON.stringify({ ok: true, exit_code: 0, tool: "mmcad", version: VERSION, license: "MIT" }) + "\n"
+        : `mmcad ${VERSION}\n`
+    );
     return;
   }
 
@@ -160,27 +203,31 @@ async function main() {
         topic = args[++i];
       } else if (args[i] === "--gbnf") {
         gbnf = true;
+      } else if (args[i] === "--json") {
+        asJson = true;
       } else if (!args[i].startsWith("-") && !symbol && !topic) {
         symbol = args[i];
       }
     }
     try {
-      process.stdout.write(engine.spec({ dialect, gbnf, topic, symbol }) + "\n");
+      const text = engine.spec({ dialect, gbnf, topic, symbol });
+      process.stdout.write(
+        asJson
+          ? JSON.stringify({ ok: true, exit_code: 0, dialect, gbnf, spec: text }) + "\n"
+          : text + "\n"
+      );
     } catch (err) {
-      process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-      process.exit(1);
+      exitCliError(1, err instanceof Error ? err.message : String(err), asJson);
     }
     return;
   }
 
   if (cmd !== "eval" && cmd !== "render" && cmd !== "draw") {
-    process.stderr.write(`ERR: unknown subcommand '${cmd}'. Run 'mmcad --help'.\n`);
-    process.exit(2);
+    exitCliError(2, `unknown subcommand '${cmd}'. Run 'mmcad --help'.`, asJson);
   }
 
   let dialect = "pipe";
   let strict = true;
-  let asJson = false;
   let cliUnit = null;
   let printCheckFlag = false;
   let minWall = 0.8;
@@ -204,34 +251,29 @@ async function main() {
     } else if (a === "--unit" || a === "-u") {
       cliUnit = args[++i];
       if (!cliUnit) {
-        process.stderr.write("ERR: --unit requires value (mm|cm|m|in)\n");
-        process.exit(2);
+        exitCliError(2, "--unit requires value (mm|cm|m|in)", asJson);
       }
     } else if (a === "--print-check") {
       printCheckFlag = true;
     } else if (a === "--min-wall") {
       minWall = Number(args[++i]);
       if (!Number.isFinite(minWall) || minWall <= 0) {
-        process.stderr.write("ERR: --min-wall must be a finite positive number (mm)\n");
-        process.exit(2);
+        exitCliError(2, "--min-wall must be a finite positive number (mm)", asJson);
       }
     } else if (a === "--max-overhang") {
       maxOverhang = Number(args[++i]);
       if (!Number.isFinite(maxOverhang) || maxOverhang <= 0 || maxOverhang >= 90) {
-        process.stderr.write("ERR: --max-overhang must be between 0 and 90 degrees\n");
-        process.exit(2);
+        exitCliError(2, "--max-overhang must be between 0 and 90 degrees", asJson);
       }
     } else if (a === "--bed") {
       bedSpec = args[++i];
       if (!bedSpec) {
-        process.stderr.write("ERR: --bed requires WxDxH in mm\n");
-        process.exit(2);
+        exitCliError(2, "--bed requires WxDxH in mm", asJson);
       }
     } else if (a === "--out" || a === "-o") {
       const p = args[++i];
       if (!p || !p.trim()) {
-        process.stderr.write("ERR: --out path must not be empty\n");
-        process.exit(1);
+        exitCliError(1, "--out path must not be empty", asJson);
       }
       if (cmd === "render") renderPath = p;
       else if (cmd === "draw") drawPath = p;
@@ -239,14 +281,12 @@ async function main() {
     } else if (a === "--render") {
       renderPath = args[++i];
       if (!renderPath || !renderPath.trim()) {
-        process.stderr.write("ERR: --render path must not be empty\n");
-        process.exit(1);
+        exitCliError(1, "--render path must not be empty", asJson);
       }
     } else if (a === "--draw") {
       drawPath = args[++i];
       if (!drawPath || !drawPath.trim()) {
-        process.stderr.write("ERR: --draw path must not be empty\n");
-        process.exit(1);
+        exitCliError(1, "--draw path must not be empty", asJson);
       }
     } else if (a === "--size") {
       renderSize = Number.parseInt(args[++i], 10) || 512;
@@ -259,15 +299,13 @@ async function main() {
     } else if (a === "--variant") {
       const v = args[++i];
       if (!v) {
-        process.stderr.write("ERR: --variant requires 'k=v;...'\n");
-        process.exit(1);
+        exitCliError(1, "--variant requires 'k=v;...'", asJson);
       }
       variants.push(v);
     } else if (a === "--out-dir") {
       outDir = args[++i];
       if (!outDir || !outDir.trim()) {
-        process.stderr.write("ERR: --out-dir requires directory path\n");
-        process.exit(1);
+        exitCliError(1, "--out-dir requires directory path", asJson);
       }
     } else if (a === "--strict") {
       strict = true;
@@ -280,26 +318,24 @@ async function main() {
     }
   }
 
-  const src = !inFile || inFile === "-" ? await readStdin() : await readScriptFile(inFile);
+  let src;
+  try {
+    src = !inFile || inFile === "-" ? await readStdin() : await readScriptFile(inFile);
+  } catch (err) {
+    exitCliError(1, err instanceof Error ? err.message : String(err), asJson);
+  }
   if (variants.length === 0) {
     const colErr = checkPathCollisionsCi([outPath, renderPath, drawPath].filter(Boolean));
     if (colErr) {
-      if (asJson) {
-        process.stdout.write(JSON.stringify({ ok: false, exit_code: 1, error: colErr }) + "\n");
-      } else {
-        process.stderr.write(`ERR: ${colErr}\n`);
-      }
-      process.exit(1);
+      exitCliError(1, colErr, asJson);
     }
   }
   if (variants.length > 0) {
     if (dialect !== "pipe") {
-      process.stderr.write("ERR: --variant is only supported for the 'pipe' dialect\n");
-      process.exit(1);
+      exitCliError(1, "--variant is only supported for the 'pipe' dialect", asJson);
     }
     if (!outDir && variants.length > 1 && outPath) {
-      process.stderr.write("ERR: multiple --variant flags require --out-dir <dir> instead of single --out <file>\n");
-      process.exit(1);
+      exitCliError(1, "multiple --variant flags require --out-dir <dir> instead of single --out <file>", asJson);
     }
     const stem = inFile && inFile !== "-" ? basename(inFile, extname(inFile)) : "part";
     const ext = outPath ? extname(outPath).replace(/^\./, "").toLowerCase() || "glb" : "glb";
@@ -311,12 +347,7 @@ async function main() {
       }
       const colErr = checkPathCollisionsCi(planned);
       if (colErr) {
-        if (asJson) {
-          process.stdout.write(JSON.stringify({ ok: false, exit_code: 1, error: colErr }) + "\n");
-        } else {
-          process.stderr.write(`ERR: ${colErr}\n`);
-        }
-        process.exit(1);
+        exitCliError(1, colErr, asJson);
       }
     }
     if (outDir) await mkdir(outDir, { recursive: true });
@@ -499,6 +530,5 @@ async function main() {
 }
 
 main().catch((err) => {
-  process.stderr.write(`ERR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+  exitCliError(1, err instanceof Error ? err.message : String(err), TOP_AS_JSON);
 });

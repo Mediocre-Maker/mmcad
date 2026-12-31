@@ -16,6 +16,8 @@ fn test_polymesh_ir_roundtrip_preserves_metadata_and_topology() {
     mesh.pivot = Some(Vec3::new(10.0, 0.0, 2.0));
     mesh.smooth_angle_deg = Some(35.0);
     mesh.weighted_normals = true;
+    mesh.allow_overlap = true;
+    mesh.inverted_shell = true;
     mesh.add_intent("press-fit");
     mesh.sharp_edges = vec![(0, 1)];
     extras_insert(
@@ -65,6 +67,8 @@ fn test_polymesh_ir_roundtrip_preserves_metadata_and_topology() {
     assert_eq!(restored.pivot, mesh.pivot);
     assert_eq!(restored.smooth_angle_deg, Some(35.0));
     assert!(restored.weighted_normals);
+    assert!(restored.allow_overlap);
+    assert!(restored.inverted_shell);
     assert_eq!(restored.intents, vec!["press-fit".to_string()]);
     assert_eq!(restored.sharp_edges, vec![(0, 1)]);
     assert_eq!(
@@ -132,4 +136,28 @@ fn test_scene_ir_roundtrip_deduplicates_shared_instances() {
     let li = restored.part_instance("left").unwrap();
     let ri = restored.part_instance("right").unwrap();
     assert!(Arc::ptr_eq(&li.proto, &ri.proto), "prototype Arc sharing preserved");
+}
+
+#[test]
+fn test_scene_ir_roundtrip_preserves_single_identity_instance() {
+    let proto = Arc::new(make_box(2.0, 2.0, 2.0, 1));
+    let mut scene = Scene::new();
+    scene
+        .set_instance(
+            "solo",
+            InstanceSpec {
+                proto,
+                translation: Vec3::ZERO,
+                rotation_deg: Vec3::ZERO,
+                scale: Vec3::splat(1.0),
+                node_extras: Vec::new(),
+                extra_sockets: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let ir = scene.to_ir();
+    assert!(ir.nodes[0].is_instance);
+    let restored = Scene::from_ir(&ir).unwrap();
+    assert!(restored.part_instance("solo").is_some());
 }

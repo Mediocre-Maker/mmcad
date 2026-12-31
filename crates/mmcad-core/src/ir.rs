@@ -1,5 +1,11 @@
-//! Re-export of the zero-dependency `mmcad-ir` crate and lossless conversions
-//! between `mmcad-core` (`PolyMesh`, `Scene`) and `mmcad-ir` (`IrMesh`, `IrScene`).
+//! Re-export of the zero-dependency `mmcad-ir` crate and conversions between
+//! `mmcad-core` (`PolyMesh`, `Scene`) and `mmcad-ir` (`IrMesh`, `IrScene`).
+//!
+//! Geometry, topology, materials, UVs, normals, colors, custom attributes,
+//! pivots, sockets, extras, intents, instancing (`is_instance`), and manifold
+//! flags (`allow_overlap`, `inverted_shell`) round-trip losslessly. Transient
+//! procedural/bake caches (`Material::shader`, `baked_texture`, `tip_frames`)
+//! are intentionally excluded from `mmcad-ir`.
 
 pub use mmcad_ir::*;
 
@@ -116,7 +122,9 @@ fn attr_kind_from_ir(k: IrAttrKind) -> CustomAttrKind {
 }
 
 impl PolyMesh {
-    /// Convert this [`PolyMesh`] losslessly into the shared zero-dependency [`IrMesh`].
+    /// Convert this [`PolyMesh`] into the shared zero-dependency [`IrMesh`],
+    /// preserving interchange geometry, metadata, and manifold flags
+    /// (omitting transient caches `Material::shader`, `baked_texture`, and `tip_frames`).
     pub fn to_ir(&self) -> IrMesh {
         let verts = self.verts.iter().map(|v| v.to_array()).collect();
         let faces = self
@@ -170,6 +178,8 @@ impl PolyMesh {
             node_extras: extras_to_ir(&self.node_extras),
             sockets: sockets_to_ir(&self.sockets),
             sharp_edges: self.sharp_edges.clone(),
+            allow_overlap: self.allow_overlap,
+            inverted_shell: self.inverted_shell,
         }
     }
 
@@ -225,6 +235,8 @@ impl PolyMesh {
         mesh.node_extras = extras_from_ir(&ir.node_extras);
         mesh.sockets = sockets_from_ir(&ir.sockets);
         mesh.sharp_edges = ir.sharp_edges.clone();
+        mesh.allow_overlap = ir.allow_overlap;
+        mesh.inverted_shell = ir.inverted_shell;
         Ok(mesh)
     }
 }
@@ -269,6 +281,7 @@ impl Scene {
                     parent: None,
                     sockets: sockets_to_ir(&inst.extra_sockets),
                     extras: extras_to_ir(&inst.node_extras),
+                    is_instance: true,
                 });
             } else if let Ok(part) = self.get_part(&name) {
                 let key = Arc::as_ptr(part) as usize;
@@ -284,6 +297,7 @@ impl Scene {
                     parent: None,
                     sockets: Vec::new(),
                     extras: Vec::new(),
+                    is_instance: false,
                 });
             }
         }
@@ -329,7 +343,8 @@ impl Scene {
                 ));
             };
             let is_default_tr = node.transform == IrTransform::default();
-            if is_default_tr
+            if !node.is_instance
+                && is_default_tr
                 && node.extras.is_empty()
                 && node.sockets.is_empty()
                 && ref_counts[mi] == 1

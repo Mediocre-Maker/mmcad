@@ -51,6 +51,15 @@ pub enum EdgeSelector {
     Not(Box<EdgeSelector>),
 }
 
+fn parse_finite_f64(raw: &str, label: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let v = trimmed.parse::<f64>().map_err(|e| e.to_string())?;
+    if !v.is_finite() {
+        return Err(format!("{label} must be finite (got '{trimmed}')"));
+    }
+    Ok(v)
+}
+
 impl FaceSelector {
     pub fn parse_simple(s: &str) -> Result<Self, String> {
         let s = s.trim();
@@ -79,17 +88,17 @@ impl FaceSelector {
                     }
                     Ok(Self::Tag(t.to_string()))
                 } else if let Some(rest) = s.strip_prefix("z>").or_else(|| s.strip_prefix("Z>")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordGt { axis: 'z', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordGt { axis: 'z', val })
                 } else if let Some(rest) = s.strip_prefix("z<").or_else(|| s.strip_prefix("Z<")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordLt { axis: 'z', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordLt { axis: 'z', val })
                 } else if let Some(rest) = s.strip_prefix("x>").or_else(|| s.strip_prefix("X>")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordGt { axis: 'x', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordGt { axis: 'x', val })
                 } else if let Some(rest) = s.strip_prefix("x<").or_else(|| s.strip_prefix("X<")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordLt { axis: 'x', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordLt { axis: 'x', val })
                 } else if let Some(rest) = s.strip_prefix("y>").or_else(|| s.strip_prefix("Y>")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordGt { axis: 'y', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordGt { axis: 'y', val })
                 } else if let Some(rest) = s.strip_prefix("y<").or_else(|| s.strip_prefix("Y<")) {
-                    rest.trim().parse::<f64>().map(|val| Self::CoordLt { axis: 'y', val }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "face selector coordinate").map(|val| Self::CoordLt { axis: 'y', val })
                 } else {
                     // Fallback: treat bare identifier as a semantic tag
                     Ok(Self::Tag(s.to_string()))
@@ -171,9 +180,9 @@ impl EdgeSelector {
             "boundary" => Ok(Self::Boundary),
             _ => {
                 if let Some(rest) = s.get(6..).filter(|_| s.len() >= 6 && s[..6].eq_ignore_ascii_case("sharp:")) {
-                    rest.trim().parse::<f64>().map(|min_deg| Self::Sharp { min_deg }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "edge selector angle").map(|min_deg| Self::Sharp { min_deg })
                 } else if let Some(rest) = s.get(9..).filter(|_| s.len() >= 9 && s[..9].eq_ignore_ascii_case("dihedral>")) {
-                    rest.trim().parse::<f64>().map(|min_deg| Self::Sharp { min_deg }).map_err(|e| e.to_string())
+                    parse_finite_f64(rest, "edge selector angle").map(|min_deg| Self::Sharp { min_deg })
                 } else {
                     Err(format!("unknown edge selector '{s}' (valid: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, sharp, sharp:<deg>, boundary)"))
                 }

@@ -178,6 +178,8 @@ pub struct IrMesh {
     pub node_extras: IrExtrasMap,
     pub sockets: Vec<IrSocket>,
     pub sharp_edges: Vec<(usize, usize)>,
+    pub allow_overlap: bool,
+    pub inverted_shell: bool,
 }
 
 fn is_finite3(v: [f64; 3]) -> bool {
@@ -271,7 +273,7 @@ impl IrMesh {
                     ));
                 }
             }
-            if nm > 0 && (f.mat_id as usize) >= nm {
+            if (nm == 0 && f.mat_id != 0) || (nm > 0 && (f.mat_id as usize) >= nm) {
                 return Err(format!(
                     "ir_mesh: face {fi} references mat_id {} out of bounds ({nm})",
                     f.mat_id
@@ -327,9 +329,16 @@ impl IrMesh {
                 }
             }
         }
+        let mut seen_attrs: HashSet<&str> = HashSet::with_capacity(self.custom_attrs.len());
         for attr in &self.custom_attrs {
             if attr.name.trim().is_empty() {
                 return Err("ir_mesh: custom attribute name must not be empty".to_string());
+            }
+            if !seen_attrs.insert(attr.name.as_str()) {
+                return Err(format!(
+                    "ir_mesh: duplicate custom attribute '{}'",
+                    attr.name
+                ));
             }
             if attr.corners.len() != self.faces.len() {
                 return Err(format!(
@@ -429,7 +438,7 @@ impl Default for IrTransform {
 }
 
 /// Scene-graph node referencing an optional mesh prototype and optional parent node.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrNode {
     pub name: String,
     pub mesh_index: Option<usize>,
@@ -437,6 +446,7 @@ pub struct IrNode {
     pub parent: Option<usize>,
     pub sockets: Vec<IrSocket>,
     pub extras: IrExtrasMap,
+    pub is_instance: bool,
 }
 
 /// Multi-node scene representation shared across core and opt-in crates.
@@ -595,6 +605,27 @@ mod tests {
         let mut bad_uv = m.clone();
         bad_uv.faces[0].uvs.pop();
         assert!(bad_uv.validate().is_err());
+
+        let mut bad_mat = m.clone();
+        bad_mat.materials.clear();
+        bad_mat.faces[0].mat_id = 1;
+        assert!(bad_mat.validate().unwrap_err().contains("mat_id"));
+
+        let mut dup_attr = m.clone();
+        dup_attr.custom_attrs.push(IrCustomAttr {
+            name: "_MASK".to_string(),
+            kind: IrAttrKind::Vec3,
+            corners: vec![vec![[1.0, 0.0, 0.0, 0.0]; 4]],
+        });
+        dup_attr.custom_attrs.push(IrCustomAttr {
+            name: "_MASK".to_string(),
+            kind: IrAttrKind::Vec3,
+            corners: vec![vec![[0.0, 1.0, 0.0, 0.0]; 4]],
+        });
+        assert!(dup_attr
+            .validate()
+            .unwrap_err()
+            .contains("duplicate custom attribute"));
     }
 
     #[test]
@@ -606,18 +637,14 @@ mod tests {
                 IrNode {
                     name: "a".to_string(),
                     mesh_index: Some(0),
-                    transform: IrTransform::default(),
                     parent: Some(1),
-                    sockets: Vec::new(),
-                    extras: Vec::new(),
+                    ..IrNode::default()
                 },
                 IrNode {
                     name: "b".to_string(),
                     mesh_index: Some(0),
-                    transform: IrTransform::default(),
                     parent: Some(0),
-                    sockets: Vec::new(),
-                    extras: Vec::new(),
+                    ..IrNode::default()
                 },
             ],
             intents: Vec::new(),

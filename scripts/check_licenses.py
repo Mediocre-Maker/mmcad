@@ -160,6 +160,22 @@ def audit_metadata(
     return errors
 
 
+def audit_package_json(pkg_json: dict) -> list[str]:
+    """Ensure package.json stays zero-dependency across all dependency sections."""
+    errors: list[str] = []
+    for section in ("dependencies", "optionalDependencies", "peerDependencies", "devDependencies"):
+        deps = pkg_json.get(section)
+        if deps is None:
+            continue
+        if not isinstance(deps, dict):
+            errors.append(f"package.json '{section}' must be an object")
+        elif deps:
+            errors.append(
+                f"package.json '{section}' must be empty, found: {sorted(deps.keys())}"
+            )
+    return errors
+
+
 def load_cargo_metadata(repo_root: Path) -> dict:
     proc = subprocess.run(
         ["cargo", "metadata", "--locked", "--format-version", "1"],
@@ -175,6 +191,10 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     metadata = load_cargo_metadata(repo_root)
     errors = audit_metadata(metadata)
+    pkg_path = repo_root / "package.json"
+    if pkg_path.exists():
+        pkg_json = json.loads(pkg_path.read_text(encoding="utf-8"))
+        errors.extend(audit_package_json(pkg_json))
     external_count = sum(1 for p in metadata["packages"] if p.get("source") is not None)
     workspace_count = len(metadata.get("workspace_members", []))
     if errors:
@@ -184,7 +204,7 @@ def main() -> int:
         return 1
     print(
         f"PASS license gate: workspace={workspace_count} external={external_count}/{MAX_EXTERNAL_CRATES} "
-        f"(all match strict SPDX whitelist)"
+        f"npm_deps=0 (all match strict SPDX whitelist)"
     )
     return 0
 

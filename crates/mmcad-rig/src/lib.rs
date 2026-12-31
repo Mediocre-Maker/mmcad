@@ -84,6 +84,7 @@ mod tests {
                     extras: Vec::new(),
                 }],
                 extras: Vec::new(),
+                is_instance: false,
             }],
             ..IrScene::default()
         };

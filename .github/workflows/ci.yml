@@ -8,6 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "4"
+  TIKTOKEN_CACHE_DIR: ${{ github.workspace }}/.cache/tiktoken
 
 jobs:
   verify:
@@ -28,8 +29,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache tiktoken encoding
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.cache/tiktoken
+          key: tiktoken-o200k-v1
+
       - name: Install tiktoken
-        run: python3 -m pip install --disable-pip-version-check tiktoken
+        run: python3 -m pip install --disable-pip-version-check "tiktoken>=0.8,<1"
 
       - name: Test default core workspace members
         run: cargo test --release --locked -- --test-threads=1
@@ -42,7 +49,8 @@ jobs:
 
       - name: Clippy strict (clean and new crates/tests)
         run: |
-          cargo clippy --no-deps --locked -p mmcad-ir -p mmcad-model -p mmcad-mesh -p mmcad-rig -p mmcad-mech -p mmcad-mcp -p mmcad-server --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p mmcad-ir -p mmcad-model -p mmcad-mesh -p mmcad-rig -p mmcad-mech -p mmcad-mcp -p mmcad-server -p mmcad-wasm --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p mmcad-core --test ir_roundtrip -- -D warnings
           cargo clippy --no-deps --locked -p mmcad-lang --test input_boundary_hardening -- -D warnings
           cargo clippy --no-deps --locked -p mmcad-cli --test boundary_cli -- -D warnings
 
@@ -52,10 +60,16 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked
 
+      - name: Verify committed wasm/mmcad.wasm before rebuild
+        run: |
+          python3 scripts/check_budgets.py
+          python3 scripts/check_opt_in_isolation.py --skip-rebuild
+          npm test
+
       - name: Build WASM bundle
         run: npm run build:wasm
 
-      - name: Run npm/WASM/MCP smoke tests
+      - name: Run npm/WASM/MCP smoke tests on rebuilt bundle
         run: npm test
 
       - name: Run budget, isolation, license gates and self-tests

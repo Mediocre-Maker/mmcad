@@ -338,7 +338,7 @@ fn handle_baseline(
     }
     let bp = cmp_path?;
     let raw_bytes = read_file_bounded(bp, MAX_SCRIPT_BYTES, "baseline JSON")
-        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e));
+        .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &format!("cannot read baseline '{}': {e}", bp.display())));
     let raw = std::str::from_utf8(&raw_bytes).unwrap_or_else(|e| {
         exit_error(
             as_json,
@@ -436,12 +436,22 @@ fn build_schema_json() -> Value {
 }
 
 #[cold]
+fn print_help_or_schema(bin: &str, as_json: bool) {
+    if as_json {
+        let schema = build_schema_json();
+        println!("{}", serde_json::to_string(&schema).unwrap());
+    } else {
+        print_help(bin);
+    }
+}
+
+#[cold]
 fn cmd_schema(args: &[String], bin: &str, as_json: bool) {
     for arg in args {
         match arg.as_str() {
             "--json" => {}
-            "-h" | "--help" if !as_json => {
-                print_help(bin);
+            "-h" | "--help" => {
+                print_help_or_schema(bin, as_json);
                 return;
             }
             other => exit_error(as_json, EXIT_ERROR, &format!("unknown argument '{other}' for schema")),
@@ -460,8 +470,8 @@ fn cmd_version(args: &[String], bin: &str, as_json: bool) {
     for arg in args {
         match arg.as_str() {
             "--json" => {}
-            "-h" | "--help" if !as_json => {
-                print_help(bin);
+            "-h" | "--help" => {
+                print_help_or_schema(bin, as_json);
                 return;
             }
             other => exit_error(as_json, EXIT_ERROR, &format!("unknown argument '{other}' for version")),
@@ -512,8 +522,8 @@ fn cmd_spec(args: &[String], bin: &str, as_json: bool) {
                 }
                 i += 1;
             }
-            "-h" | "--help" if !as_json => {
-                print_help(bin);
+            "-h" | "--help" => {
+                print_help_or_schema(bin, as_json);
                 return;
             }
             other if other.starts_with('-') => {
@@ -674,7 +684,7 @@ fn load_script(expr: Option<String>, in_file: Option<String>, as_json: bool) -> 
                 exit_error(as_json, EXIT_ERROR, "script file path must not be empty");
             }
             read_file_bounded(Path::new(path), MAX_SCRIPT_BYTES, "script file")
-                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &e))
+                .unwrap_or_else(|e| exit_error(as_json, EXIT_ERROR, &format!("cannot read '{path}': {e}")))
         }
     };
     String::from_utf8(bytes)
@@ -898,8 +908,8 @@ fn cmd_script(mode: ScriptMode, args: &[String], bin: &str, as_json: bool) {
                 let val = take_val(args, &mut i, inline, flag, "x,y,z point", as_json);
                 render_focus = Some(parse_focus_vec3(&val, as_json));
             }
-            "-h" | "--help" if !as_json => {
-                print_help(bin);
+            "-h" | "--help" => {
+                print_help_or_schema(bin, as_json);
                 return;
             }
             other if other.starts_with('-') => {
@@ -1693,8 +1703,8 @@ fn cmd_inspect(args: &[String], bin: &str, as_json: bool) {
                 }
                 i += 1;
             }
-            "-h" | "--help" if !as_json => {
-                print_help(bin);
+            "-h" | "--help" => {
+                print_help_or_schema(bin, as_json);
                 return;
             }
             other if other.starts_with('-') => {

@@ -71,6 +71,8 @@ pub extern "C" fn mmcad_alloc(len: usize) -> *mut u8 {
 }
 
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
         unsafe {
@@ -109,6 +111,8 @@ pub extern "C" fn mmcad_spec(dialect: u32, gbnf: u32) -> u32 {
 
 /// Look up a single symbol or topic spec string.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_spec_lookup(ptr: *const u8, len: usize, prefer_symbol: u32) -> u32 {
     let query = match unsafe { read_utf8(ptr, len) } {
         Ok(s) => s,
@@ -173,6 +177,8 @@ fn err_json(msg: &str) -> String {
 /// Evaluate script in session; sets result buffer to JSON Observation (or error string).
 /// dialect: 0 = pipe, 1 = compact.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_eval(
     id: u32,
     code_ptr: *const u8,
@@ -203,6 +209,8 @@ pub extern "C" fn mmcad_session_eval(
 
 /// Evaluate script in session with an inline `--variant 'k=v;...'` binding override.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_eval_variant(
     id: u32,
     code_ptr: *const u8,
@@ -261,6 +269,8 @@ pub extern "C" fn mmcad_session_inspect(id: u32) -> u32 {
 
 /// Transactional control: action = checkpoint|rollback|undo|reset.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_tx(
     id: u32,
     action_ptr: *const u8,
@@ -311,6 +321,8 @@ pub extern "C" fn mmcad_session_tx(
 /// Export mesh bytes for format (`glb`, `obj`, `stl`, `3mf`, `step`, `stp`, `svg`, `png`).
 /// `part_len == 0` exports the default merged/latest part.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_export(
     id: u32,
     ext_ptr: *const u8,
@@ -324,6 +336,8 @@ pub extern "C" fn mmcad_session_export(
 
 /// Export mesh or full scene bytes with explicit `is_scene` and PNG `view` options.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_export_opts(
     id: u32,
     ext_ptr: *const u8,
@@ -413,6 +427,8 @@ pub extern "C" fn mmcad_session_export_opts(
 
 /// Set the scene's modeling length unit (`mm`, `cm`, `m`, `in`).
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_set_unit(id: u32, unit_ptr: *const u8, unit_len: usize) -> u32 {
     let unit_str = match unsafe { read_utf8(unit_ptr, unit_len) } {
         Ok(s) => s,
@@ -435,6 +451,8 @@ pub extern "C" fn mmcad_session_set_unit(id: u32, unit_ptr: *const u8, unit_len:
 /// Run 3D-printing DFM checks on the current (or named) part and return JSON PrintCheckReport
 /// (with `summary` string included). Non-positive bed dimensions disable the build-volume check.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_print_check(
     id: u32,
     part_ptr: *const u8,
@@ -490,6 +508,8 @@ pub extern "C" fn mmcad_session_print_check(
 
 /// Return JSON invariants for the current (or named) part — useful for MCP `export` summaries.
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_session_invariants(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
     let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
         Ok(s) if !s.is_empty() => Some(s),
@@ -520,6 +540,8 @@ thread_local! {
 /// Hand over a label picture for the next `mmcad_compare`, under the name the views file uses.
 #[cfg(feature = "compare")]
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_compare_picture(name_ptr: *const u8, name_len: usize, ptr: *const u8, len: usize) -> u32 {
     let name = unsafe { read_utf8(name_ptr, name_len) };
     let data = if len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec() };
@@ -535,6 +557,8 @@ pub extern "C" fn mmcad_compare_picture(name_ptr: *const u8, name_len: usize, pt
 /// handed over before are used up. Overlay PNGs are then read with `mmcad_compare_overlay`.
 #[cfg(feature = "compare")]
 #[no_mangle]
+// C-ABI WebAssembly export: caller passes valid WASM linear-memory offset/length.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn mmcad_compare(
     model_ptr: *const u8,
     model_len: usize,

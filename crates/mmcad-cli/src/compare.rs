@@ -121,7 +121,11 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
                 continue;
             }
             "-h" | "--help" => {
-                println!("USAGE:\n  {bin} {USAGE}");
+                if as_json {
+                    println!("{}", serde_json::to_string(&schema()).unwrap());
+                } else {
+                    println!("USAGE:\n  {bin} {USAGE}");
+                }
                 return;
             }
             f if f.starts_with('-') => fail(&format!("unknown argument '{f}' for compare")),

@@ -918,6 +918,11 @@ impl Scene {
         if translate.len_sq() > 1e-12 {
             m.translate(translate);
         }
+        if m.verts.iter().any(|v| !v.is_finite()) {
+            return Err(SceneError::OpFailed(
+                "non-finite vertex coordinates after transform".into(),
+            ));
+        }
         self.set_part(target, m)
     }
 
@@ -927,6 +932,11 @@ impl Scene {
         let bb = m.aabb();
         if bb.is_valid() {
             m.translate(Vec3::new(0.0, 0.0, z_val - bb.min.z));
+        }
+        if m.verts.iter().any(|v| !v.is_finite()) {
+            return Err(SceneError::OpFailed(
+                "non-finite vertex coordinates after transform".into(),
+            ));
         }
         self.set_part(target, m)
     }

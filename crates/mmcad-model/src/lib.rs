@@ -105,6 +105,7 @@ mod tests {
                 parent: None,
                 sockets: Vec::new(),
                 extras: Vec::new(),
+                is_instance: false,
             }],
             ..IrScene::default()
         };

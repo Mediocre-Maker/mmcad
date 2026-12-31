@@ -11,7 +11,7 @@ All crates live in one versioned Cargo workspace under a strict MIT clean-room p
 | Crate | Purpose | External Runtime Deps |
 |---|---|---|
 | `mmcad-ir` | Zero-dependency pure-Rust shared IR (`IrMesh`, `IrMaterial`, `IrSocket`, `IrNode`, `IrScene`, `ExtensionDescriptor`, `MeshPass`, `ScenePass`). | **0** |
-| `mmcad-core` | Double-precision polyhedral mesh kernel, CSG booleans, spatial queries, DFM checks, exporters/importers, zero-GPU renderer, and lossless `mmcad_core::ir` conversions (`PolyMesh`/`Scene` <-> `IrMesh`/`IrScene`). | `serde`, `serde_json`, `smallvec`, `thiserror` |
+| `mmcad-core` | Double-precision polyhedral mesh kernel, CSG booleans, spatial queries, DFM checks, exporters/importers, zero-GPU renderer, and `mmcad_core::ir` conversions (`PolyMesh`/`Scene` <-> `IrMesh`/`IrScene`, lossless for interchange geometry, metadata, instancing, and manifold flags; omits transient caches `Material::shader`, `baked_texture`, `tip_frames`). | `serde`, `serde_json`, `smallvec`, `thiserror` |
 | `mmcad-lang` | Dual-dialect modeling language parsers (`Mmcad-Pipe` and compact `Mmcad-DSL`), progressive spec topics, and GBNF grammar. | `serde`, `serde_json` |
 | `mmcad-cli` | Native `mmcad` CLI binary (default build excludes `mmcad-render` and `compare`). | `serde_json` |
 | `mmcad-mcp` | Minimal stdio JSON-RPC 2.0 MCP server (4 tools: `eval`, `inspect`, `tx`, `export`). | `serde`, `serde_json` |
@@ -41,7 +41,7 @@ Verify isolation locally with `python3 scripts/check_opt_in_isolation.py` or `./
    - Machine-readable contract: `mmcad schema --json` emits commands, flags, defaults, accepted values, import/export formats, units, and exit codes.
 2. **Input / Output Composability**:
    - Script commands accept inline `-e`/`--expr SCRIPT`, a file path, or `-` for `stdin` (omitting both defaults to `stdin`).
-   - File and `stdin` reads are size-bounded before unbounded allocation (`4 MiB` scripts/stdin/baselines, `32 MiB` mesh imports, `8 MiB` MCP JSON-RPC frames).
+   - File and `stdin` reads are size-bounded before unbounded allocation (`4 MiB` scripts/stdin/baselines, `32 MiB` mesh imports, `256 MiB` binary / `32 MiB` JSON `compare` inputs, `8 MiB` MCP JSON-RPC frames, `64 KiB` opt-in `mmcad-server` HTTP request/header lines).
    - Outputs use explicit `--out`, `--out-dir`, `--render`, or `--draw` paths with pre-write case-insensitive collision rejection.
 3. **JSON Output Stream Contract (`--json`)**:
    - Under `--json`, `stdout` emits **exactly one compact valid JSON object line**, including on exit codes `1` and `2` (`{"ok": false, "exit_code": 1|2, "error": "..."}`).
@@ -62,6 +62,6 @@ Existing subcommands are preserved without breaking public CLI compatibility. Th
 
 | Surface | Subcommands | `--help` | `schema --json` | `--json` Single Line | Exit Codes | Notes |
 |---|---|---|---|---|---|---|
-| Native `mmcad` (default) | `schema`, `eval`, `check`/`lint`, `inspect`, `render`, `draw`, `spec`, `version` | Yes (all 8) | Yes | Yes (all 8, incl. exit `1`/`2`) | `0` / `1` / `2` | Fully aligned with contract. |
-| Native `mmcad` (`--features compare`) | `compare` | Yes | Included when enabled | Yes | `0` / `1` / `2` | On exit `0`/`2`, `report.json` omits top-level `"exit_code"` to remain machine-independent; exit `1` includes `"exit_code": 1`. |
-| Node WASM wrapper (`bin/mmcad.mjs`) | `eval`, `render`, `draw`, `spec`, `mcp`, `--version`, `--help` | Yes | Missing `schema`, `check`, `inspect` | Partial (no `-e` flag) | Legacy `0`/`1`/`2`/`3`/`4` | Exits `2` on unknown subcommand or invalid `--unit`/`--min-wall`/`--max-overhang`/`--bed`, `3` on non-variant `eval` strict failure, and `4` on non-variant `--print-check` failure. Retained for backward compatibility; unifying with native `0`/`1`/`2` is tracked for a future breaking release. |
+| Native `mmcad` (default) | `schema`, `eval`, `check`/`lint`, `inspect`, `render`, `draw`, `spec`, `version` | Yes (all 8, incl. `--help --json`) | Yes | Yes (all 8, incl. exit `1`/`2`) | `0` / `1` / `2` | Fully aligned with contract. |
+| Native `mmcad` (`--features compare`) | `compare` | Yes (incl. `--help --json`) | Included when enabled | Yes | `0` / `1` / `2` | On exit `0`/`2`, `report.json` omits top-level `"exit_code"` to remain machine-independent; exit `1` includes `"exit_code": 1`. |
+| Node WASM wrapper (`bin/mmcad.mjs`) | `eval`, `render`, `draw`, `spec`, `mcp`, `--version`, `--help` | Yes (all subcommands, incl. `--help --json`) | Missing `schema`, `check`, `inspect` | Yes (single-line JSON on all errors; no `-e` flag) | Legacy `0`/`1`/`2`/`3`/`4` | Exits `2` on unknown subcommand or invalid `--unit`/`--min-wall`/`--max-overhang`/`--bed`, `3` on non-variant `eval` strict failure, and `4` on non-variant `--print-check` failure. Retained for backward compatibility; unifying with native `0`/`1`/`2` is tracked for a future breaking release. |
