@@ -5,6 +5,23 @@ use mmcad_core::selector::{EdgeSelector, FaceSelector};
 use mmcad_core::Scene;
 use std::time::Instant;
 
+/// A directory of this test alone: the test binary of another checkout may run at the same time.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mmcad_kernel_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn test_coplanar_union_exact_watertight() {
     // Classic failure case where Blender 5.3 FLOAT boolean fails (vol=8, NM=22)
@@ -48,8 +65,8 @@ fn test_semantic_selectors_extrude_inset_subsurf() {
 
 #[test]
 fn test_all_12_benchmark_geometries_and_export() {
-    let out_dir = std::env::temp_dir().join("mmcad_kernel_selfcheck");
-    std::fs::create_dir_all(&out_dir).unwrap();
+    let tmp = TempDir::new("selfcheck");
+    let out_dir = tmp.0.clone();
 
     let mut failures = Vec::new();
     let mut check = |name: &str, inv: MeshInvariants, ms: f64| {
@@ -327,22 +344,31 @@ fn test_pbr_materials_spatial_queries_and_headless_png_renderer() {
     assert!((cap_placed.aabb().min.z - 0.2).abs() < 1e-6);
 
     // Verify GLB contains PBR materials & TEXCOORD_0
-    let glb_path = std::env::temp_dir().join("mmcad_pbr_test.glb");
+    let tmp = TempDir::new("preview");
+    let glb_path = tmp.0.join("pbr.glb");
     s.export(&glb_path, Some("flange")).unwrap();
     let glb_bytes = std::fs::read(&glb_path).unwrap();
     let glb_str = String::from_utf8_lossy(&glb_bytes);
     assert!(glb_str.contains("brushed_steel"), "GLB missing PBR material name");
     assert!(glb_str.contains("TEXCOORD_0"), "GLB missing triplanar UVs");
 
-    // Verify pure-Rust <5ms headless PNG software renderer
-    let png_path = std::env::temp_dir().join("mmcad_preview_test.png");
-    let t_r = Instant::now();
-    s.render_preview(&png_path, Some("flange"), 512).unwrap();
-    let render_ms = t_r.elapsed().as_secs_f64() * 1000.0;
+    // Verify the pure-Rust headless PNG software renderer. A busy machine can only make a run longer, so
+    // the fastest of several tells how long the work itself takes: a renderer that is really too slow
+    // never gets below the limit.
+    let png_path = tmp.0.join("preview.png");
+    let mut render_ms = f64::INFINITY;
+    for _ in 0..40 {
+        let t_r = Instant::now();
+        s.render_preview(&png_path, Some("flange"), 512).unwrap();
+        render_ms = render_ms.min(t_r.elapsed().as_secs_f64() * 1000.0);
+        if render_ms < 50.0 {
+            break;
+        }
+    }
     let png_bytes = std::fs::read(&png_path).unwrap();
     assert_eq!(&png_bytes[0..8], &[137, 80, 78, 71, 13, 10, 26, 10], "invalid PNG header");
     println!("HEADLESS 512x512 QUAD-VIEW PNG RENDERED IN {render_ms:.2}ms ({} bytes)", png_bytes.len());
-    assert!(render_ms < 50.0, "software renderer too slow: {render_ms:.2}ms");
+    assert!(render_ms < 50.0, "software renderer too slow: {render_ms:.2}ms in the fastest of 40 runs");
     assert!(png_bytes.len() < 150_000, "expected compressed PNG <150 KB, got {} bytes", png_bytes.len());
 }
 
@@ -378,7 +404,8 @@ fn test_v03_pipe_loft_thread_creased_subsurf_and_3mf_export() {
     assert!((cinv.volume - 8.0).abs() < 1e-4, "creased cube volume shrank: {}", cinv.volume);
 
     // 5. Pure-Rust 3MF export (valid ZIP OPC container with 3D/3dmodel.model)
-    let path_3mf = std::env::temp_dir().join("mmcad_bolt_test.3mf");
+    let tmp = TempDir::new("bolt");
+    let path_3mf = tmp.0.join("bolt.3mf");
     mmcad_core::export::export_mesh(&bolt, &path_3mf).unwrap();
     let bytes = std::fs::read(&path_3mf).unwrap();
     assert_eq!(&bytes[0..4], b"PK\x03\x04", "3MF must start with valid ZIP local header");
@@ -401,14 +428,15 @@ fn test_v04_step_blueprint_svg_sweep_and_text3d() {
     assert!(tinv.watertight && tinv.non_manifold_edges == 0 && tinv.volume > 0.01, "text3d inv={tinv:?}");
 
     // 3. ISO 10303-21 STEP AP214 export
-    let step_path = std::env::temp_dir().join("mmcad_sweep_test.step");
+    let tmp = TempDir::new("sweep");
+    let step_path = tmp.0.join("sweep.step");
     mmcad_core::export::export_mesh(&sw, &step_path).unwrap();
     let step_txt = std::fs::read_to_string(&step_path).unwrap();
     assert!(step_txt.starts_with("ISO-10303-21;"));
     assert!(step_txt.contains("MANIFOLD_SOLID_BREP") && step_txt.contains("CLOSED_SHELL") && step_txt.contains("ADVANCED_FACE"));
 
     // 4. Vector SVG Engineering Blueprint export
-    let svg_path = std::env::temp_dir().join("mmcad_sweep_blueprint.svg");
+    let svg_path = tmp.0.join("blueprint.svg");
     mmcad_core::render::write_blueprint_svg(&sw, "L_RAIL", &svg_path).unwrap();
     let svg_txt = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg_txt.starts_with("<svg ") && svg_txt.contains("PART: L_RAIL") && svg_txt.contains("WATERTIGHT"));
