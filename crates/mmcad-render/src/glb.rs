@@ -42,6 +42,21 @@ impl Morph {
     }
 }
 
+/// What a part looks like. Read only for drawing; compare works on positions alone.
+#[derive(Default)]
+pub struct Surface {
+    /// Unit normals in the world, for the pose stored in the file.
+    pub normals: Vec<[f32; 3]>,
+    /// `COLOR_0`, linear, one per vertex. Empty if the file has none.
+    pub colors: Vec<[f32; 4]>,
+    /// `TEXCOORD_0`, one per vertex. Empty if the file has none.
+    pub uvs: Vec<[f32; 2]>,
+    /// Linear base colour of the material.
+    pub base: [f32; 3],
+    /// Position in `Model::images`.
+    pub image: Option<usize>,
+}
+
 /// One glTF primitive placed in the world, with the names it can be selected by.
 pub struct Part {
     pub material: Arc<str>,
@@ -51,6 +66,7 @@ pub struct Part {
     pub verts: Vec<Vec3>,
     pub tris: Vec<[u32; 3]>,
     pub morphs: Vec<Morph>,
+    pub surface: Option<Surface>,
 }
 
 impl Part {
@@ -78,6 +94,8 @@ pub struct Model {
     pub parts: Vec<Part>,
     /// Named nodes with their world position (for `measure: {from, to}`).
     pub nodes: Vec<(Arc<str>, Vec3)>,
+    /// Encoded pictures that surfaces use, and what they hold ("image/png").
+    pub images: Vec<(String, Vec<u8>)>,
 }
 
 impl Model {
@@ -396,6 +414,17 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// Encoded bytes of an embedded picture and their media type.
+    fn image(&self, i: usize) -> Result<(String, &'a [u8]), String> {
+        let image = list(&self.json, "images")?.get(i).ok_or_else(|| format!("image {i} does not exist"))?;
+        let view = index(image, "bufferView")?.ok_or_else(|| format!("image {i} is not embedded in the file"))?;
+        let view = list(&self.json, "bufferViews")?.get(view).ok_or("an image names a bufferView that does not exist")?;
+        let (start, len) = (index(view, "byteOffset")?.unwrap_or(0), index(view, "byteLength")?.unwrap_or(0));
+        let data = start.checked_add(len).and_then(|end| self.bin.get(start..end));
+        let kind = image.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string();
+        Ok((kind, data.ok_or("an image reaches outside the binary chunk")?))
+    }
+
     /// World matrix of every node reachable from the active scene, in depth-first order.
     fn world(&self) -> Result<Vec<(usize, Mat4)>, String> {
         let nodes = list(&self.json, "nodes")?;
@@ -508,7 +537,45 @@ fn grow(total: &mut usize, by: usize, max: usize, what: &str) -> Result<(), Stri
     if *total > max { Err(format!("file expands to more than {max} {what}")) } else { Ok(()) }
 }
 
+/// Area-weighted normals of a triangle mesh, one per vertex and not normalised.
+pub fn mesh_normals(verts: &[Vec3], tris: &[[u32; 3]]) -> Vec<Vec3> {
+    let mut out = vec![Vec3::new(0.0, 0.0, 0.0); verts.len()];
+    for t in tris {
+        let [a, b, c] = t.map(|i| verts[i as usize]);
+        let n = (b - a).cross(c - a);
+        t.iter().for_each(|&i| out[i as usize] += n);
+    }
+    out
+}
+
+pub fn unit(v: Vec3) -> [f32; 3] {
+    let n = v.dot(v).sqrt();
+    if n > 0.0 { [(v.x / n) as f32, (v.y / n) as f32, (v.z / n) as f32] } else { [0.0; 3] }
+}
+
+/// A direction across a surface follows the cofactors of the matrix that places the surface.
+fn apply_normal(m: &Mat4, n: [f64; 3]) -> [f64; 3] {
+    let f = |r: usize| {
+        let (p, q) = ((r + 1) % 3, (r + 2) % 3);
+        let c = |c: usize| {
+            let (s, t) = ((c + 1) % 3, (c + 2) % 3);
+            m[p][s] * m[q][t] - m[p][t] * m[q][s]
+        };
+        c(0) * n[0] + c(1) * n[1] + c(2) * n[2]
+    };
+    [f(0), f(1), f(2)]
+}
+
 pub fn read(bytes: &[u8]) -> Result<Model, String> {
+    read_parts(bytes, false)
+}
+
+/// The same with normals, vertex colours, texture coordinates and materials.
+pub fn read_surfaces(bytes: &[u8]) -> Result<Model, String> {
+    read_parts(bytes, true)
+}
+
+fn read_parts(bytes: &[u8], surfaces: bool) -> Result<Model, String> {
     let doc = Doc::open(bytes)?;
     let nodes = list(&doc.json, "nodes")?;
     let meshes = list(&doc.json, "meshes")?;
@@ -523,7 +590,8 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
     let yup = flag.unwrap_or(!(generator.starts_with("mmcad-core 0.2") || generator.starts_with("mmcad-core 0.4")));
     let place = |p: [f64; 3]| if yup { Vec3::new(p[0], -p[2], p[1]) } else { Vec3::new(p[0], p[1], p[2]) };
 
-    let mut model = Model { parts: Vec::new(), nodes: Vec::new() };
+    let mut model = Model { parts: Vec::new(), nodes: Vec::new(), images: Vec::new() };
+    let mut image_at: HashMap<usize, usize> = HashMap::new();
     let placed_nodes = doc.world()?;
     let mut uses: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
     for &(i, m) in &placed_nodes {
@@ -620,6 +688,57 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 Some(i) => material_names.get(i).ok_or_else(|| at(format!("material {i} does not exist")))?,
                 None => &unnamed,
             };
+            let surface = match surfaces {
+                false => None,
+                true => {
+                    let attrs = prim.get("attributes").unwrap_or(&Value::Null);
+                    let read = |key: &str, comps: &[usize]| -> Result<Vec<f64>, String> {
+                        let Some(a) = index(attrs, key)? else { return Ok(Vec::new()) };
+                        let mut last = Err(String::new());
+                        for &n in comps {
+                            last = doc.accessor(a, n);
+                            if last.is_ok() {
+                                break;
+                            }
+                        }
+                        let a = last?;
+                        if a.count != count {
+                            return Err(format!("{key} count differs from POSITION"));
+                        }
+                        a.floats(used.iter().map(|&v| v as usize))
+                    };
+                    let (n, c, uv) = (read("NORMAL", &[3]).map_err(at)?, read("COLOR_0", &[4, 3]).map_err(at)?, read("TEXCOORD_0", &[2]).map_err(at)?);
+                    // A skinned surface turns with its joints, so its normals follow the placed mesh.
+                    let normals = match n.is_empty() || skin.is_some() {
+                        true => mesh_normals(&verts, &tris).into_iter().map(unit).collect(),
+                        false => n.as_chunks::<3>().0.iter().map(|n| unit(place(apply_normal(&m, *n)))).collect(),
+                    };
+                    let width = c.len() / used.len();
+                    let colors = c.chunks_exact(width.max(1)).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c.get(3).map_or(1.0, |a| *a as f32)]);
+                    let mat = index(prim, "material")?.and_then(|i| doc.json["materials"].get(i));
+                    let pbr = mat.and_then(|m| m.get("pbrMetallicRoughness")).unwrap_or(&Value::Null);
+                    let base = floats(pbr, "baseColorFactor", [1.0; 4]).map_err(|_| at("'baseColorFactor' must hold 4 numbers".into()))?;
+                    let texture = pbr.get("baseColorTexture").map_or(Ok(None), |t| index(t, "index"))?;
+                    let source = texture.and_then(|t| doc.json["textures"].get(t)).map_or(Ok(None), |t| index(t, "source"))?;
+                    let image = match source {
+                        Some(i) if !image_at.contains_key(&i) => {
+                            let (kind, data) = doc.image(i).map_err(at)?;
+                            model.images.push((kind, data.to_vec()));
+                            image_at.insert(i, model.images.len() - 1);
+                            Some(model.images.len() - 1)
+                        }
+                        Some(i) => Some(image_at[&i]),
+                        None => None,
+                    };
+                    Some(Surface {
+                        normals,
+                        colors: colors.collect(),
+                        uvs: uv.as_chunks::<2>().0.iter().map(|t| t.map(|v| v as f32)).collect(),
+                        base: [base[0] as f32, base[1] as f32, base[2] as f32],
+                        image,
+                    })
+                }
+            };
             model.parts.push(Part {
                 material: material.clone(),
                 mesh: mesh_names[mesh_i].clone(),
@@ -627,6 +746,7 @@ pub fn read(bytes: &[u8]) -> Result<Model, String> {
                 verts,
                 tris,
                 morphs,
+                surface,
             });
         }
     }

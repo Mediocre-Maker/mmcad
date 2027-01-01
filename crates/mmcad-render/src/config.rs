@@ -154,9 +154,9 @@ pub fn glob(pattern: &str, text: &str) -> bool {
     p[i..].iter().all(|&c| c == '*')
 }
 
-type Obj = Map<String, Value>;
+pub(crate) type Obj = Map<String, Value>;
 
-fn object<'a>(v: &'a Value, at: &str, keys: &[&str]) -> Result<&'a Obj, String> {
+pub(crate) fn object<'a>(v: &'a Value, at: &str, keys: &[&str]) -> Result<&'a Obj, String> {
     let o = v.as_object().ok_or_else(|| format!("{at} must be an object"))?;
     match o.keys().find(|k| !keys.contains(&k.as_str())) {
         Some(k) => Err(format!("{at} has unknown key '{k}' (expected one of: {})", keys.join(", "))),
@@ -164,24 +164,24 @@ fn object<'a>(v: &'a Value, at: &str, keys: &[&str]) -> Result<&'a Obj, String> 
     }
 }
 
-fn array<'a>(o: &'a Obj, key: &str, at: &str) -> Result<&'a [Value], String> {
+pub(crate) fn array<'a>(o: &'a Obj, key: &str, at: &str) -> Result<&'a [Value], String> {
     match o.get(key) {
         None => Ok(&[]),
         Some(v) => v.as_array().map(Vec::as_slice).ok_or_else(|| format!("{at}: '{key}' must be an array")),
     }
 }
 
-fn number(o: &Obj, key: &str, at: &str) -> Result<Option<f64>, String> {
+pub(crate) fn number(o: &Obj, key: &str, at: &str) -> Result<Option<f64>, String> {
     o.get(key).map(|v| v.as_f64().ok_or_else(|| format!("{at}: '{key}' must be a number"))).transpose()
 }
 
-fn whole(o: &Obj, key: &str, at: &str) -> Result<Option<usize>, String> {
+pub(crate) fn whole(o: &Obj, key: &str, at: &str) -> Result<Option<usize>, String> {
     let n = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
     o.get(key).map(|v| n(v).ok_or_else(|| format!("{at}: '{key}' must be a non-negative integer"))).transpose()
 }
 
 /// An array of exactly `N` finite numbers.
-fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
+pub(crate) fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
     let list = v.as_array().filter(|a| a.len() == N)?;
     let mut out = [0.0; N];
     for (o, x) in out.iter_mut().zip(list) {
@@ -191,17 +191,17 @@ fn numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
 }
 
 /// A non-empty array of strings.
-fn patterns(v: Option<&Value>) -> Option<Vec<String>> {
+pub(crate) fn patterns(v: Option<&Value>) -> Option<Vec<String>> {
     let list = v?.as_array().filter(|a| !a.is_empty())?;
     list.iter().map(|x| x.as_str().map(str::to_string)).collect()
 }
 
-fn image_size(o: &Obj, default: usize, at: &str) -> Result<usize, String> {
+pub(crate) fn image_size(o: &Obj, default: usize, at: &str) -> Result<usize, String> {
     let n = whole(o, "size", at)?.unwrap_or(default);
     if (16..=4096).contains(&n) { Ok(n) } else { Err(format!("{at}: 'size' must be an integer from 16 to 4096")) }
 }
 
-fn text(o: &Obj, key: &str, at: &str) -> Result<String, String> {
+pub(crate) fn text(o: &Obj, key: &str, at: &str) -> Result<String, String> {
     match o.get(key).and_then(Value::as_str).map(str::trim) {
         Some(s) if !s.is_empty() => Ok(s.to_string()),
         _ => Err(format!("{at} needs a non-empty string '{key}'")),

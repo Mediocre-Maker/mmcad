@@ -180,3 +180,55 @@ cargo test --release -p mmcad-render
 cargo test --release -p mmcad-cli --features compare --test compare_cli
 node tests/compare_wasm.mjs   # Native == WASM; the build commands are at the top of the file
 ```
+
+## Shaded previews: `mmcad render --camera`
+
+A second opt-in command draws the model itself, for a quick look while a shape is being changed. It uses the CPU only and needs no window, driver or server. It is a preview, not a reference: a game engine or an offline renderer stays the judge of the final look.
+
+```sh
+cargo build --release -p mmcad-cli --features shade
+mmcad render model.glb --camera camera.json --shade shade.json --out pictures --aux id,depth,normal,clay
+mmcad render model.glb --camera camera.json --pick 349,609 --json
+```
+
+One run draws all views of the camera file. Every picture of a view comes from the same visibility buffer, so the shaded picture, the part IDs and the answers of `--pick` agree pixel by pixel. The number of threads never changes a picture. Without `--camera`, `mmcad render` draws scripts as before.
+
+`--pick X,Y` lists every part below that pixel once, from front to back. `behind` is the distance to the first one. Parts that the view hides are listed under `hidden`. Each entry gives part, material, point (`rest` is the same point without morphs), normal, base colour, vertex paint and texture coordinates. With an even number of samples, the sample right below the middle of the pixel answers.
+
+### `camera.json`
+
+```json
+{
+  "size": 1024, "center": [0, 0, 1.6], "height": 0.7,
+  "views": [
+    { "name": "front" },
+    { "name": "three_quarter", "yaw": 35, "morphs": { "turn": 1 }, "hide": ["front_only*"] },
+    { "name": "portrait", "yaw": 20, "pitch": 5, "fov": 30 }
+  ]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `center`, `at`, `height` | The point that is seen at the pixel `at` (default: the middle), and the length that the picture height shows there. A view may have its own. Without them, the picture fits the model. |
+| `fov` | Vertical field of view in degrees. The camera moves so that `height` still fills the picture at `center`. Without it, the camera is orthographic. |
+| `yaw`, `pitch`, `roll` | As in `views.json`. |
+| `hide`, `morphs` | State of the model in this view. Name patterns match node, mesh or material. |
+| `overlay`, `decal` | More parts for the lists of `shade.json`, in this view only. |
+| `paint` | How vertex colours are read: `[{"parts": [...], "shade": [r, g, b, a, constant], "no_line": [[...], ...]}]`. Without it, red is the shade. |
+| `textures` | Material name to PNG file, next to the camera file, in place of the texture in the model. |
+| `light` | Direction towards the light in this view. |
+
+### `shade.json`
+
+| Key | Meaning |
+|---|---|
+| `samples` | Samples per pixel and axis, 1 to 4. Default 2. |
+| `background`, `shade`, `materials` | Background colour, multiplier of colours in shade, and the same per material: `[{"names": [...], "shade": [r, g, b]}]`. |
+| `light` | `{"direction": [right, up, towards the camera], "step": [from, to], "shadows": true, "no_shadow": [...]}`. Without it, everything is lit. |
+| `paint_shade`, `paint_lit` | `[from, to]`: vertex paint above the first range is in shade, paint below the second one is lit, whatever the light says. |
+| `unlit` | Parts that keep their own colour. |
+| `overlay`, `decal` | Thin parts that lie on the others and get no lines. Lines are drawn below an overlay and on top of a decal. |
+| `lines` | `color`, `opacity`, `width` and `blur` in pixels; `color_step` (0 to 255), `crease` (degrees) and `depth_step` (pixels) are what draws a line inside the figure, `null` switches one off, and `rules` changes them per part. `quiet` lists parts without lines on and around them (`quiet_reach`, `quiet_except`). `mask_from` and `mask_grow` belong to `no_line`. |
+
+Limits: PNG textures only, no transparency, no animation clips, and no points or lines.
