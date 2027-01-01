@@ -613,20 +613,20 @@ pub fn render_to(job: &RenderJob, put: &Put) -> Result<Value, String> {
         .chain(job.pictures.iter().map(|(n, b)| (n.as_str(), b.as_slice())))
         .collect();
     let needs: Vec<Vec<usize>> = shots.iter().map(|shot| needed(&model, job, shot)).collect::<Result<_, _>>()?;
-    let users = |i: usize| needs.iter().filter(|n| n.contains(&i)).count();
+    let users = users(&needs, sources.len());
     let mut texels = vec![0usize; sources.len()];
-    for i in (0..sources.len()).filter(|&i| users(i) > 0) {
+    for i in (0..sources.len()).filter(|&i| users[i] > 0) {
         let (w, h) = png::size(sources[i].1).map_err(|e| format!("{}: {e}", sources[i].0))?;
         texels[i] = w.saturating_mul(h);
     }
     let decode = |i: usize| png::read_rgb(sources[i].1).map_err(|e| format!("{}: {e}", sources[i].0));
-    let kept = (0..sources.len()).filter(|&i| users(i) > 1).fold(0usize, |n, i| n.saturating_add(texels[i]));
-    let own: Vec<usize> = needs.iter().map(|n| n.iter().filter(|&&i| users(i) == 1).fold(0usize, |n, &i| n.saturating_add(texels[i]))).collect();
+    let kept = (0..sources.len()).filter(|&i| users[i] > 1).fold(0usize, |n, i| n.saturating_add(texels[i]));
+    let own: Vec<usize> = needs.iter().map(|n| n.iter().filter(|&&i| users[i] == 1).fold(0usize, |n, &i| n.saturating_add(texels[i]))).collect();
 
     // Many views: one thread each. Few views, or large ones: split the rows.
     let samples = cameras.size[0] * cameras.size[1] * shade.samples * shade.samples;
     let together = at_once(samples, threads, kept, &own)?;
-    let images = side_by_side(sources.len(), threads, |i| if users(i) > 1 { decode(i).map(Some) } else { Ok(None) });
+    let images = side_by_side(sources.len(), threads, |i| if users[i] > 1 { decode(i).map(Some) } else { Ok(None) });
     let images = images.into_iter().collect::<Result<Vec<_>, String>>()?;
     let inner = (threads / together).max(1);
     let done = side_by_side(shots.len(), together, |k| {
@@ -671,6 +671,13 @@ fn needed(model: &Model, job: &RenderJob, shot: &Shot) -> Result<Vec<usize>, Str
     out.sort_unstable();
     out.dedup();
     Ok(out)
+}
+
+/// How many views show each picture.
+fn users(needs: &[Vec<usize>], pictures: usize) -> Vec<usize> {
+    let mut n = vec![0; pictures];
+    needs.iter().flatten().for_each(|&i| n[i] += 1);
+    n
 }
 
 fn image_of(model: &Model, job: &RenderJob, shot: &Shot, p: &Part) -> Result<Option<usize>, String> {
@@ -751,7 +758,7 @@ fn stage<'a>(
     let (lo, hi) = model.bounds();
     let radius = (hi - lo).dot(hi - lo).sqrt().max(1e-9);
     eye.center = shot.center.unwrap_or((lo + hi) * 0.5);
-    let height = shot.height.unwrap_or(radius / 0.9);
+    let height = shot.height.unwrap_or(radius / 0.9 * (size[1] as f64 / size[0] as f64).max(1.0));
     eye.scale = (size[1] * ss) as f64 / height;
     eye.dist = shot.fov.map(|f| {
         let (s, c) = det_math::sin_cos(det_math::to_radians(f * 0.5));
@@ -822,8 +829,8 @@ fn stage<'a>(
             paint: shot.paint.iter().find(|q| hit(&q.parts, names(p))),
             tint: own(&|m| m.tint.is_some()).map_or(0, |i| i as u8 + 1),
             inside: own(&|m| m.inside.is_some()).and_then(|i| shade.materials[i].inside),
-            cull: own(&|m| m.cull).is_some(),
-            light: own(&|m| !m.light).is_none(),
+            cull: own(&|m| m.cull.is_some()).and_then(|i| shade.materials[i].cull) == Some(true),
+            light: own(&|m| m.light.is_some()).and_then(|i| shade.materials[i].light) != Some(false),
             paint_shade: steps(|m| m.paint_shade, shade.paint_shade),
             paint_lit: steps(|m| m.paint_lit, shade.paint_lit),
             unlit: hit(&shade.unlit, names(p)),
@@ -842,7 +849,10 @@ fn stage<'a>(
 
     // Work only in the window around the figure, aligned to whole pixels.
     let full = size.map(|s| (s * ss) as i64);
-    let pad = 8 * ss as i64;
+    // Lines stand out by half their width, their blur, and the distance over which they are found.
+    let out = |s: Stroke| s.width * 0.5 + s.blur * 2.5 + 2.0;
+    let pad = shade.lines.as_ref().map_or(0.0, |l| out(l.inner).max(out(l.outer.unwrap_or(l.inner))) + l.depth_reach.unwrap_or(0.0));
+    let pad = (pad.max(8.0) * ss as f64).ceil() as i64;
     if tris.is_empty() {
         span = [0; 4];
     }
@@ -1003,10 +1013,9 @@ fn draw<'a>(
                     continue;
                 }
                 let far = apart.unwrap_or(1);
-                let around = || {
-                    let inside = [(x >= far).then(|| i - far), (y >= far).then(|| i - far * w), (x + far < w).then(|| i + far), (y + far < h).then(|| i + far * w)];
-                    inside.into_iter().flatten()
-                };
+                // Every distance up to `far` counts: a thin part may lie between here and there.
+                let to = |n: usize| [(x >= n).then(|| i - n), (x + n < w).then(|| i + n), (y >= n).then(|| i - n * w), (y + n < h).then(|| i + n * w)];
+                let around = || (1..=far).flat_map(to).flatten();
                 if solid == 0 && apart.is_some() && around().any(|j| looks[j].flags & SOLID != 0 && of(&looks[j]).outer_step.is_finite()) {
                     *out = OUTER;
                 }
@@ -1029,9 +1038,7 @@ fn draw<'a>(
                     let bend = if apart.is_some() && around().any(|j| looks[j].flags & SOLID == 0) {
                         f32::INFINITY
                     } else {
-                        let (left, right) = (x.checked_sub(far).map(|_| i - far), (x + far < w).then(|| i + far));
-                        let (above, below) = (y.checked_sub(far).map(|_| i - far * w), (y + far < h).then(|| i + far * w));
-                        bend(left, right).max(bend(above, below))
+                        (1..=far).map(to).map(|[left, right, above, below]| bend(left, right).max(bend(above, below))).fold(0.0, f32::max)
                     };
                     if bend > ra.outer_step {
                         *out = OUTER;
@@ -1198,6 +1205,11 @@ fn draw<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_know_how_many_views_show_them() {
+        assert_eq!(users(&[vec![0, 2], vec![2], vec![], vec![2, 3]], 5), [1, 0, 3, 1, 0]);
+    }
 
     /// Views share the memory for samples and for textures, whatever the number of threads.
     #[test]

@@ -654,7 +654,11 @@ fn mistakes_in_the_files_are_refused() {
         (one(json!({ "name": "a", "textures": { "box": "x.png" } })), json!({}), "was not given"),
         (front(), json!({ "samples": 9 }), "'samples'"),
         (json!({ "size": [64, 9000], "views": [{ "name": "a" }] }), json!({}), "'size'"),
-        (json!({ "size": [64], "views": [{ "name": "a" }] }), json!({}), "'size'"),
+        (json!({ "size": [64], "views": [{ "name": "a" }] }), json!({}), "[width, height]"),
+        (json!({ "size": 9000, "views": [{ "name": "a" }] }), json!({}), "[width, height]"),
+        (front(), json!({ "materials": [{ "names": ["a"] }, { "cull": true }] }), "materials[1] needs 'names'"),
+        (front(), json!({ "lines": { "rules": [{ "crease": 20 }] } }), "lines.rules[0] needs 'parts'"),
+        (one(json!({ "name": "a", "paint": [{ "shade": [1, 0, 0, 0, 0] }] })), json!({}), "paint[0] needs 'parts'"),
         (json!({ "size": [64, 4096], "views": [{ "name": "a" }] }), json!({ "samples": 4 }), "at most 8192"),
         (front(), json!({ "materials": [{ "names": ["a"], "cull": 1 }] }), "true or false"),
         (front(), json!({ "lines": { "outer": { "colour": "#000000" } } }), "unknown key 'colour'"),
@@ -844,6 +848,80 @@ fn lines_can_be_weaker_on_a_part() {
     assert_eq!(row(json!([{ "parts": ["*"], "strength": 0 }])), 255);
 }
 
+/// A node that mirrors its mesh turns the winding round, which is not a change of the front.
+#[test]
+fn a_mirrored_node_keeps_its_front() {
+    // A sheet that faces the camera and one that does not, left of the middle, each with normals
+    // that the file gives or leaves out.
+    let towards = [[-1.5, 0.0, -1.0], [-0.5, 0.0, -1.0], [-0.5, 0.0, 1.0], [-1.5, 0.0, 1.0]];
+    let mut away = towards;
+    away.reverse();
+    let model = |corners: [[f64; 3]; 4], scale: Value, normal: Option<f32>| {
+        let mut sheet = flat("sheet", corners);
+        sheet.node = json!({ "scale": scale });
+        glb_with(&[sheet], |doc, bin| {
+            let Some(z) = normal else { return };
+            doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": 48 }));
+            (0..4).for_each(|_| [0.0, 0.0, z].iter().for_each(|v: &f32| bin.extend(v.to_le_bytes())));
+            doc["accessors"].as_array_mut().unwrap().push(json!({ "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC3" }));
+            doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(2);
+        })
+    };
+    let side = |material: Value| json!({ "background": "#000000", "materials": [material] });
+    let (cull, inside) = (side(json!({ "names": ["sheet*"], "cull": true })), side(json!({ "names": ["sheet*"], "inside": "#204060" })));
+    for (scale, x) in [(json!([1, 1, 1]), 32), (json!([-1, 1, 1]), 96), (json!([-1, -1, 1]), 96), (json!([1, -1, 1]), 32)] {
+        for (corners, z, culled, lining) in [(towards, 1.0, [255; 3], [255; 3]), (away, -1.0, [0; 3], [0x20, 0x40, 0x60])] {
+            for normal in [None, Some(z)] {
+                let model = model(corners, scale.clone(), normal);
+                let seen = |shade: &Value| at(&color(&model, &front(), shade), x, 64);
+                assert_eq!((seen(&cull), seen(&inside)), (culled, lining), "{scale} {normal:?}");
+                // A pick reports the normal as the camera meets it.
+                let normal = at(&pixels(&draw(&model, &front(), &json!({}), &["normal"]).pictures[1].2), x, 64);
+                assert!(normal[2] > 250, "{scale} {normal:?}");
+            }
+        }
+    }
+}
+
+/// Joints place a skinned mesh. The node of the mesh has no say in it, and none in what is its front.
+#[test]
+fn a_mirrored_node_of_a_skin_changes_nothing() {
+    let mut sheet = flat("sheet", [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]]);
+    sheet.node = json!({ "skin": 0, "scale": [-1, 1, 1] });
+    let model = glb_with(&[sheet], |doc, bin| {
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": 32, "byteStride": 8 }));
+        (0..4).for_each(|_| bin.extend([0u8, 0, 0, 0, 255, 0, 0, 0]));
+        let accs = doc["accessors"].as_array_mut().unwrap();
+        accs.push(json!({ "bufferView": 2, "componentType": 5121, "count": 4, "type": "VEC4" }));
+        accs.push(json!({ "bufferView": 2, "byteOffset": 4, "componentType": 5121, "normalized": true, "count": 4, "type": "VEC4" }));
+        doc["skins"] = json!([{ "joints": [1] }]);
+        doc["nodes"].as_array_mut().unwrap().push(json!({ "name": "joint" }));
+        doc["scenes"][0]["nodes"] = json!([0, 1]);
+        doc["meshes"][0]["primitives"][0]["attributes"]["JOINTS_0"] = json!(2);
+        doc["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"] = json!(3);
+    });
+    let shade = json!({ "background": "#000000", "materials": [{ "names": ["sheet*"], "cull": true }] });
+    assert_eq!(at(&color(&model, &front(), &shade), 64, 64), [255; 3]);
+}
+
+/// Later entries of `materials` win, also when they switch something back.
+#[test]
+fn the_last_entry_can_switch_back() {
+    let away = [[-1.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 0.0, -1.0], [-1.0, 0.0, -1.0]];
+    let middle = |materials: Value| {
+        let shade = json!({ "background": "#000000", "shade": [0.5, 0.5, 0.5], "light": { "direction": [0, 0, -1] }, "materials": materials });
+        at(&color(&glb(&[flat("sheet", away)]), &front(), &shade), 64, 64)
+    };
+    let (shaded, lit, gone) = ([128; 3], [255; 3], [0; 3]);
+    for (key, off, changed) in [("cull", true, gone), ("light", false, lit)] {
+        let entry = |names: &str, v: bool| json!({ "names": [names], key: v });
+        assert_eq!(middle(json!([entry("*", off)])), changed, "{key}");
+        assert_eq!(middle(json!([entry("*", off), entry("sheet*", !off)])), shaded, "{key}");
+        assert_eq!(middle(json!([entry("sheet*", !off), entry("*", off)])), changed, "{key}");
+        assert_eq!(middle(json!([entry("*", off), { "names": ["sheet*"], "shade": [0.5, 0.5, 0.5] }])), changed, "{key}");
+    }
+}
+
 /// Parts of the same colour in the same plane have a line between them only when both are listed.
 #[test]
 fn a_line_between_parts_that_touch() {
@@ -870,6 +948,65 @@ fn depth_reach_looks_further() {
     let found = |reach: f64| red(&color(&model, &front(), &red_lines(json!({ "depth_step": 2.5, "depth_reach": reach }))), 54..78, 64..65);
     assert_eq!(found(1.0), 0, "one pixel apart, the depth bends by one pixel at most");
     assert!(found(4.0) > 0);
+}
+
+/// A part thinner than `depth_reach` has one line, not one at each end of the distance.
+#[test]
+fn thin_parts_have_one_line() {
+    let px = 4.0 / SIZE as f64;
+    for fov in [None, Some(30)] {
+        for width in [1.0, 2.0, 5.0] {
+            let strand = plate("strand", -0.5, [0.0, -1.0, width * px, 1.0]);
+            // In front of the background, and in front of a body.
+            for shapes in [vec![strand.clone()], vec![strand.clone(), plate("body", 0.0, [-1.5, -1.5, 1.5, 1.5])]] {
+                let mut camera = front();
+                fov.into_iter().for_each(|f: u32| camera["fov"] = json!(f));
+                let p = color(&glb(&shapes), &camera, &red_lines(json!({ "outer": { "width": 1 }, "outer_step": 4, "depth_reach": 4 })));
+                let row: Vec<bool> = (48..88).map(|x| at(&p, x, 64) == [255, 0, 0]).collect();
+                let runs = row.windows(2).filter(|w| !w[0] && w[1]).count();
+                let all = row.iter().filter(|r| **r).count();
+                assert_eq!(runs, 1, "{fov:?} {width} {row:?}");
+                assert!((all as f64 - (width + 8.0)).abs() <= 2.0, "{fov:?} {width} {all}");
+            }
+        }
+    }
+}
+
+/// Without `height`, the whole model is in the picture, whatever its shape.
+#[test]
+fn a_tall_picture_shows_the_whole_width() {
+    let model = glb(&[cuboid("box", [-1.5, -0.1, -0.5], [1.5, 0.1, 0.5])]);
+    let covered = |w: usize, h: usize| {
+        let camera = json!({ "size": [w, h], "views": [{ "name": "v" }] });
+        let p = grid(&draw(&model, &camera, &json!({ "samples": 1 }), &[]).pictures[0].2, w, h);
+        let cols: Vec<usize> = (0..w).filter(|&x| p[h / 2 * w + x] != p[0]).collect();
+        (cols[0], cols[cols.len() - 1])
+    };
+    let (lo, hi) = covered(128, 128);
+    assert!(lo > 0 && hi < 127);
+    assert_eq!(covered(128, 256), (lo, hi), "the width decides");
+    assert_eq!(covered(256, 128), (lo + 64, hi + 64), "the height decides");
+}
+
+/// Lines are not cut off at some distance from the figure.
+#[test]
+fn wide_lines_are_whole() {
+    let model = glb(&[plate("sheet", 0.0, [-0.25, -0.25, 0.25, 0.25])]);
+    let left = |extra: Value| {
+        let p = color(&model, &front(), &red_lines(extra));
+        (0..SIZE).find(|&x| at(&p, x, 64) != p[0]).unwrap()
+    };
+    // The sheet begins at pixel 56.
+    for width in [8, 20, 40, 64] {
+        for extra in [json!({ "width": width }), json!({ "outer": { "width": width } })] {
+            let x = left(extra);
+            assert!(x.abs_diff(56 - width / 2) <= 1, "{width} {x}");
+        }
+    }
+    let reach = left(json!({ "width": 20, "outer_step": 4, "depth_reach": 16 }));
+    assert!(reach.abs_diff(56 - 10 - 16) <= 1, "{reach}");
+    let (plain, soft) = (left(json!({ "width": 20 })), left(json!({ "width": 20, "blur": 8 })));
+    assert!(plain - soft >= 8, "{plain} {soft}");
 }
 
 /// Names of the newer lists are reported like the others.

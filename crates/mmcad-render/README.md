@@ -310,7 +310,7 @@ Every key is optional. Colours are written as `"#rrggbb"`. Lists of parts hold n
 | `crease` | 45 | A line where the surface bends by more than this many degrees. |
 | `depth_step` | off | A line where the depth jumps by more than this many pixels. In perspective, the length of a pixel at `center` counts. |
 | `outer_step` | off | The same, but the line counts as an outline. For an arm in front of the body. |
-| `depth_reach` | off | For `depth_step` and `outer_step`: compare points that lie this many pixels to both sides, and draw the line that wide. Without it, neighbouring samples are compared. |
+| `depth_reach` | off | For `depth_step` and `outer_step`: compare points that lie up to this many pixels to both sides, and draw the line that wide on each side of the jump. A part thinner than that is covered by one line. Without it, neighbouring samples are compared. |
 | `strength` | 1 | Multiplier of the opacity of lines, 0 to 1. Meant for `rules`. |
 | `between` | none | Different parts of this list have a line where they meet, such as fingers of one colour. |
 | `rules` | none | Other values of `color_step`, `crease`, `depth_step`, `outer_step` and `strength` for some parts: `[{"parts": [...], "crease": 22}]`. The last one that fits holds. `null` switches a cause off. Between two parts, `color_step` and `crease` take the smaller value of the two, so one part is enough for a line and both must be `null` for none; the others belong to the part of each sample. |
@@ -325,6 +325,7 @@ The outer contour of the figure is always drawn.
 - PNG textures only; a file with others is refused. The textures in use at the same time may have 268 million pixels together, which is sixteen of 4096 x 4096. Textures that several views show stay in memory for the whole run; those of a single view are read when it is drawn, and fewer views are drawn at a time when they are large. Images that share their bytes count once.
 - A texture replaces `baseColorFactor` instead of being multiplied by it, and the first texture coordinates are used.
 - No transparency, no animation clips, no points and no lines.
+- For `inside` and `cull`, a node that mirrors its mesh keeps the front of the mesh, as glTF asks. A joint that mirrors a skinned mesh does not.
 - A mesh without normals is drawn smooth.
 - A key that is used twice in one object of a JSON file is refused.
 - With `fov`, a view is refused when a visible part reaches behind the camera, for example a floor that runs on below it. Nothing is cut off at the camera. Hide the part, or use a smaller `fov` or a larger `height`. Hidden parts may be anywhere.

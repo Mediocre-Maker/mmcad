@@ -1,7 +1,7 @@
 //! `camera.json` (where to draw from) and `shade.json` (what it looks like) for `mmcad render`.
 //! Unknown keys are errors.
 
-use crate::config::{array, glob, image_size, number, numbers, object, patterns, text, Obj};
+use crate::config::{array, glob, number, numbers, object, patterns, text, Obj};
 use mmcad_core::{det_math, math::Vec3};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -76,9 +76,9 @@ pub struct Surface {
     /// Colour of faces that are seen from behind, such as the lining of a coat.
     pub inside: Option<[u8; 3]>,
     /// Faces that are seen from behind are not drawn.
-    pub cull: bool,
+    pub cull: Option<bool>,
     /// Off when only paint puts these parts in shade.
-    pub light: bool,
+    pub light: Option<bool>,
     pub paint_shade: Option<Step>,
     pub paint_lit: Option<Step>,
 }
@@ -164,6 +164,11 @@ fn names(o: &Obj, key: &str, at: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The names an entry is for. Without them it would change nothing, and nobody would know why.
+fn given(o: &Obj, key: &str, at: &str) -> Result<Vec<String>, String> {
+    if o.contains_key(key) { names(o, key, at) } else { Err(format!("{at} needs '{key}', the name patterns of the parts it is for")) }
+}
+
 fn color(o: &Obj, key: &str, at: &str) -> Result<Option<[u8; 3]>, String> {
     let Some(v) = o.get(key) else { return Ok(None) };
     let hex = v.as_str().and_then(|s| s.strip_prefix('#')).filter(|s| s.len() == 6);
@@ -226,16 +231,13 @@ impl Cameras {
     pub fn read(json: &str) -> Result<Self, String> {
         let v = parse(json, "camera file")?;
         let o = object(&v, "camera file", &["size", "center", "at", "height", "fov", "views"])?;
+        let side = |v: &Value| v.as_u64().filter(|n| (16..=4096).contains(n)).map(|n| n as usize);
         let size = match o.get("size") {
-            Some(Value::Array(list)) if list.len() == 2 => {
-                let side = |v: &Value| v.as_u64().filter(|n| (16..=4096).contains(n)).map(|n| n as usize);
-                match (side(&list[0]), side(&list[1])) {
-                    (Some(w), Some(h)) => [w, h],
-                    _ => return Err("camera file: 'size' must hold integers from 16 to 4096".into()),
-                }
-            }
-            _ => [image_size(o, 1024, "camera file")?; 2],
+            None => Some([1024; 2]),
+            Some(Value::Array(list)) if list.len() == 2 => side(&list[0]).zip(side(&list[1])).map(|(w, h)| [w, h]),
+            Some(v) => side(v).map(|n| [n; 2]),
         };
+        let size = size.ok_or("camera file: 'size' must be an integer from 16 to 4096, or [width, height] with two of them")?;
         let list = array(o, "views", "camera file")?;
         if list.is_empty() || list.len() > MAX_VIEWS {
             return Err(format!("camera file needs 1 to {MAX_VIEWS} 'views'"));
@@ -292,7 +294,7 @@ impl Cameras {
                 let p = object(v, &at, &["parts", "shade", "no_line"])?;
                 let five = |v: &Value| numbers::<5>(v).map(|a| a.map(|x| x as f32)).ok_or_else(|| format!("{at} needs lists of 5 numbers (r, g, b, a, constant)"));
                 shot.paint.push(Paint {
-                    parts: names(p, "parts", &at)?,
+                    parts: given(p, "parts", &at)?,
                     shade: p.get("shade").map_or(Ok([1.0, 0.0, 0.0, 0.0, 0.0]), five)?,
                     no_line: array(p, "no_line", &at)?.iter().map(five).collect::<Result<_, _>>()?,
                 });
@@ -340,16 +342,16 @@ impl Shade {
         for (i, m) in array(o, "materials", at)?.iter().enumerate() {
             let at = format!("materials[{i}]");
             let m = object(m, &at, &["names", "shade", "inside", "cull", "light", "paint_shade", "paint_lit"])?;
-            let flag = |key: &str, default: bool| match m.get(key) {
-                None => Ok(default),
-                Some(v) => v.as_bool().ok_or_else(|| format!("{at}: '{key}' must be true or false")),
+            let flag = |key: &str| match m.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_bool().map(Some).ok_or_else(|| format!("{at}: '{key}' must be true or false")),
             };
             materials.push(Surface {
-                names: names(m, "names", &at)?,
+                names: given(m, "names", &at)?,
                 tint: tint(m, &at)?,
                 inside: color(m, "inside", &at)?,
-                cull: flag("cull", false)?,
-                light: flag("light", true)?,
+                cull: flag("cull")?,
+                light: flag("light")?,
                 paint_shade: step(m, "paint_shade", &at)?,
                 paint_lit: step(m, "paint_lit", &at)?,
             });
@@ -380,7 +382,7 @@ impl Shade {
             for (i, r) in array(l, "rules", at)?.iter().enumerate() {
                 let at = format!("lines.rules[{i}]");
                 let r = object(r, &at, &["parts", "color_step", "crease", "depth_step", "outer_step", "strength"])?;
-                rules.push((names(r, "parts", &at)?, LineRule::read(r, rule, &at)?));
+                rules.push((given(r, "parts", &at)?, LineRule::read(r, rule, &at)?));
             }
             let stroke = |o: &Obj, at: &str, base: Stroke| {
                 Ok::<_, String>(Stroke {

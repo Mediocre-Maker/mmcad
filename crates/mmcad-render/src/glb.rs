@@ -709,10 +709,17 @@ fn read_parts(bytes: &[u8], surfaces: bool) -> Result<Model, String> {
                         a.floats(used.iter().map(|&v| v as usize))
                     };
                     let (n, c, uv) = (read("NORMAL", &[3]).map_err(at)?, read("COLOR_0", &[4, 3]).map_err(at)?, read("TEXCOORD_0", &[2]).map_err(at)?);
+                    // A node that mirrors its mesh turns the winding round, and with it the side that
+                    // the cofactors call the front. Joints place a skinned mesh, not its node.
+                    let axis = |c: usize| Vec3::new(m[0][c], m[1][c], m[2][c]);
+                    let front = if skin.is_none() && axis(0).cross(axis(1)).dot(axis(2)) < 0.0 { -1.0 } else { 1.0 };
+                    if front < 0.0 {
+                        tris.iter_mut().for_each(|t| t.swap(1, 2));
+                    }
                     // A skinned surface turns with its joints, so its normals follow the placed mesh.
                     let normals = match n.is_empty() || skin.is_some() {
                         true => mesh_normals(&verts, &tris).into_iter().map(unit).collect(),
-                        false => n.as_chunks::<3>().0.iter().map(|n| unit(place(apply_normal(&m, *n)))).collect(),
+                        false => n.as_chunks::<3>().0.iter().map(|n| unit(place(apply_normal(&m, *n)) * front)).collect(),
                     };
                     let width = c.len() / used.len();
                     let colors = c.chunks_exact(width.max(1)).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c.get(3).map_or(1.0, |a| *a as f32)]);
