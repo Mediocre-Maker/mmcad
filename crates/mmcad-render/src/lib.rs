@@ -7,11 +7,15 @@
 //! See `README.md` of this crate for the file formats and the exact meaning of each metric.
 
 mod config;
+mod draw;
+mod look;
 mod glb;
 mod metrics;
 mod png;
 mod raster;
 mod sweep;
+
+pub use draw::{render, view_pictures, RenderJob, Rendered, AUX};
 
 use config::{Bounds, Limits, Measure, View, Views, FIGURE, OTHER};
 use glb::Model;

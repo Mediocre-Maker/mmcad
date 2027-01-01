@@ -12,10 +12,16 @@ path = "src/mmcad.rs"
 [features]
 # `mmcad compare`. Off by default, so default binaries do not contain any of it.
 compare = ["dep:mmcad-render"]
+# `mmcad render --camera`. Off by default as well.
+shade = ["dep:mmcad-render"]
 
 [[test]]
 name = "compare_cli"
 required-features = ["compare"]
+
+[[test]]
+name = "shade_cli"
+required-features = ["shade"]
 
 [dependencies]
 mmcad-core = { path = "../mmcad-core" }

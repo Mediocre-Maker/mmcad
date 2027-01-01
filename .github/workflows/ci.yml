@@ -74,3 +74,6 @@ jobs:
 
       - name: Test opt-in compare CLI feature
         run: cargo test --release --locked -p mmcad-cli --features compare --test compare_cli -- --test-threads=1
+
+      - name: Test opt-in shade CLI feature
+        run: cargo test --release --locked -p mmcad-cli --features shade --test shade_cli -- --test-threads=1
