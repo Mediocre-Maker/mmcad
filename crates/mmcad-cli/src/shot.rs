@@ -91,6 +91,9 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
     }
     let model = model.unwrap_or_else(|| fail("render --camera needs a model file (.glb)"));
     let camera_path = camera.unwrap_or_else(|| fail("render needs --camera <camera.json>"));
+    if let Some(a) = aux.iter().find(|a| !mmcad_render::AUX.contains(&a.as_str())) {
+        fail(&format!("unknown picture kind '{a}' (expected one of: {})", mmcad_render::AUX.join(", ")));
+    }
     if out.is_none() && picks.is_empty() {
         fail("nothing to do: give --out, --pick or both");
     }
@@ -106,7 +109,7 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
     let pictures = mmcad_render::view_pictures(&camera, only.as_deref()).unwrap_or_else(|e| fail(&e));
     let pictures: Vec<(String, Vec<u8>)> = pictures.into_iter().map(|n| (n.clone(), read(&folder.join(n), MAX_BIN))).collect();
     let data = read(Path::new(&model), MAX_BIN);
-    let mut done = mmcad_render::render(&mmcad_render::RenderJob {
+    let job = mmcad_render::RenderJob {
         model: &data,
         camera: &camera,
         shade: shade.as_deref(),
@@ -117,31 +120,39 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
         only: only.as_deref(),
         morphs: &morphs,
         threads,
-    })
-    .unwrap_or_else(|e| fail(&e));
-
-    let mut files = Vec::new();
-    if let Some(out) = out {
-        let single = out.to_ascii_lowercase().ends_with(".png");
-        if single && done.pictures.len() != 1 {
-            fail(&format!("--out names one file, but there are {} pictures; name a directory", done.pictures.len()));
+    };
+    let single = out.as_ref().is_some_and(|o| o.to_ascii_lowercase().ends_with(".png"));
+    let mut files: Vec<String> = Vec::new();
+    let name = |view: &str, kind: &str| {
+        let out = out.as_deref().unwrap_or("");
+        if single { Path::new(out).to_path_buf() } else { Path::new(out).join(format!("{view}_{kind}.png")) }
+    };
+    if let Some(out) = &out {
+        let views = mmcad_render::view_names(&camera, only.as_deref()).unwrap_or_else(|e| fail(&e));
+        for view in &views {
+            files.extend(std::iter::once("color").chain(aux.iter().map(String::as_str)).map(|kind| name(view, kind).to_string_lossy().into_owned()));
+        }
+        if single && files.len() > 1 {
+            fail(&format!("--out names one file, but there are {} pictures; name a directory", files.len()));
         }
         if !single {
-            std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(&format!("cannot create '{out}': {e}")));
-        }
-        for (view, kind, png) in &done.pictures {
-            let path = if single { Path::new(&out).to_path_buf() } else { Path::new(&out).join(format!("{view}_{kind}.png")) };
-            std::fs::write(&path, png).unwrap_or_else(|e| fail(&format!("cannot write '{}': {e}", path.display())));
-            files.push(path.to_string_lossy().into_owned());
+            std::fs::create_dir_all(out).unwrap_or_else(|e| fail(&format!("cannot create '{out}': {e}")));
         }
     }
-    done.json["files"] = json!(files);
-    done.json["ms"] = json!(begin.elapsed().as_millis() as u64);
+    // Pictures are written as they are finished, so that a long run does not keep them all.
+    let write = |view: &str, kind: &str, png: Vec<u8>| {
+        let path = name(view, kind);
+        std::fs::write(&path, png).map_err(|e| format!("cannot write '{}': {e}", path.display()))
+    };
+    let mut done = mmcad_render::render_to(&job, &write).unwrap_or_else(|e| fail(&e));
+
+    done["files"] = json!(files);
+    done["ms"] = json!(begin.elapsed().as_millis() as u64);
     if as_json {
-        return out_println!("{}", done.json);
+        return out_println!("{}", done);
     }
-    out_println!("{bin} render: {} pictures in {} ms", files.len(), done.json["ms"]);
-    for v in done.json["views"].as_array().into_iter().flatten() {
+    out_println!("{bin} render: {} pictures in {} ms", files.len(), done["ms"]);
+    for v in done["views"].as_array().into_iter().flatten() {
         for p in v["picks"].as_array().into_iter().flatten() {
             out_println!("- {} at {}:", v["name"].as_str().unwrap_or(""), p["px"]);
             for h in p["hits"].as_array().into_iter().flatten() {
@@ -153,7 +164,7 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
         }
     }
     for (key, what) in [("unknown_parts", "no part has this name"), ("unknown_morphs", "no morph has this name")] {
-        if let Some(list) = done.json[key].as_array() {
+        if let Some(list) = done[key].as_array() {
             out_println!("{what}: {}", list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
         }
     }

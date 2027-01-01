@@ -12,8 +12,12 @@ fn pixels(png: &[u8]) -> Vec<[u8; 3]> {
     picture(png, SIZE)
 }
 
-/// Pixels of a square picture written by mmcad: RGB with row filter 1.
 fn picture(png: &[u8], size: usize) -> Vec<[u8; 3]> {
+    grid(png, size, size)
+}
+
+/// Pixels of a picture written by mmcad: RGB with row filter 1.
+fn grid(png: &[u8], width: usize, height: usize) -> Vec<[u8; 3]> {
     let (mut data, mut at) = (Vec::new(), 8);
     while at < png.len() {
         let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
@@ -22,9 +26,10 @@ fn picture(png: &[u8], size: usize) -> Vec<[u8; 3]> {
         }
         at += 12 + len;
     }
-    let raw = mmcad_core::import::inflate(&data[2..data.len() - 4], size * (size * 3 + 1)).unwrap();
+    let raw = mmcad_core::import::inflate(&data[2..data.len() - 4], height * (width * 3 + 1)).unwrap();
     let mut out = Vec::new();
-    for row in raw.chunks_exact(size * 3 + 1) {
+    assert_eq!(raw.len(), height * (width * 3 + 1));
+    for row in raw.chunks_exact(width * 3 + 1) {
         let mut left = [0u8; 3];
         for c in row[1..].as_chunks::<3>().0 {
             left = [0, 1, 2].map(|i| left[i].wrapping_add(c[i]));
@@ -611,8 +616,8 @@ fn one_picture_behind_many_images_is_decoded_once() {
     let sheet = plate("sheet", 0.0, [-1.0, -1.0, 1.0, 1.0]);
     let corners = sheet.verts.len();
     let model = |images: usize, copies: bool| {
-        // 4096 x 4096 pixels of one colour: more than 16 of them are over the limit.
-        let size = if copies { 4096 } else { 64 };
+        // More than 16 pictures of 4096 x 4096 pixels, or 1024 of 512 x 512, are over the limit.
+        let size = if copies { 4096 } else { 512 };
         let data = mmcad_core::render::encode_png_rgb(size, size, &[10, 200, 30].repeat((size * size) as usize));
         glb_with(std::slice::from_ref(&sheet), |doc, bin| {
             let views = doc["bufferViews"].as_array_mut().unwrap();
@@ -632,10 +637,10 @@ fn one_picture_behind_many_images_is_decoded_once() {
             doc["meshes"][0]["primitives"] = (0..images).map(|i| { prim["material"] = json!(i); prim.clone() }).collect();
         })
     };
-    assert_eq!(at(&color(&model(5000, false), &front(), &json!({ "samples": 1 })), 64, 64), [10, 200, 30]);
+    assert_eq!(at(&color(&model(1100, false), &front(), &json!({ "samples": 1 })), 64, 64), [10, 200, 30]);
     let camera = front().to_string();
     let e = render(&RenderJob { model: &model(17, true), camera: &camera, color: true, ..Default::default() }).err().unwrap();
-    assert!(e.contains("pixels together"), "{e}");
+    assert!(e.contains("pixels together") && e.contains("--only"), "{e}");
 }
 
 #[test]
@@ -648,6 +653,11 @@ fn mistakes_in_the_files_are_refused() {
         (json!({ "views": [] }), json!({}), "'views'"),
         (one(json!({ "name": "a", "textures": { "box": "x.png" } })), json!({}), "was not given"),
         (front(), json!({ "samples": 9 }), "'samples'"),
+        (json!({ "size": [64, 9000], "views": [{ "name": "a" }] }), json!({}), "'size'"),
+        (json!({ "size": [64], "views": [{ "name": "a" }] }), json!({}), "'size'"),
+        (json!({ "size": [64, 4096], "views": [{ "name": "a" }] }), json!({ "samples": 4 }), "at most 8192"),
+        (front(), json!({ "materials": [{ "names": ["a"], "cull": 1 }] }), "true or false"),
+        (front(), json!({ "lines": { "outer": { "colour": "#000000" } } }), "unknown key 'colour'"),
         (front(), json!({ "paint_shade": [0.5, 0.5] }), "must rise"),
         (front(), json!({ "lines": { "color": "red" } }), "colour"),
         (json!({ "size": 4096, "views": [{ "name": "a" }] }), json!({ "samples": 4 }), "at most 8192"),
@@ -689,4 +699,237 @@ fn borders_and_pixels_take_one_sample() {
     // The sample at 0.75 of pixel 64 is inside, the one at 0.25 is not.
     assert_eq!(covered(0.6, 8.0, 2), (56, true, true));
     assert_eq!(covered(0.8, 8.0, 2), (49, false, true));
+}
+
+/// The reader of JSON files keeps the last of two equal keys without a word.
+#[test]
+fn a_key_that_is_used_twice_is_refused() {
+    let model = glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]);
+    let run = |camera: &str, shade: &str| render(&RenderJob { model: &model, camera, shade: Some(shade), color: true, ..Default::default() }).map(|_| ());
+    let plain = r##"{ "views": [{ "name": "a" }, { "name": "b" }] }"##;
+    let fine = r##"{ "background": "#ffffff", "lines": { "color": "#000000", "rules": [{ "parts": ["a \"b\": {"], "crease": 1 }, { "parts": ["b"], "crease": 1 }] } }"##;
+    assert_eq!(run(plain, fine), Ok(()), "the same key in different objects");
+    for (camera, shade, key) in [
+        (r##"{ "size": 64, "views": [{ "name": "a" }], "size": 128 }"##, "{}", "size"),
+        (r##"{ "views": [{ "name": "a", "yaw": 1, "hide": ["x"], "yaw": 2 }] }"##, "{}", "yaw"),
+        (plain, r##"{ "lines": { "color": "#000000", "rules": [], "color": "#ffffff" } }"##, "color"),
+        (plain, r##"{ "samples": 1, "s\u0061mples": 2 }"##, "mples"),
+    ] {
+        let e = run(camera, shade).unwrap_err();
+        assert!(e.contains("twice") && e.contains(key), "{e}");
+    }
+}
+
+/// Pictures need not be square; `height` is the height of the picture.
+#[test]
+fn a_picture_may_be_wide_or_tall() {
+    let model = glb(&[cuboid("box", [-1.0, -0.1, -0.5], [1.0, 0.1, 0.5])]);
+    for (w, h) in [(160usize, 64usize), (64, 160)] {
+        let camera = json!({ "size": [w, h], "center": [0, 0, 0], "height": 64.0 / 20.0 * h as f64 / 64.0, "views": [{ "name": "v" }] });
+        let out = draw(&model, &camera, &json!({ "samples": 1 }), &["id"]);
+        assert_eq!(out.json["size"], json!([w, h]));
+        for p in &out.pictures {
+            let px = grid(&p.2, w, h);
+            let back = px[0];
+            let at = |x: usize, y: usize| px[y * w + x] != back;
+            // 20 pixels per unit: 40 by 20 pixels around the middle.
+            let (cols, rows) = ((0..w).filter(|&x| at(x, h / 2)).count(), (0..h).filter(|&y| at(w / 2, y)).count());
+            assert_eq!((cols, rows), (40, 20), "{} of {w}x{h}", p.1);
+        }
+    }
+}
+
+/// Faces seen from behind may have a colour of their own, or not be drawn at all.
+#[test]
+fn the_back_of_a_face_can_differ() {
+    let towards = [[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, 1.0], [-1.0, 0.0, 1.0]];
+    let mut away = towards;
+    away.reverse();
+    let middle = |corners, material: Value| at(&color(&glb(&[flat("sheet", corners)]), &front(), &json!({ "background": "#000000", "materials": [material] })), 64, 64);
+    let inside = json!({ "names": ["sheet*"], "inside": "#204060" });
+    assert_eq!((middle(towards, inside.clone()), middle(away, inside)), ([255; 3], [0x20, 0x40, 0x60]));
+    let cull = json!({ "names": ["sheet*"], "cull": true });
+    assert_eq!((middle(towards, cull.clone()), middle(away, cull)), ([255; 3], [0; 3]));
+
+    // A pick sees what the pictures show; the shadow of a culled face stays.
+    let model = glb(&[flat("sheet", away), plate("wall", 1.0, [-1.9, -1.9, 1.9, 1.9])]);
+    let shade = json!({ "shade": [0.5, 0.5, 0.5], "light": { "direction": [0, 0, 1], "no_shadow": ["wall*"] }, "materials": [{ "names": ["sheet*"], "cull": true }] });
+    let (camera, shade) = (front().to_string(), shade.to_string());
+    let r = render(&RenderJob { model: &model, camera: &camera, shade: Some(&shade), color: true, picks: &[(64, 64)], ..Default::default() }).unwrap();
+    assert_eq!(nodes(&r.json["views"][0]["picks"][0]["hits"]), ["wall_node"]);
+    assert_eq!((at(&pixels(&r.pictures[0].2), 64, 64), at(&pixels(&r.pictures[0].2), 110, 64)), ([128; 3], [255; 3]));
+}
+
+/// Steps and light per material. An entry that says nothing about a property leaves it to the others.
+#[test]
+fn materials_have_their_own_steps_and_light() {
+    let sheet = [plate("sheet", 0.0, [-1.5, -1.5, 1.5, 1.5])];
+    let model = painted(&sheet, 0, [0.5, 0.0, 0.0, 1.0]);
+    let middle = |materials: Value, light: Value| {
+        let mut shade = json!({ "shade": [0.5, 0.5, 0.5], "paint_shade": [0.6, 0.7], "materials": materials });
+        if !light.is_null() {
+            shade["light"] = light;
+        }
+        at(&color(&model, &front(), &shade), 64, 64)[0]
+    };
+    assert_eq!(middle(json!([]), Value::Null), 255, "paint 0.5 is below the range of the file");
+    assert_eq!(middle(json!([{ "names": ["sheet*"], "paint_shade": [0.3, 0.4] }]), Value::Null), 128);
+    assert_eq!(middle(json!([{ "names": ["sheet*"], "paint_shade": [0.3, 0.4], "shade": [0.2, 0.2, 0.2] }, { "names": ["sheet*"], "cull": true }]), Value::Null), 51, "the last entry only speaks about culling");
+    assert_eq!(middle(json!([{ "names": ["other*"], "paint_shade": [0.3, 0.4] }]), Value::Null), 255);
+    let twice = json!([{ "names": ["sheet*"], "paint_shade": [0.3, 0.4], "shade": [0, 0, 0] }, { "names": ["she*"], "shade": [0.2, 0.2, 0.2] }]);
+    assert_eq!(middle(twice, Value::Null), 51, "of two entries the last one holds");
+    let behind = json!({ "direction": [0, 0, -1], "shadows": false });
+    assert_eq!(middle(json!([]), behind.clone()), 128, "the light comes from behind");
+    assert_eq!(middle(json!([{ "names": ["sheet*"], "light": false }]), behind.clone()), 255, "this part does not look at the light");
+    assert_eq!(middle(json!([{ "names": ["sheet*"], "paint_lit": [0.6, 0.7] }]), behind), 255);
+}
+
+/// With `cast`, only the named parts throw a shadow.
+#[test]
+fn a_shadow_can_be_left_to_some_parts() {
+    let model = glb(&[plate("wall", 1.0, [-1.9, -1.9, 1.9, 1.9]), cuboid("block", [-0.3, -1.0, -0.3], [0.3, -0.6, 0.3])]);
+    let shadow = (64.0 - 1.8 * 32.0) as usize + 4;
+    let lit = |light: Value| at(&color(&model, &front(), &json!({ "shade": [0.5, 0.5, 0.5], "light": light })), shadow, 64)[0];
+    let with = |cast: Value, none: Value| lit(json!({ "direction": [1, 0, 1], "step": [0.1, 0.2], "cast": cast, "no_shadow": none }));
+    assert_eq!(with(json!([]), json!([])), 128, "all parts cast");
+    assert_eq!(with(json!(["block*"]), json!([])), 128);
+    assert_eq!(with(json!(["wall*"]), json!([])), 255);
+    assert_eq!(with(json!(["block*"]), json!(["block*"])), 255, "no_shadow wins");
+}
+
+/// A sheet in front of a larger one: a contour around both, and a jump of 16 pixels between them.
+fn two_sheets() -> Vec<u8> {
+    glb(&[plate("back", 0.0, [-1.5, -1.5, 1.5, 1.5]), plate("front", -0.5, [-0.5, -0.5, 0.5, 0.5])])
+}
+
+fn red_lines(extra: Value) -> Value {
+    let mut lines = json!({ "color": "#ff0000", "opacity": 1, "width": 1, "blur": 0, "color_step": null, "crease": null, "depth_step": 4 });
+    lines.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    json!({ "samples": 1, "lines": lines })
+}
+
+/// Lines in a row of pixels: how many pixels of the contour on the left, and of the jump.
+fn strokes(extra: Value) -> (usize, usize) {
+    let p = color(&two_sheets(), &front(), &red_lines(extra));
+    (red(&p, 8..28, 64..65), red(&p, 38..58, 64..65))
+}
+
+#[test]
+fn outlines_have_their_own_stroke() {
+    let (contour, jump) = strokes(json!({}));
+    assert!((1..=2).contains(&contour) && (1..=2).contains(&jump), "{contour} {jump}");
+    let (wide, same) = strokes(json!({ "outer": { "width": 5 } }));
+    assert!(wide >= contour + 3 && same == jump, "{wide} {same}");
+    assert_eq!(strokes(json!({ "outer": { "opacity": 0 } })), (0, jump), "only the contour goes");
+    // An even width is drawn as written.
+    for width in [2, 3, 4] {
+        assert_eq!(strokes(json!({ "width": width })).0, width);
+    }
+    // Without `width` of its own, the outline follows the other lines.
+    assert_eq!(strokes(json!({ "width": 4, "outer": { "opacity": 1 } })), strokes(json!({ "width": 4 })));
+    // A jump above `outer_step` is an outline as well.
+    assert_eq!(strokes(json!({ "outer": { "opacity": 0 }, "outer_step": 10 })), (0, 0));
+    assert_eq!(strokes(json!({ "outer": { "opacity": 0 }, "outer_step": 30 })), (0, jump));
+    assert_eq!(strokes(json!({ "outer": { "opacity": 0 }, "outer_step": 10, "rules": [{ "parts": ["*"], "outer_step": null }] })), (0, jump));
+}
+
+#[test]
+fn lines_can_be_weaker_on_a_part() {
+    let row = |rules: Value| {
+        let p = color(&two_sheets(), &front(), &red_lines(json!({ "rules": rules })));
+        (38..58).map(|x| at(&p, x, 64)[1]).min().unwrap()
+    };
+    assert_eq!(row(json!([])), 0);
+    assert_eq!(row(json!([{ "parts": ["*"], "strength": 0.4 }])), 153);
+    assert_eq!(row(json!([{ "parts": ["*"], "strength": 0 }])), 255);
+}
+
+/// Parts of the same colour in the same plane have a line between them only when both are listed.
+#[test]
+fn a_line_between_parts_that_touch() {
+    let model = glb(&[plate("left", 0.0, [-1.5, -1.5, 0.0, 1.5]), plate("right", 0.0, [0.0, -1.5, 1.5, 1.5])]);
+    let seam = |between: Value| red(&color(&model, &front(), &red_lines(json!({ "between": between }))), 58..70, 64..65);
+    assert_eq!((seam(json!([])), seam(json!(["left*"]))), (0, 0));
+    assert!(seam(json!(["left*", "right*"])) > 0);
+}
+
+/// `depth_reach` compares points further apart: the line gets wider, and a jump that is spread over
+/// several pixels is found.
+#[test]
+fn depth_reach_looks_further() {
+    let (_, near) = strokes(json!({ "depth_reach": 1 }));
+    let (_, far) = strokes(json!({ "depth_reach": 4 }));
+    assert!(far >= near + 4, "{near} {far}");
+    // A flat slope of 45 degrees between two flat sheets, 4 pixels wide.
+    let d = 4.0 * 4.0 / SIZE as f64;
+    let model = glb(&[
+        flat("low", [[-1.5, 0.0, -1.5], [0.0, 0.0, -1.5], [0.0, 0.0, 1.5], [-1.5, 0.0, 1.5]]),
+        flat("slope", [[0.0, 0.0, -1.5], [d, -d, -1.5], [d, -d, 1.5], [0.0, 0.0, 1.5]]),
+        flat("high", [[d, -d, -1.5], [1.5, -d, -1.5], [1.5, -d, 1.5], [d, -d, 1.5]]),
+    ]);
+    let found = |reach: f64| red(&color(&model, &front(), &red_lines(json!({ "depth_step": 2.5, "depth_reach": reach }))), 54..78, 64..65);
+    assert_eq!(found(1.0), 0, "one pixel apart, the depth bends by one pixel at most");
+    assert!(found(4.0) > 0);
+}
+
+/// Names of the newer lists are reported like the others.
+#[test]
+fn every_list_of_names_is_checked() {
+    let shade = json!({ "light": { "cast": ["sun*", "box*"] }, "materials": [{ "names": ["metal*"], "cull": true }], "lines": { "between": ["finger*"] } });
+    let r = draw(&glb(&[cuboid("box", [-1.0; 3], [1.0; 3])]), &front(), &shade, &[]);
+    assert_eq!(r.json["unknown_parts"], json!(["finger*", "metal*", "sun*"]));
+}
+
+/// Where parts lie in the same plane, rounding may put the first hit a little behind another one.
+#[test]
+fn nothing_in_front_of_the_first_hit() {
+    let square = |w: f64| [[-w, 0.0, -w], [w, 0.0, -w], [w, 0.0, w], [-w, 0.0, w]];
+    let model = glb(&[flat("a", square(1000.0)), flat("b", square(1300.0)), flat("c", square(1700.0))]);
+    let camera = json!({ "size": SIZE, "center": [0, 0, 0], "height": 4000, "views": [
+        { "name": "flat", "yaw": 33, "pitch": 21, "roll": 7 }, { "name": "deep", "yaw": 33, "pitch": 21, "roll": 7, "fov": 20 },
+    ] });
+    let camera = camera.to_string();
+    let picks: Vec<(usize, usize)> = (48..80).flat_map(|y| (48..80).map(move |x| (x, y))).collect();
+    let r = render(&RenderJob { model: &model, camera: &camera, picks: &picks, ..Default::default() }).unwrap();
+    for p in r.json["views"].as_array().unwrap().iter().flat_map(|v| v["picks"].as_array().unwrap()) {
+        let behind: Vec<f64> = p["hits"].as_array().unwrap().iter().map(|h| h["behind"].as_f64().unwrap()).collect();
+        assert_eq!(behind.len(), 3);
+        assert!(behind[0] == 0.0 && behind.iter().all(|b| *b >= 0.0), "{p}");
+    }
+}
+
+/// Every view gets the texture that belongs to it, whether one view or several use it, and pictures
+/// are handed over one by one.
+#[test]
+fn views_keep_their_textures_apart() {
+    let sheet = plate("sheet", 0.0, [-1.0, -1.0, 1.0, 1.0]);
+    let corners = sheet.verts.len();
+    let model = glb_with(&[sheet], |doc, bin| {
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": corners * 8 }));
+        bin.resize(bin.len() + corners * 8, 0);
+        doc["accessors"].as_array_mut().unwrap().push(json!({ "bufferView": 2, "componentType": 5126, "count": corners, "type": "VEC2" }));
+        doc["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(2);
+    });
+    // Views 0 to 9 have a picture each; views 10 to 19 share two.
+    let file = |v: usize| if v < 10 { v } else { 10 + v % 2 };
+    let shade_of = |f: usize| [20 * f as u8, 5, 9];
+    let views: Vec<Value> = (0..20).map(|v| json!({ "name": format!("v{v}"), "textures": { "sheet": format!("{}.png", file(v)) } })).collect();
+    let camera = json!({ "size": SIZE, "center": [0, 0, 0], "height": 4, "views": views }).to_string();
+    let pictures: Vec<(String, Vec<u8>)> = (0..12).map(|f| (format!("{f}.png"), rgb_png(8, 8, |_, _| shade_of(f)))).collect();
+    let job = RenderJob { model: &model, camera: &camera, pictures: &pictures, color: true, aux: &["base".to_string()], threads: 4, ..Default::default() };
+    let r = render(&job).unwrap();
+    let names: Vec<(&str, &str)> = r.pictures.iter().map(|p| (&*p.0, &*p.1)).collect();
+    let want: Vec<(String, &str)> = (0..20).flat_map(|v| ["color", "base"].map(|k| (format!("v{v}"), k))).collect();
+    assert!(names.iter().zip(&want).all(|(a, b)| a.0 == b.0 && a.1 == b.1) && names.len() == want.len(), "{names:?}");
+    for (i, p) in r.pictures.iter().enumerate() {
+        assert_eq!(at(&pixels(&p.2), 64, 64), shade_of(file(i / 2)), "{} {}", p.0, p.1);
+    }
+    // A picture that cannot be stored ends the run.
+    let e = mmcad_render::render_to(&job, &|view, _, _| if view == "v7" { Err("disk full".into()) } else { Ok(()) }).unwrap_err();
+    assert!(e.contains("v7") && e.contains("disk full"), "{e}");
+    // A damaged picture names its file.
+    let mut broken = pictures.clone();
+    broken[3].1.truncate(60);
+    let e = render(&RenderJob { pictures: &broken, ..job }).err().unwrap();
+    assert!(e.contains("3.png"), "{e}");
 }
