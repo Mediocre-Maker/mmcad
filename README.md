@@ -209,6 +209,17 @@ mmcad compare model.glb --ref ref.glb --views views.json --limits limits.json --
 
 File formats and metrics: [`crates/mmcad-render/README.md`](crates/mmcad-render/README.md).
 
+#### Opt-in: `mmcad render --camera`
+
+Draws a `.glb` from the cameras of a JSON file, with stepped shading and outlines, matching part ID, depth, normal and clay pictures, and the answer to which part is at a pixel. CPU only.
+
+```sh
+cargo build --release -p mmcad-cli --features shade
+mmcad render model.glb --camera camera.json --shade shade.json --out pictures --aux id,depth,normal,clay
+```
+
+File formats and limits: [`crates/mmcad-render/README.md`](crates/mmcad-render/README.md#shaded-previews-mmcad-render---camera).
+
 ### MCP Server Setup (`mmcad-mcp`)
 
 Add the compiled native `mmcad-mcp` binary (4 tools: `eval`, `inspect`, `tx`, `export` — **~2.26 KB** JSON tool schema) to any MCP client:

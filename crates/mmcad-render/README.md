@@ -193,9 +193,36 @@ mmcad render model.glb --camera camera.json --pick 349,609 --json
 
 One run draws all views of the camera file. Every picture of a view comes from the same visibility buffer, so the shaded picture, the part IDs and the answers of `--pick` agree pixel by pixel. The number of threads never changes a picture. Without `--camera`, `mmcad render` draws scripts as before.
 
-`--pick X,Y` lists every part below that pixel once, from front to back. `behind` is the distance to the first one. Parts that the view hides are listed under `hidden`. Each entry gives part, material, point (`rest` is the same point without morphs), normal, base colour, vertex paint and texture coordinates. With an even number of samples, the sample right below the middle of the pixel answers.
+| Flag | Meaning |
+|---|---|
+| `--out` | A directory, which gets one `VIEW_KIND.png` per picture, for example `front_color.png` and `front_id.png`; or one `.png` file when there is a single picture. |
+| `--aux` | [More pictures](#auxiliary-pictures) of the same views. |
+| `--pick X,Y` | Which parts are at a pixel, counted from the upper left corner. May be repeated. Works without `--out`. |
+| `--morph NAME=W` | Weight of a morph target in every view, in place of the one in the camera file. May be repeated. |
+| `--only PATTERN` | Only the views whose name fits, such as `--only 'turn_*'`. |
+| `--threads N` | Default: one per core, at most 8. Large pictures are drawn a few at a time, so that the views of a run together take about 2 GB at most. |
+| `--json` | One JSON object with the written `files`, the size and the picks of each view, and the time. |
+
+Patterns that fit no part are listed as `unknown_parts`, and morphs that the file lacks as `unknown_morphs`. They are not errors, because one camera or shade file may serve several models.
+
+`--pick X,Y` lists every part below that pixel once, from front to back. The first one is the part that the pictures show. `behind` is the distance to the first one. Parts that the view hides are listed under `hidden`. Each entry gives part, material, point (`rest` is the same point without morphs), normal, base colour, vertex paint and texture coordinates. With an even number of samples, the sample right below the middle of the pixel answers.
+
+### Auxiliary pictures
+
+| Name | Picture |
+|---|---|
+| `id` | One flat colour per part, black where nothing is. `parts` in the `--json` output gives the node and material of each colour. Use it to find or cut out a part. |
+| `depth` | 255 at the nearest point of the view down to 40 at the farthest, 0 where nothing is. Each view has its own range, so the values are not lengths and do not compare between views; `--pick` gives points and distances. |
+| `normal` | Normals as the camera sees them: red is right, green is up, blue is towards the camera, and 128 is zero. |
+| `clay` | One material under a fixed light, to judge the shape without colours. |
+| `base` | The colours without light and lines. |
+| `paint` | The vertex colours as stored (linear red, green and blue as 0 to 255), black where a part has none. |
+
+Except for `id` and `depth`, which take one sample per pixel, pictures are averaged over the samples.
 
 ### `camera.json`
+
+Lengths are in the unit of the file with Z up and the front at -Y, as in `views.json`. glTF files, including those mmcad exports, are in metres.
 
 ```json
 {
@@ -210,25 +237,75 @@ One run draws all views of the camera file. Every picture of a view comes from t
 
 | Key | Meaning |
 |---|---|
-| `center`, `at`, `height` | The point that is seen at the pixel `at` (default: the middle), and the length that the picture height shows there. A view may have its own. Without them, the picture fits the model. |
+| `size` | Width and height of the picture in pixels, 16 to 4096. Default 1024. `size` times `samples` may be 8192 at most. |
+| `center`, `at`, `height` | The point that is seen at the pixel `at` (default: the middle), and the length that the picture height shows there. A view may have its own. Without them, the picture fits the bounding sphere of the model as an orthographic camera sees it; with a wide `fov`, give a `height`. |
 | `fov` | Vertical field of view in degrees. The camera moves so that `height` still fills the picture at `center`. Without it, the camera is orthographic. |
 | `yaw`, `pitch`, `roll` | As in `views.json`. |
 | `hide`, `morphs` | State of the model in this view. Name patterns match node, mesh or material. |
 | `overlay`, `decal` | More parts for the lists of `shade.json`, in this view only. |
 | `paint` | How vertex colours are read: `[{"parts": [...], "shade": [r, g, b, a, constant], "no_line": [[...], ...]}]`. Without it, red is the shade. |
 | `textures` | Material name to PNG file, next to the camera file, in place of the texture in the model. |
-| `light` | Direction towards the light in this view. |
+| `light` | Direction towards the light in this view, in place of the one in `shade.json`. |
 
 ### `shade.json`
 
-| Key | Meaning |
-|---|---|
-| `samples` | Samples per pixel and axis, 1 to 4. Default 2. |
-| `background`, `shade`, `materials` | Background colour, multiplier of colours in shade, and the same per material: `[{"names": [...], "shade": [r, g, b]}]`. |
-| `light` | `{"direction": [right, up, towards the camera], "step": [from, to], "shadows": true, "no_shadow": [...]}`. Without it, everything is lit. |
-| `paint_shade`, `paint_lit` | `[from, to]`: vertex paint above the first range is in shade, paint below the second one is lit, whatever the light says. |
-| `unlit` | Parts that keep their own colour. |
-| `overlay`, `decal` | Thin parts that lie on the others and get no lines. Lines are drawn below an overlay and on top of a decal. |
-| `lines` | `color`, `opacity`, `width` and `blur` in pixels; `color_step` (0 to 255), `crease` (degrees) and `depth_step` (pixels) are what draws a line inside the figure, `null` switches one off, and `rules` changes them per part. `quiet` lists parts without lines on and around them (`quiet_reach`, `quiet_except`). `mask_from` and `mask_grow` belong to `no_line`. |
+```json
+{
+  "samples": 2,
+  "background": "#cdd0d2",
+  "shade": [0.72, 0.62, 0.6],
+  "materials": [{ "names": ["metal*"], "shade": [0.45, 0.55, 0.65] }],
+  "light": { "direction": [0.75, 1, 1], "step": [0.12, 0.2], "no_shadow": ["hair*"] },
+  "unlit": ["eye*"],
+  "lines": {
+    "color": "#1c1210", "opacity": 0.9, "width": 2.5, "blur": 0.5,
+    "color_step": 30, "crease": 45, "depth_step": 12,
+    "rules": [{ "parts": ["hair*"], "crease": 22 }],
+    "quiet": ["eye*"]
+  }
+}
+```
 
-Limits: PNG textures only, no transparency, no animation clips, and no points or lines.
+Every key is optional. Colours are written as `"#rrggbb"`. Lists of parts hold name patterns that match node, mesh or material.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `samples` | 2 | Samples per pixel and axis, 1 to 4. |
+| `background` | `"#cdd0d2"` | Background colour. |
+| `shade` | `[0.72, 0.62, 0.6]` | Multiplier of colours in shade: red, green, blue, 0 to 4. |
+| `materials` | none | The same for some parts: `[{"names": [...], "shade": [r, g, b]}]`, at most 255 entries. The last one that fits holds. |
+| `light` | none | Without it, no light is computed and only paint makes shade. |
+| `paint_shade`, `paint_lit` | none | `[from, to]` for vertex paint, which goes from 0 to 1: above the first range it is in shade, below the second one it is lit, whatever the light says. |
+| `unlit` | none | Parts that keep their own colour. |
+| `overlay`, `decal` | none | Thin parts that lie on the others and get no lines, such as eyebrows or seams. Lines are drawn below an overlay and on top of a decal. They must lie slightly in front of the surface; in exactly the same plane they are not seen. |
+| `overlay_outside` | 1 | Multiplier of the colour of overlays where nothing is behind them, 0 to 4, for example to darken strands beyond the figure. |
+| `lines` | none | Without it, no lines are drawn. |
+
+| Key of `light` | Default | Meaning |
+|---|---|---|
+| `direction` | `[0.75, 1, 1]` | Towards the light, as the camera sees it: right, up, towards the camera. |
+| `step` | `[0.12, 0.2]` | Cosine of the angle between the surface and the light at which shade ends and at which full light begins. Close values give a sharp edge. |
+| `shadows` | `true` | Parts cast shadows on each other. |
+| `no_shadow` | none | Parts that cast none. |
+
+| Key of `lines` | Default | Meaning |
+|---|---|---|
+| `color`, `opacity` | `"#1c1210"`, 0.9 | |
+| `width`, `blur` | 2.5, 0.5 | In pixels. |
+| `color_step` | 30 | A line where the colours of neighbouring samples differ by more than this, 0 to 255. |
+| `crease` | 45 | A line where the surface bends by more than this many degrees. |
+| `depth_step` | off | A line where the depth jumps by more than this many pixels. In perspective, the length of a pixel at `center` counts. |
+| `rules` | none | Other values of these three for some parts: `[{"parts": [...], "crease": 22}]`. The last one that fits holds. `null` switches a cause off. Between two parts, `color_step` and `crease` take the smaller value of the two, so one part is enough for a line and both must be `null` for none; `depth_step` belongs to the part of each sample. |
+| `quiet`, `quiet_reach` | none, 1.5 | Parts without lines on them and this many pixels around them. |
+| `quiet_except` | none | Parts that keep their own lines within that distance. |
+| `mask_from`, `mask_grow` | 0.5, 0 | A `no_line` value of the camera file above `mask_from` removes lines, and the mask grows by `mask_grow` pixels. |
+
+The outer contour of the figure is always drawn.
+
+### Limits
+
+- PNG textures only; a file with others is refused. The textures of a run may have 268 million pixels together, which is sixteen of 4096 x 4096. Images that share their bytes count once.
+- A texture replaces `baseColorFactor` instead of being multiplied by it, and the first texture coordinates are used.
+- No transparency, no animation clips, no points and no lines.
+- A mesh without normals is drawn smooth.
+- With `fov`, a view is refused when a visible part reaches behind the camera, for example a floor that runs on below it. Nothing is cut off at the camera. Hide the part, or use a smaller `fov` or a larger `height`. Hidden parts may be anywhere.

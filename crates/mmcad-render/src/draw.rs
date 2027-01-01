@@ -59,6 +59,13 @@ fn wanted(shot: &Shot, only: Option<&str>) -> bool {
 
 const SUB: i64 = 256;
 const FAR: f64 = (1i64 << 28) as f64;
+/// Memory that the views drawn at the same time may take, and what one sample of a view takes.
+const MAX_WORK: usize = 2 << 30;
+const SAMPLE_BYTES: usize = 40;
+/// Samples along one side of a picture.
+const MAX_SIDE: usize = 8192;
+/// Pixels of all textures of a run together.
+const MAX_TEXELS: usize = 1 << 28;
 /// Side of the shadow map.
 const SHADOW: usize = 2048;
 
@@ -286,12 +293,25 @@ impl Stage<'_> {
         [edge(b, c, px, py), edge(c, a, px, py), edge(a, b, px, py)]
     }
 
-    /// The nearest point of every part at a sample, which may lie outside the window.
-    fn through(&self, tris: &[Tri], x: i64, y: i64) -> Vec<Through> {
+    /// Whether a sample belongs to a triangle, by the rule that `raster` uses for its edges.
+    fn covers(&self, t: &Tri, w: [i64; 3]) -> bool {
+        let [a, b, c] = t.v.map(|i| self.pts[i as usize]);
+        let area: i64 = w.iter().sum();
+        let sides = [(b, c), (c, a), (a, b)];
+        area != 0
+            && w.iter().zip(sides).all(|(&w, (p, q))| {
+                let (w, owned) = if area > 0 { (w, owns_edge(p, q)) } else { (-w, owns_edge(q, p)) };
+                w > 0 || (w == 0 && owned)
+            })
+    }
+
+    /// The nearest point of every part at a sample, which may lie outside the window. `shown` is the
+    /// triangle that the pictures show there; it comes first, also where depths are equal.
+    fn through(&self, tris: &[Tri], x: i64, y: i64, shown: Option<u32>) -> Vec<Through> {
         let mut out: Vec<Through> = Vec::new();
         for (k, t) in tris.iter().enumerate() {
             let w = self.edges(t, x, y);
-            if w == [0; 3] || !(w.iter().all(|&w| w >= 0) || w.iter().all(|&w| w <= 0)) {
+            if !self.covers(t, w) {
                 continue;
             }
             let (wt, back) = self.weigh(t, w);
@@ -303,6 +323,12 @@ impl Stage<'_> {
             }
         }
         out.sort_by(|a, b| a.3.total_cmp(&b.3));
+        if let Some(k) = shown {
+            let t = &tris[k as usize];
+            let (wt, back) = self.weights(t, x as usize, y as usize);
+            out.retain(|o| tris[o.0 as usize].part != t.part);
+            out.insert(0, (k, wt, back, (self.point(t, wt) - self.eye.center).dot(self.eye.fwd)));
+        }
         out
     }
 
@@ -522,6 +548,9 @@ pub fn render(job: &RenderJob) -> Result<Rendered, String> {
     if let Some(p) = job.picks.iter().find(|p| p.0 >= cameras.size || p.1 >= cameras.size) {
         return Err(format!("pixel {},{} lies outside the picture", p.0, p.1));
     }
+    if cameras.size * shade.samples > MAX_SIDE {
+        return Err(format!("'size' times 'samples' must be at most {MAX_SIDE}"));
+    }
     let shots: Vec<&Shot> = cameras.views.iter().filter(|v| wanted(v, job.only)).collect();
     if shots.is_empty() {
         return Err("no view fits the pattern".into());
@@ -545,14 +574,24 @@ pub fn render(job: &RenderJob) -> Result<Rendered, String> {
                 mine && shots.iter().any(|v| !v.textures.iter().any(|t| *t.0 == *p.material))
             })
     };
+    let mut texels = 0usize;
+    for (name, bytes) in (0..sources.len()).filter(|&i| used(i)).map(|i| sources[i]) {
+        let (w, h) = png::size(bytes).map_err(|e| format!("{name}: {e}"))?;
+        texels = texels.saturating_add(w * h);
+    }
+    if texels > MAX_TEXELS {
+        return Err(format!("the textures have {texels} pixels together; {MAX_TEXELS} are supported"));
+    }
     let images = side_by_side(sources.len(), threads, |i| {
         if used(i) { png::read_rgb(sources[i].1).map(Some).map_err(|e| format!("{}: {e}", sources[i].0)) } else { Ok(None) }
     });
     let images = images.into_iter().collect::<Result<Vec<_>, String>>()?;
 
-    // Many views: one thread each. Few views: split the rows.
-    let inner = (threads / shots.len()).max(1);
-    let done = side_by_side(shots.len(), threads, |i| draw(job, &model, &images, &shade, shots[i], cameras.size, inner));
+    // Many views: one thread each. Few views, or large ones: split the rows.
+    let side = cameras.size * shade.samples;
+    let together = (MAX_WORK / (side * side * SAMPLE_BYTES + 8 * SHADOW * SHADOW)).clamp(1, threads.min(shots.len()));
+    let inner = (threads / together).max(1);
+    let done = side_by_side(shots.len(), together, |i| draw(job, &model, &images, &shade, shots[i], cameras.size, inner));
     let (mut views, mut pictures, mut unknown) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (shot, r) in shots.iter().zip(done) {
         let (json, list) = r.map_err(|e| format!("view '{}': {e}", shot.name))?;
@@ -572,10 +611,34 @@ pub fn render(job: &RenderJob) -> Result<Rendered, String> {
     if job.aux.iter().any(|a| a == "id") {
         json["parts"] = json!(model.parts.iter().enumerate().map(parts).collect::<Vec<_>>());
     }
+    let strange = strange_names(&shots, &shade, &model);
+    if !strange.is_empty() {
+        json["unknown_parts"] = json!(strange);
+    }
     if !unknown.is_empty() {
         json["unknown_morphs"] = json!(unknown.keys().collect::<Vec<_>>());
     }
     Ok(Rendered { json, pictures })
+}
+
+/// Name patterns of the files that fit no part of the model. They may be meant for another model,
+/// so they are reported and nothing more.
+fn strange_names(shots: &[&Shot], shade: &Shade, model: &Model) -> Vec<String> {
+    let mut all: Vec<&String> = Vec::new();
+    for s in shots {
+        all.extend(s.hide.iter().chain(&s.overlay).chain(&s.decal).chain(s.paint.iter().flat_map(|p| &p.parts)));
+    }
+    all.extend(shade.unlit.iter().chain(&shade.overlay).chain(&shade.decal).chain(shade.materials.iter().flat_map(|m| &m.0)));
+    all.extend(shade.light.iter().flat_map(|l| &l.no_shadow));
+    if let Some(l) = &shade.lines {
+        all.extend(l.quiet.iter().chain(&l.quiet_except).chain(l.rules.iter().flat_map(|r| &r.0)));
+    }
+    let mut out: Vec<String> = all.into_iter().filter(|p| !model.parts.iter().any(|q| hit(std::slice::from_ref(p), names(q)))).cloned().collect();
+    let textures = shots.iter().flat_map(|s| &s.textures).map(|t| &t.0);
+    out.extend(textures.filter(|n| !model.parts.iter().any(|p| *p.material == ***n)).cloned());
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// `f(0)`, `f(1)`, ... in order, computed by several threads.
@@ -637,7 +700,11 @@ fn stage<'a>(
         let drawn = !hit(&shot.hide, names(p));
         if drawn || !job.picks.is_empty() {
             for &v in verts.iter() {
-                let c = eye.corner(v)?;
+                // A hidden part is only needed for picks, which cannot meet what lies behind the camera.
+                let c = match eye.corner(v) {
+                    Err(_) if !drawn => Corner { x: 0, y: 0, z: 0.0, q: 0.0 },
+                    c => c?,
+                };
                 if drawn {
                     span = [span[0].min(c.x), span[1].max(c.x), span[2].min(c.y), span[3].max(c.y)];
                 }
@@ -645,7 +712,8 @@ fn stage<'a>(
             }
             let base = pts.len() as u32 - verts.len() as u32;
             let list = if drawn { &mut tris } else { &mut hidden };
-            list.extend(p.tris.iter().map(|t| Tri { part: i as u32, v: t.map(|i| i + base) }));
+            let placed = p.tris.iter().map(|t| Tri { part: i as u32, v: t.map(|i| i + base) });
+            list.extend(placed.filter(|t| drawn || t.v.iter().all(|&i| pts[i as usize].q > 0.0)));
         }
         // A morph moves the normals by as much as the normals of the plain mesh change.
         normals.push(if moved && drawn {
@@ -831,6 +899,8 @@ fn draw(
         });
         let mut masked = mask(&|v| v.flags & MASKED != 0);
         widen(&mut masked, w, reach(l.mask_grow), threads);
+        // Perspective cameras store -q, which is even on a flat surface. This is the length per unit of it.
+        let length = |z: f32| st.eye.dist.map_or(1.0, |dist| dist as f32 / (z * z));
         bands(&mut ink, w, threads, |y0, band| {
             for (k, out) in band.iter_mut().enumerate() {
                 let (x, y) = (k % w, y0 + k / w);
@@ -852,12 +922,12 @@ fn draw(
                     let b = &looks[j];
                     let rb = of(b);
                     let d: i32 = (0..3).map(|c| (a.normal[c] as i32 - b.normal[c] as i32).pow(2)).sum();
-                    spread(a.base, b.base) > ra.color_step.min(rb.color_step) || d > ra.crease
+                    spread(a.base, b.base) > ra.color_step.min(rb.color_step) || d > ra.crease.min(rb.crease)
                 });
                 // The depth of a flat surface changes evenly, whatever its slope.
                 if !line && ra.depth_step.is_finite() {
                     let bend = |p: Option<usize>, n: Option<usize>| match (p, n) {
-                        (Some(p), Some(n)) if looks[p].flags & looks[n].flags & SOLID != 0 => (near[p][0].z + near[n][0].z - 2.0 * za).abs(),
+                        (Some(p), Some(n)) if looks[p].flags & looks[n].flags & SOLID != 0 => (near[p][0].z + near[n][0].z - 2.0 * za).abs() * length(za),
                         _ => 0.0,
                     };
                     line = bend(x.checked_sub(1).map(|_| i - 1), right) > ra.depth_step || bend(y.checked_sub(1).map(|_| i - w), down) > ra.depth_step;
@@ -992,12 +1062,14 @@ fn draw(
         let picks = job.picks.iter().map(|&(x, y)| {
             let (sx, sy) = middle(x, y);
             let (sx, sy) = (sx as i64 - x0 as i64, sy as i64 - y0 as i64);
-            let (hits, hidden) = (st.through(&st.tris, sx, sy), st.through(&st.hidden, sx, sy));
+            let inside = (0..w as i64).contains(&sx) && (0..h as i64).contains(&sy);
+            let shown = inside.then(|| front(sy as usize * w + sx as usize).id).filter(|id| *id != 0).map(|id| id - 1);
+            let (hits, hidden) = (st.through(&st.tris, sx, sy, shown), st.through(&st.hidden, sx, sy, None));
             let nearest = hits.first().or(hidden.first()).map_or(0.0, |h| h.3);
-            let list = |tris: &[Tri], hits: &[Through]| {
-                hits.iter().map(|h| about(&tris[h.0 as usize], h.1, h.2, h.3 - nearest)).collect::<Vec<_>>()
+            let list = |tris: &[Tri], hits: &[Through], least: f64| {
+                hits.iter().map(|h| about(&tris[h.0 as usize], h.1, h.2, (h.3 - nearest).max(least))).collect::<Vec<_>>()
             };
-            json!({ "px": [x, y], "hits": list(&st.tris, &hits), "hidden": list(&st.hidden, &hidden) })
+            json!({ "px": [x, y], "hits": list(&st.tris, &hits, 0.0), "hidden": list(&st.hidden, &hidden, f64::MIN) })
         });
         json["picks"] = json!(picks.collect::<Vec<_>>());
     }

@@ -101,6 +101,14 @@ pub struct Image {
     pub rgb: Vec<[u8; 3]>,
 }
 
+/// Width and height, without decoding the picture.
+pub fn size(bytes: &[u8]) -> Result<(usize, usize), String> {
+    match bytes.get(..24) {
+        Some(head) if head.starts_with(b"\x89PNG\r\n\x1a\n") && &head[12..16] == b"IHDR" => Ok((be_u32(&head[16..]) as usize, be_u32(&head[20..]) as usize)),
+        _ => Err("not a PNG file".into()),
+    }
+}
+
 pub fn read_rgb(bytes: &[u8]) -> Result<Image, String> {
     let raw = decode(bytes)?;
     let mut rgb = Vec::with_capacity(raw.width * raw.height);

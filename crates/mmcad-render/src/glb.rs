@@ -592,6 +592,7 @@ fn read_parts(bytes: &[u8], surfaces: bool) -> Result<Model, String> {
 
     let mut model = Model { parts: Vec::new(), nodes: Vec::new(), images: Vec::new() };
     let mut image_at: HashMap<usize, usize> = HashMap::new();
+    let (mut image_bytes, mut n_image_bytes) = (Vec::new(), 0);
     let placed_nodes = doc.world()?;
     let mut uses: Vec<(Option<usize>, usize, Mat4)> = Vec::new();
     for &(i, m) in &placed_nodes {
@@ -723,9 +724,19 @@ fn read_parts(bytes: &[u8], surfaces: bool) -> Result<Model, String> {
                     let image = match source {
                         Some(i) if !image_at.contains_key(&i) => {
                             let (kind, data) = doc.image(i).map_err(at)?;
-                            model.images.push((kind, data.to_vec()));
-                            image_at.insert(i, model.images.len() - 1);
-                            Some(model.images.len() - 1)
+                            // Several images may name the same bytes.
+                            let bytes = data.as_ptr_range();
+                            let k = match image_bytes.iter().position(|b| *b == bytes) {
+                                Some(k) => k,
+                                None => {
+                                    grow(&mut n_image_bytes, data.len(), MAX_BYTES, "bytes of images")?;
+                                    model.images.push((kind, data.to_vec()));
+                                    image_bytes.push(bytes);
+                                    image_bytes.len() - 1
+                                }
+                            };
+                            image_at.insert(i, k);
+                            Some(k)
                         }
                         Some(i) => Some(image_at[&i]),
                         None => None,

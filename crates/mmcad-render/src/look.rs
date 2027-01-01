@@ -115,6 +115,13 @@ fn list_of<const N: usize>(o: &Obj, key: &str, at: &str) -> Result<Option<[f64; 
     o.get(key).map(|v| numbers::<N>(v).ok_or_else(|| format!("{at}: '{key}' must hold {N} numbers"))).transpose()
 }
 
+fn direction(o: &Obj, key: &str, at: &str) -> Result<Option<[f64; 3]>, String> {
+    match list_of::<3>(o, key, at)? {
+        Some(v) if v.iter().map(|x| x * x).sum::<f64>() < 1e-12 => Err(format!("{at}: '{key}' must point somewhere")),
+        v => Ok(v),
+    }
+}
+
 fn names(o: &Obj, key: &str, at: &str) -> Result<Vec<String>, String> {
     match o.get(key) {
         None => Ok(Vec::new()),
@@ -188,7 +195,7 @@ impl Cameras {
                 morphs: Vec::new(),
                 paint: Vec::new(),
                 textures: Vec::new(),
-                light: list_of::<3>(s, "light", &at)?,
+                light: direction(s, "light", &at)?,
             };
             for (k, w) in pairs("morphs")? {
                 let w = w.as_f64().filter(|w| w.abs() <= 1e6).ok_or_else(|| format!("{at}: weight of morph '{k}' must be a number"))?;
@@ -239,6 +246,9 @@ impl Shade {
             t => Ok(t.map(|t| t.map(|x| x as f32))),
         };
         let mut materials = Vec::new();
+        if array(o, "materials", at)?.len() > 255 {
+            return Err(format!("{at}: at most 255 entries in 'materials' are supported"));
+        }
         for (i, m) in array(o, "materials", at)?.iter().enumerate() {
             let at = format!("materials[{i}]");
             let m = object(m, &at, &["names", "shade"])?;
@@ -248,9 +258,12 @@ impl Shade {
             let at = "light";
             let l = object(v, at, &["direction", "step", "shadows", "no_shadow"])?;
             Ok::<_, String>(Light {
-                direction: list_of::<3>(l, "direction", at)?.unwrap_or([0.75, 1.0, 1.0]),
+                direction: direction(l, "direction", at)?.unwrap_or([0.75, 1.0, 1.0]),
                 step: step(l, "step", at)?.unwrap_or([0.12, 0.2]),
-                shadows: l.get("shadows").is_none_or(|v| v == true),
+                shadows: match l.get("shadows") {
+                    None => true,
+                    Some(v) => v.as_bool().ok_or_else(|| format!("{at}: 'shadows' must be true or false"))?,
+                },
                 no_shadow: names(l, "no_shadow", at)?,
             })
         });

@@ -152,7 +152,9 @@ pub fn run(args: &[String], bin: &str, as_json: bool) {
             }
         }
     }
-    if let Some(list) = done.json["unknown_morphs"].as_array() {
-        out_println!("not in the file: {}", list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+    for (key, what) in [("unknown_parts", "no part has this name"), ("unknown_morphs", "no morph has this name")] {
+        if let Some(list) = done.json[key].as_array() {
+            out_println!("{what}: {}", list.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
+        }
     }
 }
