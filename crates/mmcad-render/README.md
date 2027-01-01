@@ -200,7 +200,7 @@ One run draws all views of the camera file. Every picture of a view comes from t
 | `--pick X,Y` | Which parts are at a pixel, counted from the upper left corner. May be repeated. Works without `--out`. |
 | `--morph NAME=W` | Weight of a morph target in every view, in place of the one in the camera file. May be repeated. |
 | `--only PATTERN` | Only the views whose name fits, such as `--only 'turn_*'`. |
-| `--threads N` | Default: one per core, at most 8. Large pictures are drawn a few at a time, so that the views of a run together take about 2 GB at most. |
+| `--threads N` | Default: one per core, at most 8. Large pictures are drawn a few at a time, so that the views in progress take about 2 GB at most, besides the model and its textures. Pictures are written as soon as they are finished and not kept. |
 | `--json` | One JSON object with the written `files`, the size and the picks of each view, and the time. |
 
 Patterns that fit no part are listed as `unknown_parts`, and morphs that the file lacks as `unknown_morphs`. They are not errors, because one camera or shade file may serve several models.
@@ -237,7 +237,7 @@ Lengths are in the unit of the file with Z up and the front at -Y, as in `views.
 
 | Key | Meaning |
 |---|---|
-| `size` | Width and height of the picture in pixels, 16 to 4096. Default 1024. `size` times `samples` may be 8192 at most. |
+| `size` | Width and height of the picture in pixels, 16 to 4096, as one number or as `[width, height]`. Default 1024. Each side times `samples` may be 8192 at most. |
 | `center`, `at`, `height` | The point that is seen at the pixel `at` (default: the middle), and the length that the picture height shows there. A view may have its own. Without them, the picture fits the bounding sphere of the model as an orthographic camera sees it; with a wide `fov`, give a `height`. |
 | `fov` | Vertical field of view in degrees. The camera moves so that `height` still fills the picture at `center`. Without it, the camera is orthographic. |
 | `yaw`, `pitch`, `roll` | As in `views.json`. |
@@ -273,7 +273,7 @@ Every key is optional. Colours are written as `"#rrggbb"`. Lists of parts hold n
 | `samples` | 2 | Samples per pixel and axis, 1 to 4. |
 | `background` | `"#cdd0d2"` | Background colour. |
 | `shade` | `[0.72, 0.62, 0.6]` | Multiplier of colours in shade: red, green, blue, 0 to 4. |
-| `materials` | none | The same for some parts: `[{"names": [...], "shade": [r, g, b]}]`, at most 255 entries. The last one that fits holds. |
+| `materials` | none | [What sets some parts apart](#parts-with-rules-of-their-own), at most 255 entries. |
 | `light` | none | Without it, no light is computed and only paint makes shade. |
 | `paint_shade`, `paint_lit` | none | `[from, to]` for vertex paint, which goes from 0 to 1: above the first range it is in shade, below the second one it is lit, whatever the light says. |
 | `unlit` | none | Parts that keep their own colour. |
@@ -281,21 +281,39 @@ Every key is optional. Colours are written as `"#rrggbb"`. Lists of parts hold n
 | `overlay_outside` | 1 | Multiplier of the colour of overlays where nothing is behind them, 0 to 4, for example to darken strands beyond the figure. |
 | `lines` | none | Without it, no lines are drawn. |
 
+#### Parts with rules of their own
+
+`materials` is a list of entries such as `{"names": ["coat*"], "shade": [0.6, 0.6, 0.7], "inside": "#402030"}`. Each property is decided by the last entry that fits the part and names the property; entries that leave it out do not count.
+
+| Key | Meaning |
+|---|---|
+| `shade` | Multiplier of the colours in shade. |
+| `paint_shade`, `paint_lit` | Ranges for vertex paint, in place of those of the file. |
+| `light` | `false`: the light does not matter here, only paint makes shade. |
+| `inside` | Colour of faces that are seen from behind, such as the lining of a coat. |
+| `cull` | `true`: faces that are seen from behind are not drawn, and `--pick` passes through them. They still cast shadows. |
+
 | Key of `light` | Default | Meaning |
 |---|---|---|
 | `direction` | `[0.75, 1, 1]` | Towards the light, as the camera sees it: right, up, towards the camera. |
 | `step` | `[0.12, 0.2]` | Cosine of the angle between the surface and the light at which shade ends and at which full light begins. Close values give a sharp edge. |
 | `shadows` | `true` | Parts cast shadows on each other. |
-| `no_shadow` | none | Parts that cast none. |
+| `cast` | all | The only parts that cast a shadow. |
+| `no_shadow` | none | Parts that cast none, also when `cast` names them. |
 
 | Key of `lines` | Default | Meaning |
 |---|---|---|
 | `color`, `opacity` | `"#1c1210"`, 0.9 | |
 | `width`, `blur` | 2.5, 0.5 | In pixels. |
+| `outer` | as above | `opacity`, `width` and `blur` of outlines, for example `{"width": 4}`. |
 | `color_step` | 30 | A line where the colours of neighbouring samples differ by more than this, 0 to 255. |
 | `crease` | 45 | A line where the surface bends by more than this many degrees. |
 | `depth_step` | off | A line where the depth jumps by more than this many pixels. In perspective, the length of a pixel at `center` counts. |
-| `rules` | none | Other values of these three for some parts: `[{"parts": [...], "crease": 22}]`. The last one that fits holds. `null` switches a cause off. Between two parts, `color_step` and `crease` take the smaller value of the two, so one part is enough for a line and both must be `null` for none; `depth_step` belongs to the part of each sample. |
+| `outer_step` | off | The same, but the line counts as an outline. For an arm in front of the body. |
+| `depth_reach` | off | For `depth_step` and `outer_step`: compare points that lie up to this many pixels to both sides, and draw the line that wide on each side of the jump. A part thinner than that is covered by one line. Without it, neighbouring samples are compared. |
+| `strength` | 1 | Multiplier of the opacity of lines, 0 to 1. Meant for `rules`. |
+| `between` | none | Different parts of this list have a line where they meet, such as fingers of one colour. |
+| `rules` | none | Other values of `color_step`, `crease`, `depth_step`, `outer_step` and `strength` for some parts: `[{"parts": [...], "crease": 22}]`. The last one that fits holds. `null` switches a cause off. Between two parts, `color_step` and `crease` take the smaller value of the two, so one part is enough for a line and both must be `null` for none; the others belong to the part of each sample. |
 | `quiet`, `quiet_reach` | none, 1.5 | Parts without lines on them and this many pixels around them. |
 | `quiet_except` | none | Parts that keep their own lines within that distance. |
 | `mask_from`, `mask_grow` | 0.5, 0 | A `no_line` value of the camera file above `mask_from` removes lines, and the mask grows by `mask_grow` pixels. |
@@ -304,8 +322,10 @@ The outer contour of the figure is always drawn.
 
 ### Limits
 
-- PNG textures only; a file with others is refused. The textures of a run may have 268 million pixels together, which is sixteen of 4096 x 4096. Images that share their bytes count once.
+- PNG textures only; a file with others is refused. The textures in use at the same time may have 268 million pixels together, which is sixteen of 4096 x 4096. Textures that several views show stay in memory for the whole run; those of a single view are read when it is drawn, and fewer views are drawn at a time when they are large. Images that share their bytes count once.
 - A texture replaces `baseColorFactor` instead of being multiplied by it, and the first texture coordinates are used.
 - No transparency, no animation clips, no points and no lines.
+- For `inside` and `cull`, a node that mirrors its mesh keeps the front of the mesh, as glTF asks. A joint that mirrors a skinned mesh does not.
 - A mesh without normals is drawn smooth.
+- A key that is used twice in one object of a JSON file is refused.
 - With `fov`, a view is refused when a visible part reaches behind the camera, for example a floor that runs on below it. Nothing is cut off at the camera. Hide the part, or use a smaller `fov` or a larger `height`. Hidden parts may be anywhere.

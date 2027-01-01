@@ -15,7 +15,7 @@ mod png;
 mod raster;
 mod sweep;
 
-pub use draw::{render, view_pictures, RenderJob, Rendered, AUX};
+pub use draw::{render, render_to, view_names, view_pictures, RenderJob, Rendered, AUX};
 
 use config::{Bounds, Limits, Measure, View, Views, FIGURE, OTHER};
 use glb::Model;

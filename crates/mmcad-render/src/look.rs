@@ -1,9 +1,10 @@
 //! `camera.json` (where to draw from) and `shade.json` (what it looks like) for `mmcad render`.
 //! Unknown keys are errors.
 
-use crate::config::{array, glob, image_size, number, numbers, object, patterns, text, Obj};
+use crate::config::{array, glob, number, numbers, object, patterns, text, Obj};
 use mmcad_core::{det_math, math::Vec3};
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 const MAX_VIEWS: usize = 512;
 
@@ -11,7 +12,8 @@ const MAX_VIEWS: usize = 512;
 pub type Step = [f32; 2];
 
 pub struct Cameras {
-    pub size: usize,
+    /// Width and height of the pictures.
+    pub size: [usize; 2],
     pub views: Vec<Shot>,
 }
 
@@ -51,7 +53,7 @@ pub struct Shade {
     pub background: [u8; 3],
     /// Multiplier of colours in shade.
     pub tint: [f32; 3],
-    pub materials: Vec<(Vec<String>, [f32; 3])>,
+    pub materials: Vec<Surface>,
     pub light: Option<Light>,
     /// Vertex paint above this range is in shade whatever the light says.
     pub paint_shade: Option<Step>,
@@ -67,6 +69,20 @@ pub struct Shade {
     pub lines: Option<Lines>,
 }
 
+/// What sets some parts apart from the rest of the figure.
+pub struct Surface {
+    pub names: Vec<String>,
+    pub tint: Option<[f32; 3]>,
+    /// Colour of faces that are seen from behind, such as the lining of a coat.
+    pub inside: Option<[u8; 3]>,
+    /// Faces that are seen from behind are not drawn.
+    pub cull: Option<bool>,
+    /// Off when only paint puts these parts in shade.
+    pub light: Option<bool>,
+    pub paint_shade: Option<Step>,
+    pub paint_lit: Option<Step>,
+}
+
 pub struct Light {
     /// Towards the light: right, up, and towards the camera.
     pub direction: [f64; 3],
@@ -74,16 +90,22 @@ pub struct Light {
     pub shadows: bool,
     /// Parts that cast no shadow.
     pub no_shadow: Vec<String>,
+    /// The only parts that cast a shadow; all of them when the list is empty.
+    pub cast: Vec<String>,
 }
 
 pub struct Lines {
     pub color: [u8; 3],
-    pub opacity: f32,
-    /// Pixels.
-    pub width: f64,
-    pub blur: f64,
+    pub inner: Stroke,
     pub rule: LineRule,
     pub rules: Vec<(Vec<String>, LineRule)>,
+    /// The stroke of the outline; the same as inside the figure without it.
+    pub outer: Option<Stroke>,
+    /// Look for jumps in depth between points this many pixels to both sides, and draw the line
+    /// that wide. Without it, neighbouring samples are compared and outlines follow the edge only.
+    pub depth_reach: Option<f64>,
+    /// Two different parts of this list have a line where they meet.
+    pub between: Vec<String>,
     /// No lines on and around these parts, this many pixels wide, except along `except`.
     pub quiet: Vec<String>,
     pub quiet_reach: f64,
@@ -91,6 +113,14 @@ pub struct Lines {
     /// A painted line mask is active from this value, and grows by this many pixels.
     pub mask_from: f32,
     pub mask_grow: f64,
+}
+
+/// A line: how dark, and its width and softness in pixels.
+#[derive(Clone, Copy)]
+pub struct Stroke {
+    pub opacity: f32,
+    pub width: f64,
+    pub blur: f64,
 }
 
 /// What draws a line inside the figure. `None` switches a cause off.
@@ -102,6 +132,10 @@ pub struct LineRule {
     pub crease: Option<f64>,
     /// Jump in depth, in pixels.
     pub depth: Option<f64>,
+    /// Jump in depth, in pixels, that counts as an outline.
+    pub outer: Option<f64>,
+    /// Multiplier of the line opacity on the part.
+    pub strength: f64,
 }
 
 fn finite(o: &Obj, key: &str, at: &str, lo: f64, hi: f64) -> Result<Option<f64>, String> {
@@ -130,6 +164,11 @@ fn names(o: &Obj, key: &str, at: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The names an entry is for. Without them it would change nothing, and nobody would know why.
+fn given(o: &Obj, key: &str, at: &str) -> Result<Vec<String>, String> {
+    if o.contains_key(key) { names(o, key, at) } else { Err(format!("{at} needs '{key}', the name patterns of the parts it is for")) }
+}
+
 fn color(o: &Obj, key: &str, at: &str) -> Result<Option<[u8; 3]>, String> {
     let Some(v) = o.get(key) else { return Ok(None) };
     let hex = v.as_str().and_then(|s| s.strip_prefix('#')).filter(|s| s.len() == 6);
@@ -146,14 +185,59 @@ fn step(o: &Obj, key: &str, at: &str) -> Result<Option<Step>, String> {
 }
 
 fn parse(text: &str, what: &str) -> Result<Value, String> {
-    serde_json::from_str(text).map_err(|e| format!("{what}: {e}"))
+    let v = serde_json::from_str(text).map_err(|e| format!("{what}: {e}"))?;
+    match repeated_key(text) {
+        Some(k) => Err(format!("{what}: the key {k} is used twice in the same object")),
+        None => Ok(v),
+    }
+}
+
+/// The first key that an object of a valid JSON text has twice. The reader would silently keep the
+/// last one.
+fn repeated_key(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    // Keys of every open object; lists are open as well but have none.
+    let mut open: Vec<BTreeSet<String>> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => open.push(BTreeSet::new()),
+            b'}' | b']' => {
+                open.pop();
+            }
+            b'"' => {
+                let from = i;
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                let key = &text[from..=i];
+                if text[i + 1..].trim_start().starts_with(':') {
+                    // The same name may be written with and without escapes.
+                    let plain: String = serde_json::from_str(key).unwrap_or_default();
+                    if !open.last_mut()?.insert(plain) {
+                        return Some(key.into());
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 impl Cameras {
     pub fn read(json: &str) -> Result<Self, String> {
         let v = parse(json, "camera file")?;
         let o = object(&v, "camera file", &["size", "center", "at", "height", "fov", "views"])?;
-        let size = image_size(o, 1024, "camera file")?;
+        let side = |v: &Value| v.as_u64().filter(|n| (16..=4096).contains(n)).map(|n| n as usize);
+        let size = match o.get("size") {
+            None => Some([1024; 2]),
+            Some(Value::Array(list)) if list.len() == 2 => side(&list[0]).zip(side(&list[1])).map(|(w, h)| [w, h]),
+            Some(v) => side(v).map(|n| [n; 2]),
+        };
+        let size = size.ok_or("camera file: 'size' must be an integer from 16 to 4096, or [width, height] with two of them")?;
         let list = array(o, "views", "camera file")?;
         if list.is_empty() || list.len() > MAX_VIEWS {
             return Err(format!("camera file needs 1 to {MAX_VIEWS} 'views'"));
@@ -210,7 +294,7 @@ impl Cameras {
                 let p = object(v, &at, &["parts", "shade", "no_line"])?;
                 let five = |v: &Value| numbers::<5>(v).map(|a| a.map(|x| x as f32)).ok_or_else(|| format!("{at} needs lists of 5 numbers (r, g, b, a, constant)"));
                 shot.paint.push(Paint {
-                    parts: names(p, "parts", &at)?,
+                    parts: given(p, "parts", &at)?,
                     shade: p.get("shade").map_or(Ok([1.0, 0.0, 0.0, 0.0, 0.0]), five)?,
                     no_line: array(p, "no_line", &at)?.iter().map(five).collect::<Result<_, _>>()?,
                 });
@@ -228,7 +312,13 @@ impl LineRule {
             Some(Value::Null) => Ok(None),
             Some(_) => finite(o, key, at, 0.0, hi),
         };
-        Ok(Self { color: get("color_step", base.color, 255.0)?, crease: get("crease", base.crease, 180.0)?, depth: get("depth_step", base.depth, 1e9)? })
+        Ok(Self {
+            color: get("color_step", base.color, 255.0)?,
+            crease: get("crease", base.crease, 180.0)?,
+            depth: get("depth_step", base.depth, 1e9)?,
+            outer: get("outer_step", base.outer, 1e9)?,
+            strength: finite(o, "strength", at, 0.0, 1.0)?.unwrap_or(base.strength),
+        })
     }
 }
 
@@ -251,12 +341,24 @@ impl Shade {
         }
         for (i, m) in array(o, "materials", at)?.iter().enumerate() {
             let at = format!("materials[{i}]");
-            let m = object(m, &at, &["names", "shade"])?;
-            materials.push((names(m, "names", &at)?, tint(m, &at)?.ok_or_else(|| format!("{at} needs 'shade'"))?));
+            let m = object(m, &at, &["names", "shade", "inside", "cull", "light", "paint_shade", "paint_lit"])?;
+            let flag = |key: &str| match m.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_bool().map(Some).ok_or_else(|| format!("{at}: '{key}' must be true or false")),
+            };
+            materials.push(Surface {
+                names: given(m, "names", &at)?,
+                tint: tint(m, &at)?,
+                inside: color(m, "inside", &at)?,
+                cull: flag("cull")?,
+                light: flag("light")?,
+                paint_shade: step(m, "paint_shade", &at)?,
+                paint_lit: step(m, "paint_lit", &at)?,
+            });
         }
         let light = o.get("light").map(|v| {
             let at = "light";
-            let l = object(v, at, &["direction", "step", "shadows", "no_shadow"])?;
+            let l = object(v, at, &["direction", "step", "shadows", "no_shadow", "cast"])?;
             Ok::<_, String>(Light {
                 direction: direction(l, "direction", at)?.unwrap_or([0.75, 1.0, 1.0]),
                 step: step(l, "step", at)?.unwrap_or([0.12, 0.2]),
@@ -265,27 +367,38 @@ impl Shade {
                     Some(v) => v.as_bool().ok_or_else(|| format!("{at}: 'shadows' must be true or false"))?,
                 },
                 no_shadow: names(l, "no_shadow", at)?,
+                cast: names(l, "cast", at)?,
             })
         });
         let lines = o.get("lines").filter(|v| !v.is_null()).map(|v| {
             let at = "lines";
             let keys = [
                 "color", "opacity", "width", "blur", "color_step", "crease", "depth_step", "rules", "quiet", "quiet_reach", "quiet_except",
-                "mask_from", "mask_grow",
+                "mask_from", "mask_grow", "outer", "outer_step", "strength", "between", "depth_reach",
             ];
             let l = object(v, at, &keys)?;
-            let rule = LineRule::read(l, LineRule { color: Some(30.0), crease: Some(45.0), depth: None }, at)?;
+            let rule = LineRule::read(l, LineRule { color: Some(30.0), crease: Some(45.0), depth: None, outer: None, strength: 1.0 }, at)?;
             let mut rules = Vec::new();
             for (i, r) in array(l, "rules", at)?.iter().enumerate() {
                 let at = format!("lines.rules[{i}]");
-                let r = object(r, &at, &["parts", "color_step", "crease", "depth_step"])?;
-                rules.push((names(r, "parts", &at)?, LineRule::read(r, rule, &at)?));
+                let r = object(r, &at, &["parts", "color_step", "crease", "depth_step", "outer_step", "strength"])?;
+                rules.push((given(r, "parts", &at)?, LineRule::read(r, rule, &at)?));
             }
+            let stroke = |o: &Obj, at: &str, base: Stroke| {
+                Ok::<_, String>(Stroke {
+                    opacity: finite(o, "opacity", at, 0.0, 1.0)?.map_or(base.opacity, |v| v as f32),
+                    width: finite(o, "width", at, 0.0, 64.0)?.unwrap_or(base.width),
+                    blur: finite(o, "blur", at, 0.0, 16.0)?.unwrap_or(base.blur),
+                })
+            };
+            let inner = stroke(l, at, Stroke { opacity: 0.9, width: 2.5, blur: 0.5 })?;
+            let outer = l.get("outer").map(|v| stroke(object(v, "lines.outer", &["opacity", "width", "blur"])?, "lines.outer", inner));
             Ok::<_, String>(Lines {
                 color: color(l, "color", at)?.unwrap_or([28, 18, 16]),
-                opacity: finite(l, "opacity", at, 0.0, 1.0)?.unwrap_or(0.9) as f32,
-                width: finite(l, "width", at, 0.0, 64.0)?.unwrap_or(2.5),
-                blur: finite(l, "blur", at, 0.0, 16.0)?.unwrap_or(0.5),
+                inner,
+                outer: outer.transpose()?,
+                between: names(l, "between", at)?,
+                depth_reach: finite(l, "depth_reach", at, 0.0, 16.0)?,
                 rule,
                 rules,
                 quiet: names(l, "quiet", at)?,

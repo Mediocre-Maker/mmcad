@@ -27,11 +27,14 @@ fn pictures_picks_and_the_script_command() {
     assert!(v["files"].as_array().unwrap().iter().all(|f| Path::new(f.as_str().unwrap()).is_file()));
     assert_eq!(v["views"][0]["picks"][0]["hits"][0]["material"], "body");
 
+    let files: Vec<&str> = v["files"].as_array().unwrap().iter().map(|f| Path::new(f.as_str().unwrap()).file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(files, ["front_color.png", "front_id.png", "front_normal.png", "side_color.png", "side_id.png", "side_normal.png"]);
+
     // One view can go to one file; two cannot.
     assert_eq!(mmcad(&["render", &model, "--camera", &camera, "--only", "side", "--out", &path("one.png")]).0, 0);
     assert!(Path::new(&path("one.png")).is_file());
     assert_eq!(mmcad(&["render", &model, "--camera", &camera, "--out", &path("two.png")]).0, 1);
-    for bad in [&["render", &model, "--camera", &camera][..], &["render", &model, "--camera", &camera, "--pick", "1;2"], &["render", &model, "--camera", &camera, "--out", "x", "--nope", "1"]] {
+    for bad in [&["render", &model, "--camera", &camera][..], &["render", &model, "--camera", &camera, "--pick", "1;2"], &["render", &model, "--camera", &camera, "--out", "x", "--nope", "1"], &["render", &model, "--camera", &camera, "--pick", "1,2", "--aux", "idd"]] {
         assert_eq!(mmcad(bad).0, 1, "{bad:?}");
     }
 
