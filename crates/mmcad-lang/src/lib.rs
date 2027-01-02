@@ -116,17 +116,35 @@ pub fn eval_script_with_variant(
 }
 
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
+#[cfg(not(feature = "mmcad-model"))]
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/mmcad_pipe.gbnf");
+/// Formal GBNF grammar including opt-in `mmcad-model` station-loft, ring-weld, hem, and fold tokens.
+#[cfg(feature = "mmcad-model")]
+pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/mmcad_pipe_model.gbnf");
 
-/// Concise system prompt spec for Candidate A (Mmcad-Pipe).
-/// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
-pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); # comment; _tmp):
+/// Core system prompt spec for Candidate A (Mmcad-Pipe) — kept constant for MCP `tools/list` parity.
+pub const SPEC_PIPE_CORE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); # comment; _tmp):
 name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"; del("name")
 Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
 Prims(at=,z0=): box(x,y,z) cyl(r,h) cone(r0,r1,h) sphere(r) torus(R,r) pipe(ro,ri,h) thread gear(z,m=,h=,bore=) fillet2d extrude2d(p) bevel_extrude revolve loft loft3d(s,sharp_corners=) arc_tube tube strand(p,w=) text3d(s,h=,d=)
 Ops: add(b,at=) cut(b,at=,tag=) intersect join inst(p,at=) pivot socket extras mirror(x|y|z) array(n,d) radial shell(t) subsurf(1,crease=) bevel(e,w) crease extrude(f,d) inset deform decimate(r=) move rot(x,y,z,pivot=) rot_local scale align on(b) align_z0 mat(n,color=) slot(n) color vcolor smooth_normals volume_normals transfer_normals(p) project_uv(m) oct_normals(s) intent(s) clearance connected grounded wall_around_hole section
 Nature: hull branches tips tufts subdivide displace scatter filter snap place merge phyllotaxis shade moss bake on_hull(az,el) on_hull_normal(az,el)
 Topics: hardsurface nature deform curves uv remesh scene print <op>"#;
+
+/// Concise system prompt spec for Candidate A (Mmcad-Pipe).
+/// Keeps core MCP `tools/list` schema strictly <800 o200k tokens; advanced domains load on-demand via `spec_topic`.
+#[cfg(not(feature = "mmcad-model"))]
+pub const SPEC_PIPE: &str = SPEC_PIPE_CORE;
+
+/// System prompt spec for Candidate A (Mmcad-Pipe) with opt-in `mmcad-model` station-loft commands.
+#[cfg(feature = "mmcad-model")]
+pub const SPEC_PIPE: &str = r#"Mmcad-Pipe (Z-up mm; units(mm|cm|m|in); # comment; _tmp):
+name=expr|op; def f(a,b=1)=expr; [e for i in range(n|a,b,s)]; assert c,"m"; del("name")
+Math: + - * / % == != < <= > >= pi sqrt abs min max clamp pow floor ceil round sin cos tan asin acos atan atan2 deg rad vary
+Prims(at=,z0=): box(x,y,z) cyl(r,h) cone(r0,r1,h) sphere(r) torus(R,r) pipe(ro,ri,h) thread gear(z,m=,h=,bore=) fillet2d extrude2d(p) bevel_extrude revolve loft loft3d(s,sharp_corners=) station_loft(rows,axis=|path=,segs=,rings=,open=,start_ring=,end_ring=,folds=) station(s,hw,f,b,square=2,cx=0,cy=0,twist=0) arc_tube tube strand(p,w=) text3d(s,h=,d=)
+Ops: add(b,at=) cut(b,at=,tag=) intersect join ring_of(p,end) weld([a,b],tol=) hem(end=,thickness=,turn=,flare=) inst(p,at=) pivot socket extras mirror(x|y|z) array(n,d) radial shell(t) subsurf(1,crease=) bevel(e,w) crease extrude(f,d) inset deform decimate(r=) move rot(x,y,z,pivot=) rot_local scale align on(b) align_z0 mat(n,color=) slot(n) color vcolor smooth_normals volume_normals transfer_normals(p) project_uv(m) oct_normals(s) intent(s) clearance connected grounded wall_around_hole section
+Nature: hull branches tips tufts subdivide displace scatter filter snap place merge phyllotaxis shade moss bake on_hull(az,el) on_hull_normal(az,el)
+Topics: hardsurface nature deform curves uv remesh scene print model <op>"#;
 
 /// Compact single-symbol reference table (`"a|b"` aliases share one entry to keep `.rodata` small).
 const SYMBOL_SPECS: &[(&str, &str)] = &[
@@ -224,6 +242,16 @@ const SYMBOL_SPECS: &[(&str, &str)] = &[
     ("section", "section(part, z=0) — planar Z cross-section loop count, area, and perimeter."),
     ("def", "def name(a, b=default) = expr — lexical macro definition."),
     ("range", "range(stop) | range(start, stop, step=1) — integer sequence for list comprehensions."),
+    #[cfg(feature = "mmcad-model")]
+    ("station_loft", "station_loft(rows, axis=z|path=, segs=32, rings=, open=none|start|end|both, start_ring=, end_ring=, folds=) — monotone cubic superellipse loft with optional RMF curve, shared rings, and ridge-snapped folds. Row: (s, half_width, front, back, square=2, cx=0, cy=0, twist=0) or station(...)."),
+    #[cfg(feature = "mmcad-model")]
+    ("station|row", "station(s, half_width, front, back, square=2, cx=0, cy=0, twist=0) — named station row helper for station_loft()."),
+    #[cfg(feature = "mmcad-model")]
+    ("ring_of", "ring_of(part, \"start\"|\"end\") — ordered boundary vertex loop for shared-ring station_loft() and weld()."),
+    #[cfg(feature = "mmcad-model")]
+    ("weld", "weld([a, b, ...], tol=1e-5) | a | weld(b, tol=1e-5) — topologically welds coincident open rings into one watertight manifold solid; errors on count, winding, or position mismatch."),
+    #[cfg(feature = "mmcad-model")]
+    ("hem", "part | hem(end=\"end\"|\"start\"|\"both\", thickness=, turn=, flare=0) — folds open end(s) inward with mitered wall thickness and optional flare into a watertight cuff."),
 ];
 
 /// Compact single-symbol documentation lookup (lower token cost than full/topic specs).
@@ -315,11 +343,23 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
              - `strand` & `on_hull`: `strand(path, width=0.20, thick=0.4*width, normal=, twist=0.0, segs=8, blunt=false, subdiv=2)` builds watertight ribbons, hair locks, and tapered horns; `on_hull(az, el, out=0.0, center=(0,0,0.5), radius=(0.42,0.44,0.44), crown_volume=0.0, top_lift=0.0)` and `on_hull_normal(...)` place & orient strands flush on an ellipsoid (Z-up, `-Y` front `az=0`, `+X` right `az=+90`, `+Z` crown `el=+90`; smoothstep over `el=20..70` deg)\n\
              - Spatial Shading & GLB Texture Bake: `shade(mode='steel'|'wood'|'bronze'|'stone'|'strata'|'bark'|'canopy'|'foliage'|'noise', color=, accent=, freq=, warp=, edge_accent=, moss=, moss_nz=, metallic=, roughness=, seed=)` ; `moss(color=, min_normal_z=, blend=, noise=, seed=)` ; `bake(size=512)` -> packs non-overlapping UVs + shared PNG baseColorTexture preserving per-material PBR."
         ),
+        #[cfg(feature = "mmcad-model")]
+        "model" | "garment" | "station_loft" => Ok(
+            "Mmcad-Pipe // Opt-In Station Lofts, Shared Rings, Hems & Fold Strokes (`mmcad-model`):\n\
+             - `station_loft(rows, axis=z|path=, segs=32, rings=, open=none|start|end|both, start_ring=, end_ring=, folds=)` — signed-power superellipse cross-sections (`(s, half_width, front, back, square=2)` or `station(..., cx=, cy=, twist=)`), Fritsch-Carlson monotone cubic interpolation per column (exact knots, zero overshoot), Wang et al. (2008) double-reflection RMF along `path=`, all-quad sides with normalized `(u, v)` and tags `side`, `ring_start`, `ring_end`.\n\
+             - `ring_of(part, \"start\"|\"end\")` — returns ordered boundary loop points `[P_0, ..., P_{S-1}]` for exact `start_ring=` / `end_ring=` sharing with zero drift.\n\
+             - `weld([a, b, ...], tol=1e-5)` (or `a | weld(b)`) — merges coincident opposite-winding open rings into one watertight manifold solid (`WT=ok NM=0 B=0`, 1 component, all-quad sides); fails clearly on ring count, winding, or position mismatch.\n\
+             - `hem(end=\"end\"|\"start\"|\"both\", thickness=, turn=, flare=0)` — folds an open end back inside with mitered 3D normal offset (wall thickness within 1%) and optional smooth flare into a `--strict` watertight cuff.\n\
+             - `folds=[([(s, angle_deg), ...], width, height), ...]` — snaps interior grid vertices onto each `(s, angle)` polyline and raises (or indents) a tapered crisp ridge without extra global subdivision."
+        ),
         other => {
             if let Some(sym) = spec_symbol(other) {
                 Ok(sym)
             } else {
-                Err(format!("unknown spec topic or symbol '{other}' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"))
+                #[cfg(not(feature = "mmcad-model"))]
+                return Err(format!("unknown spec topic or symbol '{other}' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"));
+                #[cfg(feature = "mmcad-model")]
+                return Err(format!("unknown spec topic or symbol '{other}' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print, model)"));
             }
         }
     }
@@ -817,6 +857,23 @@ b = box(_sx, _sy + _m1, _sz + _m2 % 5)  # box(16, 13, 10)
             "\"band_attr\"", "\"band_id\"", "\"elliptic\"", "\"pleats\"", "\"falloff\"", "\"mirror_x\"",
         ] {
             assert!(SPEC_PIPE_GBNF.contains(kw), "GBNF missing terminal {kw}");
+        }
+        #[cfg(feature = "mmcad-model")]
+        {
+            for kw in [
+                "\"station_loft\"", "\"station\"", "\"row\"", "\"ring_of\"", "\"weld\"", "\"hem\"",
+                "\"start\"", "\"end\"", "\"both\"", "\"rows\"", "\"stations\"", "\"rings\"",
+                "\"open\"", "\"start_ring\"", "\"end_ring\"", "\"folds\"", "\"half_width\"",
+                "\"square\"", "\"cx\"", "\"cy\"", "\"turn\"", "\"flare\"", "\"which\"",
+            ] {
+                assert!(SPEC_PIPE_GBNF.contains(kw), "model GBNF missing terminal {kw}");
+            }
+            assert!(SPEC_PIPE.contains("station_loft("));
+            assert!(spec_topic("model").unwrap().contains("Fritsch-Carlson"));
+            assert!(spec_symbol("station_loft").unwrap().contains("folds="));
+            assert!(spec_symbol("ring_of").unwrap().contains("start"));
+            assert!(spec_symbol("weld").unwrap().contains("mismatch"));
+            assert!(spec_symbol("hem").unwrap().contains("flare="));
         }
     }
 

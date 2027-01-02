@@ -643,7 +643,13 @@ fn cmd_spec(args: &[String], bin: &str, as_json: bool) {
         out.insert(
             "topics".into(),
             Value::Array(
-                ["hardsurface", "nature", "deform", "curves", "uv", "remesh", "scene", "print"]
+                {
+                    #[cfg(not(feature = "mmcad-model"))]
+                    let topics: &[&str] = &["hardsurface", "nature", "deform", "curves", "uv", "remesh", "scene", "print"];
+                    #[cfg(feature = "mmcad-model")]
+                    let topics: &[&str] = &["hardsurface", "nature", "deform", "curves", "uv", "remesh", "scene", "print", "model"];
+                    topics
+                }
                     .iter()
                     .map(|&s| Value::String(s.into()))
                     .collect(),

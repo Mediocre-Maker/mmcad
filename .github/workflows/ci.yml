@@ -47,6 +47,7 @@ jobs:
       - name: Clippy strict (clean and new crates/tests)
         run: |
           cargo clippy --no-deps --locked -p mmcad-ir -p mmcad-model -p mmcad-mesh -p mmcad-rig -p mmcad-mech -p mmcad-mcp -p mmcad-server -p mmcad-wasm --all-targets -- -D warnings
+          cargo clippy --no-deps --locked -p mmcad-cli --features mmcad-model --test issue44_model_cli -- -D warnings
           cargo clippy --no-deps --locked -p mmcad-core --test ir_roundtrip -- -D warnings
           cargo clippy --no-deps --locked -p mmcad-lang --test input_boundary_hardening -- -D warnings
           cargo clippy --no-deps --locked -p mmcad-cli --test boundary_cli -- -D warnings
@@ -77,3 +78,8 @@ jobs:
 
       - name: Test opt-in shade CLI feature
         run: cargo test --release --locked -p mmcad-cli --features shade --test shade_cli -- --test-threads=1
+
+      - name: Test opt-in mmcad-model feature
+        run: |
+          cargo test --release --locked -p mmcad-lang --features mmcad-model -- --test-threads=1
+          cargo test --release --locked -p mmcad-cli --features mmcad-model --test issue44_model_cli -- --test-threads=1

@@ -9,6 +9,10 @@ repository.workspace = true
 name = "mmcad-mcp"
 path = "src/main.rs"
 
+[features]
+# Opt-in station-table loft, ring welding, hem cuffs, and fold strokes (`mmcad-model`).
+mmcad-model = ["mmcad-lang/mmcad-model"]
+
 [dependencies]
 mmcad-core = { path = "../mmcad-core" }
 mmcad-lang = { path = "../mmcad-lang" }

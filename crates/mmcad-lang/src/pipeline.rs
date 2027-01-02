@@ -924,6 +924,19 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         ],
         "moss" => &["mesh", "color", "min_normal_z", "threshold", "blend", "noise", "seed"],
         "bake" | "bake_texture" => &["mesh", "size", "tex_size", "res"],
+        #[cfg(feature = "mmcad-model")]
+        "station_loft" => &[
+            "rows", "stations", "axis", "path", "segs", "segments", "rings",
+            "open", "start_ring", "end_ring", "folds", "at", "center", "z0", "rot", "rotate",
+        ],
+        #[cfg(feature = "mmcad-model")]
+        "station" | "row" => &["s", "half_width", "hw", "w", "front", "back", "square", "cx", "cy", "twist", "twist_deg"],
+        #[cfg(feature = "mmcad-model")]
+        "ring_of" => &["part", "mesh", "end", "which"],
+        #[cfg(feature = "mmcad-model")]
+        "weld" => &["parts", "items", "other", "tol"],
+        #[cfg(feature = "mmcad-model")]
+        "hem" => &["part", "mesh", "end", "which", "thickness", "t", "wall", "turn", "depth", "len", "length", "flare"],
         _ => return None,
     })
 }
@@ -993,6 +1006,12 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         ],
         "moss" => &["color", "min_normal_z", "threshold", "blend", "noise", "seed"],
         "bake" | "bake_texture" => &["size", "tex_size", "res"],
+        #[cfg(feature = "mmcad-model")]
+        "ring_of" => &["end", "which"],
+        #[cfg(feature = "mmcad-model")]
+        "weld" => &["other", "parts", "tol"],
+        #[cfg(feature = "mmcad-model")]
+        "hem" => &["end", "which", "thickness", "t", "wall", "turn", "depth", "len", "length", "flare"],
         _ => return None,
     })
 }
@@ -1016,6 +1035,8 @@ struct Parser<'a> {
     last_cmp: Option<String>,
     in_bare_stmt_root: bool,
     can_preserve_scene_here: bool,
+    #[cfg(feature = "mmcad-model")]
+    staged_open_parts: Vec<(String, Arc<PolyMesh>)>,
 }
 
 impl<'a> Parser<'a> {
@@ -1290,6 +1311,8 @@ impl<'a> Parser<'a> {
         if self.globals.values().any(|v| matches!(v, Val::List(_))) {
             self.check_dropped_mesh_lists()?;
         }
+        #[cfg(feature = "mmcad-model")]
+        self.flush_staged_open_parts()?;
         Ok(())
     }
 
@@ -1571,6 +1594,11 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                             let mut m = Arc::unwrap_or_clone(m_arc);
+                            #[cfg(feature = "mmcad-model")]
+                            if !has_open_boundary_edges(&m) {
+                                m.ensure_outward_winding();
+                            }
+                            #[cfg(not(feature = "mmcad-model"))]
                             m.ensure_outward_winding();
                             Val::Mesh(Arc::new(m))
                         }
@@ -1582,6 +1610,25 @@ impl<'a> Parser<'a> {
                 let val = match val {
                     Val::Mesh(m_arc) => {
                         let mesh_owned = Arc::unwrap_or_clone(m_arc);
+                        #[cfg(feature = "mmcad-model")]
+                        if has_open_boundary_edges(&mesh_owned) {
+                            if self.scene.max_faces_per_part > 0
+                                && mesh_owned.faces.len() > self.scene.max_faces_per_part
+                            {
+                                return Err(format!(
+                                    "part '{name}' has {} faces, exceeding safety budget ({})",
+                                    mesh_owned.faces.len(),
+                                    self.scene.max_faces_per_part
+                                ));
+                            }
+                            let _ = self.scene.remove_part(&name);
+                            let arc = Arc::new(mesh_owned);
+                            self.stage_open_part(name.clone(), Arc::clone(&arc));
+                            self.globals.insert(name, Val::Mesh(arc));
+                            return Ok(());
+                        }
+                        #[cfg(feature = "mmcad-model")]
+                        self.staged_open_parts.retain(|(k, _)| k != &name);
                         self.scene
                             .set_part(name.clone(), mesh_owned)
                             .map_err(|e| e.to_string())?;
@@ -1906,6 +1953,13 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if matches!(op_name.as_str(), "add" | "union" | "cut" | "sub" | "diff" | "intersect" | "merge" | "join") {
+                    if let Some(ref orig) = pipe_origin {
+                        self.scene.mark_part_consumed(orig);
+                    }
+                }
+                #[cfg(feature = "mmcad-model")]
+                if matches!(op_name.as_str(), "weld" | "hem") {
+                    self.mark_consumed_val(&cur);
                     if let Some(ref orig) = pipe_origin {
                         self.scene.mark_part_consumed(orig);
                     }
@@ -2305,7 +2359,9 @@ impl<'a> Parser<'a> {
                                 | "canopy"
                                 | "foliage"
                                 | "pad"
-                        ) {
+                        ) || (cfg!(feature = "mmcad-model")
+                            && matches!(id.as_str(), "start" | "end" | "both"))
+                        {
                             Ok(Val::Str(id))
                         } else {
                             Err(format!("line {line}: unknown identifier '{id}'"))
@@ -2781,6 +2837,12 @@ impl<'a> Parser<'a> {
                     "part name",
                     ctx,
                 )?;
+                #[cfg(feature = "mmcad-model")]
+                if let Some(idx) = self.staged_open_parts.iter().position(|(k, _)| k == target) {
+                    self.staged_open_parts.remove(idx);
+                    let _ = self.scene.remove_part(target);
+                    return Ok(Val::Bool(true));
+                }
                 map_err_ctx(self.scene.remove_part(target), ctx)?;
                 return Ok(Val::Bool(true));
             }
@@ -3414,6 +3476,16 @@ impl<'a> Parser<'a> {
                 map_err_ctx(self.scene.load_asset_mesh_with_opts(path_or_key, yup), ctx)?
             }
             "hull" | "branches" | "tufts" => self.eval_nature_mesh_call(name, &pos, &kw, op_id, ctx)?,
+            #[cfg(feature = "mmcad-model")]
+            "station" | "row" => return self.eval_station_row_call(&pos, &kw, ctx),
+            #[cfg(feature = "mmcad-model")]
+            "ring_of" => return self.eval_ring_of_call(None, &pos, &kw, ctx),
+            #[cfg(feature = "mmcad-model")]
+            "station_loft" => self.eval_station_loft_call(&pos, &kw, op_id, ctx)?,
+            #[cfg(feature = "mmcad-model")]
+            "weld" => self.eval_weld_call(None, &pos, &kw, op_id, ctx)?,
+            #[cfg(feature = "mmcad-model")]
+            "hem" => self.eval_hem_call(None, &pos, &kw, op_id, ctx)?,
             _ => return err_fmt(ctx, format_args!("unknown function '{name}'")),
         };
 
@@ -3508,6 +3580,20 @@ impl<'a> Parser<'a> {
             "wall_around_hole" => {
                 ac.max_pos(1)?;
                 self.eval_hole_wall_op(&cur, pos.first(), &kw, ctx)
+            }
+            #[cfg(feature = "mmcad-model")]
+            "ring_of" => self.eval_ring_of_call(Some(&cur), &pos, &kw, ctx),
+            #[cfg(feature = "mmcad-model")]
+            "weld" => {
+                self.mark_consumed_val(&cur);
+                let out = self.eval_weld_call(Some(cur.as_mesh(ctx)?), &pos, &kw, op_id, ctx)?;
+                Ok(Val::Mesh(Arc::new(out)))
+            }
+            #[cfg(feature = "mmcad-model")]
+            "hem" => {
+                self.mark_consumed_val(&cur);
+                let out = self.eval_hem_call(Some(cur.as_mesh(ctx)?), &pos, &kw, op_id, ctx)?;
+                Ok(Val::Mesh(Arc::new(out)))
             }
             "pivot" => {
                 let p = parse_pivot_vec3(&pos, &kw, ctx)?;
@@ -6090,6 +6176,8 @@ pub fn parse_variant_spec(spec: &str) -> Result<ParsedVariant, String> {
             last_cmp: None,
             in_bare_stmt_root: false,
             can_preserve_scene_here: false,
+            #[cfg(feature = "mmcad-model")]
+            staged_open_parts: Vec::new(),
         };
         let val = p
             .parse_expr()
@@ -6147,6 +6235,8 @@ fn eval_pipe_inner(
         last_cmp: None,
         in_bare_stmt_root: false,
         can_preserve_scene_here: false,
+        #[cfg(feature = "mmcad-model")]
+        staged_open_parts: Vec::new(),
     };
     p.run()
 }
@@ -6161,4 +6251,309 @@ pub fn eval_pipe_with_variant(
     variant: &ParsedVariant,
 ) -> Result<(), String> {
     eval_pipe_inner(scene, src, Some(variant))
+}
+
+#[cfg(feature = "mmcad-model")]
+fn has_open_boundary_edges(mesh: &PolyMesh) -> bool {
+    mmcad_core::invariants::MeshInvariants::compute(mesh).boundary_edges > 0
+}
+
+#[cfg(feature = "mmcad-model")]
+fn assign_op_id(mesh: &mut PolyMesh, op_id: u32) {
+    for f in &mut mesh.faces {
+        f.op_id = op_id;
+    }
+}
+
+#[cfg(feature = "mmcad-model")]
+impl<'a> Parser<'a> {
+    fn stage_open_part(&mut self, name: String, arc: Arc<PolyMesh>) {
+        if let Some(slot) = self.staged_open_parts.iter_mut().find(|(k, _)| k == &name) {
+            slot.1 = arc;
+        } else {
+            self.staged_open_parts.push((name, arc));
+        }
+    }
+
+    fn flush_staged_open_parts(&mut self) -> Result<(), String> {
+        let staged = std::mem::take(&mut self.staged_open_parts);
+        for (name, arc) in staged {
+            if self.consumed_ptrs.contains(&(Arc::as_ptr(&arc) as usize)) {
+                continue;
+            }
+            let mesh = Arc::unwrap_or_clone(arc);
+            self.scene
+                .set_part(name, mesh)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn eval_station_row_call(
+        &self,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &Ctx<'_>,
+    ) -> Result<Val, String> {
+        let ac = &Args { pos, kw, ctx };
+        ac.max_pos(8)?;
+        let s = ac.req_num(0, &["s"], "station coordinate s")?;
+        let hw = ac.req_num(1, &["half_width", "hw", "w"], "half_width")?;
+        let front = ac.req_num(2, &["front"], "front")?;
+        let back = ac.req_num(3, &["back"], "back")?;
+        let square = ac.num(4, &["square"], Some(2.0))?;
+        let cx = ac.num(5, &["cx"], Some(0.0))?;
+        let cy = ac.num(6, &["cy"], Some(0.0))?;
+        let twist = ac.num(7, &["twist", "twist_deg"], Some(0.0))?;
+        Ok(Val::List(vec![
+            Val::Num(s),
+            Val::Num(hw),
+            Val::Num(front),
+            Val::Num(back),
+            Val::Num(square),
+            Val::Num(cx),
+            Val::Num(cy),
+            Val::Num(twist),
+        ]))
+    }
+
+    fn eval_station_loft_call(
+        &mut self,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &Ctx<'_>,
+    ) -> Result<PolyMesh, String> {
+        let ac = &Args { pos, kw, ctx };
+        ac.max_pos(2)?;
+        let rows_val = ac.req(0, &["rows", "stations"], "station rows")?;
+        let Val::List(row_items) = rows_val else {
+            return err_msg(ctx, "rows must be a list of station tuples or station(...) calls");
+        };
+        let mut rows = Vec::with_capacity(row_items.len());
+        for (ri, item) in row_items.iter().enumerate() {
+            let Val::List(cols) = item else {
+                return err_fmt(ctx, format_args!("row[{ri}] must be a tuple (s, half_width, front, back[, square[, cx[, cy[, twist]]]])"));
+            };
+            if cols.len() < 4 || cols.len() > 8 {
+                return err_fmt(
+                    ctx,
+                    format_args!("row[{ri}] expects 4 to 8 numbers, got {}", cols.len()),
+                );
+            }
+            let num = |i: usize, def: f64| -> Result<f64, String> {
+                match cols.get(i) {
+                    Some(v) => v.as_num(ctx),
+                    None => Ok(def),
+                }
+            };
+            rows.push(mmcad_model::StationRow {
+                s: num(0, 0.0)?,
+                half_width: num(1, 0.0)?,
+                front: num(2, 0.0)?,
+                back: num(3, 0.0)?,
+                square: num(4, 2.0)?,
+                cx: num(5, 0.0)?,
+                cy: num(6, 0.0)?,
+                twist_deg: num(7, 0.0)?,
+            });
+        }
+
+        let mut spec = mmcad_model::StationLoftSpec::new(rows);
+        if let Some(ax_val) = ac.kw(&["axis"])? {
+            if kw.contains_key("path") {
+                return err_msg(ctx, "cannot specify both axis= and path=");
+            }
+            spec.axis = match parse_axis_xyz(ax_val, ctx)? {
+                'x' => mmcad_model::LoftAxis::X,
+                'y' => mmcad_model::LoftAxis::Y,
+                _ => mmcad_model::LoftAxis::Z,
+            };
+        }
+        if let Some(path_val) = ac.kw(&["path"])? {
+            let pts = path_val.as_vec3_list(ctx)?;
+            spec.path = Some(pts.into_iter().map(|v| [v.x, v.y, v.z]).collect());
+        }
+        if let Some(segs_f) = ac.pick(1, &["segs", "segments"])?.map(|v| v.as_num(ctx)).transpose()? {
+            spec.segs = Some(parse_count_ctx(segs_f, "segs", 3, ctx)?);
+        }
+        if let Some(rings_f) = ac.kw_num(&["rings"])? {
+            spec.rings = Some(parse_count_ctx(rings_f, "rings", 2, ctx)?);
+        }
+        if let Some(open_val) = kw.get("open") {
+            spec.open = match open_val {
+                Val::None => mmcad_model::LoftOpen::None,
+                Val::Bool(false) => mmcad_model::LoftOpen::None,
+                Val::Bool(true) => mmcad_model::LoftOpen::Both,
+                Val::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "none" | "closed" => mmcad_model::LoftOpen::None,
+                    "start" | "bottom" => mmcad_model::LoftOpen::Start,
+                    "end" | "top" => mmcad_model::LoftOpen::End,
+                    "both" => mmcad_model::LoftOpen::Both,
+                    other => {
+                        return err_fmt(
+                            ctx,
+                            format_args!("invalid open='{other}' (expected none, start, end, or both)"),
+                        );
+                    }
+                },
+                _ => return err_msg(ctx, "open must be none, start, end, both, or boolean"),
+            };
+        }
+        if let Some(sr_val) = kw.get("start_ring") {
+            let pts = sr_val.as_vec3_list(ctx)?;
+            spec.start_ring = Some(pts.into_iter().map(|v| [v.x, v.y, v.z]).collect());
+        }
+        if let Some(er_val) = kw.get("end_ring") {
+            let pts = er_val.as_vec3_list(ctx)?;
+            spec.end_ring = Some(pts.into_iter().map(|v| [v.x, v.y, v.z]).collect());
+        }
+        if let Some(folds_val) = kw.get("folds") {
+            let Val::List(items) = folds_val else {
+                return err_msg(ctx, "folds must be a list of ([(s, angle), ...], width, height) tuples");
+            };
+            for (fi, item) in items.iter().enumerate() {
+                let Val::List(tup) = item else {
+                    return err_fmt(
+                        ctx,
+                        format_args!("folds[{fi}] must be ([(s, angle), ...], width, height)"),
+                    );
+                };
+                if tup.len() != 3 {
+                    return err_fmt(
+                        ctx,
+                        format_args!("folds[{fi}] expects 3 elements (points, width, height), got {}", tup.len()),
+                    );
+                }
+                let points = tup[0].as_vec2_list(ctx)?;
+                let width = tup[1].as_num(ctx)?;
+                let height = tup[2].as_num(ctx)?;
+                spec.folds.push(mmcad_model::FoldStroke {
+                    points,
+                    width,
+                    height,
+                });
+            }
+        }
+
+        let ir = map_err_ctx(mmcad_model::build_station_loft(&spec), ctx)?;
+        let mut mesh = map_err_ctx(PolyMesh::from_ir(&ir), ctx)?;
+        assign_op_id(&mut mesh, op_id);
+        Ok(mesh)
+    }
+
+    fn eval_ring_of_call(
+        &self,
+        pipe_mesh: Option<&Val>,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        ctx: &Ctx<'_>,
+    ) -> Result<Val, String> {
+        let ac = &Args { pos, kw, ctx };
+        let (mesh_val, end_val) = if let Some(pm) = pipe_mesh {
+            ac.max_pos(1)?;
+            let ev = ac.req(0, &["end", "which"], "ring end ('start' or 'end')")?;
+            (pm, ev)
+        } else {
+            ac.max_pos(2)?;
+            let mv = ac.req(0, &["part", "mesh"], "part")?;
+            let ev = ac.req(1, &["end", "which"], "ring end ('start' or 'end')")?;
+            (mv, ev)
+        };
+        let mesh = mesh_val.as_mesh(ctx)?;
+        let end_str = end_val.as_str(ctx)?;
+        let end = map_err_ctx(mmcad_model::RingEnd::parse(end_str), ctx)?;
+        let ir = mesh.to_ir();
+        let ring = map_err_ctx(mmcad_model::ring_of(&ir, end), ctx)?;
+        Ok(Val::List(
+            ring.into_iter()
+                .map(|p| Val::List(vec![Val::Num(p[0]), Val::Num(p[1]), Val::Num(p[2])]))
+                .collect(),
+        ))
+    }
+
+    fn eval_weld_call(
+        &mut self,
+        pipe_mesh: Option<PolyMesh>,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &Ctx<'_>,
+    ) -> Result<PolyMesh, String> {
+        let ac = &Args { pos, kw, ctx };
+        let tol = ac.kw_num(&["tol"])?.unwrap_or(1e-5);
+        let mut meshes = Vec::new();
+        if let Some(first) = pipe_mesh {
+            meshes.push(first);
+        }
+        if let Some(pv) = kw.get("parts").or_else(|| kw.get("items")) {
+            if !pos.is_empty() || kw.contains_key("other") {
+                return err_msg(ctx, "cannot combine parts= with positional arguments or other=");
+            }
+            self.mark_consumed_val(pv);
+            meshes.extend(pv.as_mesh_list(ctx)?);
+        } else if pos.len() == 1 && matches!(pos[0], Val::List(_)) {
+            if kw.contains_key("other") {
+                return err_msg(ctx, "cannot combine mesh list operand with other=");
+            }
+            self.mark_consumed_val(&pos[0]);
+            meshes.extend(pos[0].as_mesh_list(ctx)?);
+        } else {
+            for p in pos {
+                self.mark_consumed_val(p);
+                meshes.push(p.as_mesh(ctx)?);
+            }
+            if let Some(ov) = kw.get("other") {
+                self.mark_consumed_val(ov);
+                if matches!(ov, Val::List(_)) {
+                    meshes.extend(ov.as_mesh_list(ctx)?);
+                } else {
+                    meshes.push(ov.as_mesh(ctx)?);
+                }
+            }
+        }
+        let irs: Vec<mmcad_core::ir::IrMesh> = meshes.iter().map(PolyMesh::to_ir).collect();
+        let out_ir = map_err_ctx(mmcad_model::weld_meshes(&irs, tol), ctx)?;
+        let mut out = map_err_ctx(PolyMesh::from_ir(&out_ir), ctx)?;
+        assign_op_id(&mut out, op_id);
+        Ok(out)
+    }
+
+    fn eval_hem_call(
+        &mut self,
+        pipe_mesh: Option<PolyMesh>,
+        pos: &[Val],
+        kw: &HashMap<String, Val>,
+        op_id: u32,
+        ctx: &Ctx<'_>,
+    ) -> Result<PolyMesh, String> {
+        let ac = &Args { pos, kw, ctx };
+        let (mesh, base_idx) = if let Some(m) = pipe_mesh {
+            ac.max_pos(4)?;
+            (m, 0usize)
+        } else {
+            ac.max_pos(5)?;
+            let mv = ac.req(0, &["part", "mesh"], "part")?;
+            self.mark_consumed_val(mv);
+            (mv.as_mesh(ctx)?, 1usize)
+        };
+        let end = match ac.pick(base_idx, &["end", "which"])? {
+            Some(v) => map_err_ctx(mmcad_model::HemEnd::parse(v.as_str(ctx)?), ctx)?,
+            None => mmcad_model::HemEnd::End,
+        };
+        let thickness = ac.req_num(base_idx + 1, &["thickness", "t", "wall"], "thickness")?;
+        let turn = ac.opt_num(base_idx + 2, &["turn", "depth", "len", "length"])?;
+        let flare = ac.num(base_idx + 3, &["flare"], Some(0.0))?;
+        let spec = mmcad_model::HemSpec {
+            end,
+            thickness,
+            turn,
+            flare,
+        };
+        let ir = mesh.to_ir();
+        let out_ir = map_err_ctx(mmcad_model::hem_mesh(&ir, &spec), ctx)?;
+        let mut out = map_err_ctx(PolyMesh::from_ir(&out_ir), ctx)?;
+        assign_op_id(&mut out, op_id);
+        Ok(out)
+    }
 }

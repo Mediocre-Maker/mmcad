@@ -23,7 +23,7 @@ Opt-in crates MUST have **0** reverse dependency edges from any default core cra
 
 | Crate | Domain | Dependencies |
 |---|---|---|
-| `mmcad-model` | Opt-in surface modeling and scene-graph helper passes. | `mmcad-ir` only |
+| `mmcad-model` | Opt-in surface modeling (`station_loft`, `ring_of`/`weld`, `hem`, `folds=`) and scene-graph helper passes (feature `mmcad-model`). | `mmcad-ir` only |
 | `mmcad-mesh` | Opt-in mesh conditioning and budget audit passes. | `mmcad-ir` only |
 | `mmcad-rig` | Opt-in rigging and socket-hierarchy validation passes. | `mmcad-ir` only |
 | `mmcad-mech` | Opt-in mechanical mate/assembly validation passes. | `mmcad-ir` only |

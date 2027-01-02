@@ -3,12 +3,33 @@
 //! Strictly excluded from default `mmcad`, `mmcad-mcp`, and `mmcad-wasm` builds.
 //! Depends exclusively on the zero-dependency `mmcad-ir` crate.
 
+pub mod hem;
+pub mod loft;
+pub mod math;
+pub mod rings;
+
+pub use hem::{hem_mesh, HemEnd, HemSpec};
+pub use loft::{
+    build_ring_schedule, build_station_loft, sample_station_schedule, FoldStroke,
+    InterpolatedStation, LoftOpen, StationLoftSpec, StationRow,
+};
+pub use math::{LoftAxis, MonotoneCubic, PathCurve, StationFrame, Vec3};
+pub use rings::{ring_of, weld_meshes, RingEnd};
+
 use mmcad_ir::{ExtensionDescriptor, IrMesh, IrScene, MeshPass, ScenePass};
 
 pub const DESCRIPTOR: ExtensionDescriptor = ExtensionDescriptor {
     crate_name: "mmcad-model",
     domain: "surface-modeling",
-    capabilities: &["surface-profile", "material-slot-audit", "uv-presence-audit"],
+    capabilities: &[
+        "surface-profile",
+        "material-slot-audit",
+        "uv-presence-audit",
+        "station-loft",
+        "ring-weld",
+        "hem-cuff",
+        "fold-strokes",
+    ],
 };
 
 /// Lightweight surface modeling profile summary derived solely from `IrMesh`.

@@ -10,7 +10,7 @@ use mmcad_core::sandbox::{canonicalize_existing_dir, resolve_confined_path};
 use mmcad_core::{
     parse_bed_mm, LengthUnit, Observation, PrintCheckConfig, RenderOpts, RenderView, Scene,
 };
-use mmcad_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
+use mmcad_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE_CORE};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -78,7 +78,7 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": SPEC_PIPE,
+            "description": SPEC_PIPE_CORE,
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -245,7 +245,27 @@ tier1_demo = merge([_blade, _shell]) | align_z0(0)
 
 ---
 
-## 5. Troubleshooting & Best Practices
+## 5. Opt-In `mmcad-model` Station Lofts, Shared Rings, Hems & Fold Strokes
+
+Excluded from default core builds (`+0` bytes, `+0` MCP tools). Enable with `--features mmcad-model` on `mmcad-cli`, `mmcad-lang`, `mmcad-wasm`, or `mmcad-mcp` (query `mmcad spec --topic model` and `mmcad spec --gbnf` when enabled; full grammar lives in `grammar/mmcad_pipe_model.gbnf`):
+
+- `station_loft(rows, axis=z|path=, segs=32, rings=, open=none|start|end|both, start_ring=, end_ring=, folds=)` — signed-power superellipse loft with `(s, half_width, front, back, square=2)` or `station(s, half_width, front, back, square=2, cx=0, cy=0, twist=0)`, Fritsch-Carlson monotone cubic interpolation (exact knots, zero overshoot), Wang et al. (2008) double-reflection RMF along `path=`, all-quad sides, UVs, and tags `side`, `ring_start`, `ring_end`.
+- `ring_of(part, "start"|"end")` — ordered boundary loop vertices for exact `start_ring=` / `end_ring=` sharing.
+- `weld([a, b, ...], tol=1e-5)` (or `a | weld(b)`) — merges coincident opposite-winding open rings into one watertight manifold solid; errors clearly on count, winding, or position mismatch.
+- `hem(end="end"|"start"|"both", thickness=, turn=, flare=0)` — folds an open end inward with mitered wall thickness (within 1%) and optional smooth flare into a `--strict` watertight cuff.
+- `folds=[([(s, angle_deg), ...], width, height), ...]` — snaps grid vertices onto each `(s, angle)` polyline and raises or indents a tapered ridge without extra global subdivision.
+
+```sh
+cargo run --release -p mmcad-cli --features mmcad-model -- eval --strict --out body.glb <<'EOF'
+torso = station_loft([(84,15,9,10.5,2.2),(102,13,9,8.5,2.3),(126,16.5,11.5,10.5,2.5),(142,12,6.5,8.5),(146,6.2,5.6,6.6)], open="end")
+neck  = station_loft([(146,6.2,5.6,6.6),(152,5.6,5.4,6)], start_ring=ring_of(torso,"end"))
+body  = weld([torso, neck])
+EOF
+```
+
+---
+
+## 6. Troubleshooting & Best Practices
 
 - **Through-cuts:** Always make cutting cylinders/boxes taller than the target solid (e.g., cut a `0.4`-thick plate with a `1.0`-tall cylinder) to avoid grazing coplanar ambiguity.
 - **Overlapping joins:** When joining two solids with `add()` (like a bolt head + thread or mug body + handle), overlap them slightly (`0.02` units) rather than kissing at an exact zero-thickness plane.

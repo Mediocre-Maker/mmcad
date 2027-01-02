@@ -603,9 +603,13 @@ fn test_issue10_delta_fingerprints_and_parity_fixes() {
     let t_3mf = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
     assert!(t_3mf.contains("V=16") && t_3mf.contains("vol=2000.000"), "t_3mf={t_3mf}");
     assert_eq!(lines[2]["result"]["isError"], true);
+    #[cfg(not(feature = "mmcad-model"))]
+    let expected_topic_err = "ERR: unknown spec topic or symbol '' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)";
+    #[cfg(feature = "mmcad-model")]
+    let expected_topic_err = "ERR: unknown spec topic or symbol '' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print, model)";
     assert_eq!(
         lines[2]["result"]["content"][0]["text"],
-        "ERR: unknown spec topic or symbol '' (valid topics: hardsurface, nature, deform, curves, uv, remesh, scene, print)"
+        expected_topic_err
     );
     assert_eq!(
         lines[3]["result"]["content"][0]["text"],

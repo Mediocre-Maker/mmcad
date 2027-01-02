@@ -34,7 +34,7 @@ OPT_IN_CRATES = frozenset(
         "mmcad-server",
     }
 )
-OPT_IN_FEATURES = frozenset({"inflate", "compare", "shade"})
+OPT_IN_FEATURES = frozenset({"inflate", "compare", "shade", "mmcad-model"})
 # Hyphenated names appear in opt-in crate error strings; underscored names omit
 # `mmcad_mesh` because `mmcad-core` emits `"mmcad_mesh"` as its default 3MF object name.
 OPT_IN_WASM_MARKERS = tuple(
